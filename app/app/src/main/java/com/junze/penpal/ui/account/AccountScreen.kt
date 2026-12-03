@@ -181,13 +181,25 @@ class AccountViewModel(
         viewModelScope.launch {
             _busy.value = true
             repository.register(email.trim(), password, birthDate, token, captchaText.trim(), name)
-                .onSuccess {
-                    // Register returns a token (flat AuthResponse), and
-                    // saveAccountSession already stored it: the user IS
-                    // logged in now — no second login call, no re-typing
-                    // the password. Show the success state with exits.
-                    _justRegistered.value = true
-                    _notice.value = null
+                .onSuccess { outcome ->
+                    when (outcome) {
+                        is PenpalRepository.RegisterOutcome.LoggedIn -> {
+                            // Register returns a token (flat AuthResponse), and
+                            // saveAccountSession already stored it: the user IS
+                            // logged in now — no second login call, no re-typing
+                            // the password. Show the success state with exits.
+                            _justRegistered.value = true
+                            _notice.value = null
+                        }
+                        PenpalRepository.RegisterOutcome.CheckEmail -> {
+                            // Generic 200 without a token (audit M6): the
+                            // backend does not say whether the email is
+                            // registered, and neither do we — one generic
+                            // notice, no login, stay on this page.
+                            _notice.value = Notice(R.string.account_register_check_email)
+                            loadCaptcha() // the challenge was consumed
+                        }
+                    }
                 }
                 .onFailure {
                     _notice.value = it.userNotice()

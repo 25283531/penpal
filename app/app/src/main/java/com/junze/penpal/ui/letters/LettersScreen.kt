@@ -415,14 +415,18 @@ fun displayGender(gender: String?): String? = when (gender?.trim()?.lowercase())
 /**
  * The backend returns photo paths RELATIVE to the server root
  * ("/static/photos/P01/avatar.jpg"). Resolve them against the app's
- * fixed base URL for Coil; absolute URLs pass through unchanged.
+ * fixed base URL for Coil; absolute HTTPS URLs pass through unchanged.
  * Null / blank / unrecognised values stay null — the caller then
  * shows the initial-letter placeholder, never a broken image.
+ *
+ * Audit low-risk: only https:// is passed through. An http:// URL
+ * returns null (placeholder) — photos must never be fetched over
+ * plaintext, even if the backend ever returns one.
  */
 fun resolvePhotoUrl(url: String?): String? {
     val u = url?.trim().orEmpty()
     if (u.isBlank()) return null
-    if (u.startsWith("http://") || u.startsWith("https://")) return u
+    if (u.startsWith("https://")) return u
     if (u.startsWith("/")) return ApiClient.DEFAULT_BASE_URL + u
     return null
 }

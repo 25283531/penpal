@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Backup / device-transfer rules (Android 12+, API 31+).
+     allowBackup is false in the manifest, so the system must not
+     back this app up at all — but the exclusion is stated explicitly
+     as well, so a future allowBackup flip can never silently start
+     shipping the token, the letter cache or any other file: every
+     domain is excluded from both cloud backup and device transfer. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="external" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="external" path="." />
+    </device-transfer>
+</data-extraction-rules>

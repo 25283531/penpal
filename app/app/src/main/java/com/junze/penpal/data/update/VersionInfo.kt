@@ -10,15 +10,17 @@ import java.security.MessageDigest
  * Field names are the contract fixed by the coordinator (see the
  * version.json spec owned by the build worker): versionCode,
  * versionName, apkUrl, apkSize, apkSha256, changelog, changelogEn,
- * mandatory. [apkSha256] is null when the file leaves it empty —
- * size verification still applies, hash verification is skipped.
+ * mandatory. [apkSha256] is REQUIRED since 0.2.2 (audit M12): a
+ * version.json without a real SHA-256 is rejected outright, so a
+ * tampered manifest can no longer skip hash verification. [apkUrl]
+ * must be https — http downloads are rejected.
  */
 data class VersionInfo(
     val versionCode: Int,
     val versionName: String,
     val apkUrl: String,
     val apkSize: Long,
-    val apkSha256: String?,
+    val apkSha256: String,
     val changelog: String,
     val changelogEn: String,
     val mandatory: Boolean
@@ -31,9 +33,10 @@ data class VersionInfo(
 
 /**
  * Parses version.json. Never throws: any malformed input — illegal
- * JSON, missing fields, wrong types, an http(s)-less URL, a
- * non-positive versionCode — returns null so the caller can fail
- * silently (auto check) or show one generic message (manual check).
+ * JSON, missing fields, wrong types, a non-https URL, a missing or
+ * malformed SHA-256, a non-positive versionCode — returns null so the
+ * caller can fail silently (auto check) or show one generic message
+ * (manual check).
  */
 fun parseVersionJson(json: String?): VersionInfo? {
     if (json.isNullOrBlank()) return null
@@ -45,13 +48,19 @@ fun parseVersionJson(json: String?): VersionInfo? {
             ?.asString?.takeIf { it.isNotBlank() } ?: return null
         val apkUrl = obj.get("apkUrl")?.takeIf { it.isJsonPrimitive }
             ?.asString?.takeIf { it.isNotBlank() } ?: return null
-        if (!apkUrl.startsWith("http://") && !apkUrl.startsWith("https://")) return null
+        // Audit M12: downloads only over https. An http URL (or any
+        // other scheme) rejects the whole manifest.
+        if (!apkUrl.startsWith("https://")) return null
         if (versionCode <= 0) return null
         val apkSize = obj.get("apkSize")?.takeIf { it.isJsonPrimitive }
             ?.asLong ?: return null
         if (apkSize <= 0) return null
+        // Audit M12: apkSha256 is mandatory. Empty / missing / not a
+        // 64-hex SHA-256 rejects the whole manifest — the hash check
+        // can no longer be skipped by leaving the field blank.
         val sha = obj.get("apkSha256")?.takeIf { it.isJsonPrimitive }
-            ?.asString?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+            ?.asString?.trim()?.lowercase()
+            ?.takeIf { SHA256_HEX.matches(it) } ?: return null
         val changelog = obj.get("changelog")?.takeIf { it.isJsonPrimitive }
             ?.asString ?: ""
         val changelogEn = obj.get("changelogEn")?.takeIf { it.isJsonPrimitive }
@@ -97,18 +106,20 @@ fun shouldAutoCheckToday(lastAutoCheckDate: String?, today: String): Boolean =
 
 /**
  * Verifies a downloaded APK before installing it: the file must
- * exist, its byte size must equal [expectedSize], and when
- * [expectedSha256] is non-null its SHA-256 hex must match. Returns
- * false (never throws) on any mismatch or I/O failure.
+ * exist, its byte size must equal [expectedSize], and its SHA-256
+ * hex must match [expectedSha256]. Returns false (never throws) on
+ * any mismatch or I/O failure. A blank expected hash fails outright
+ * — since 0.2.2 the hash is mandatory end to end (see
+ * [parseVersionJson]), so there is no "size only" path any more.
  */
 fun verifyDownloadedApk(
     file: File,
     expectedSize: Long,
-    expectedSha256: String?
+    expectedSha256: String
 ): Boolean {
     return try {
         if (!file.isFile || file.length() != expectedSize) return false
-        if (expectedSha256.isNullOrBlank()) return true
+        if (expectedSha256.isBlank()) return false
         val digest = MessageDigest.getInstance("SHA-256")
         file.inputStream().use { input ->
             val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
@@ -123,3 +134,6 @@ fun verifyDownloadedApk(
         false
     }
 }
+
+/** A SHA-256 hex digest: exactly 64 lowercase hex chars. */
+private val SHA256_HEX = Regex("[0-9a-f]{64}")

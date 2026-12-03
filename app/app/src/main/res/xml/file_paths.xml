@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- FileProvider paths: only the app-private external Downloads dir,
-     where UpdateDownloader writes penpal-update.apk. -->
+<!-- FileProvider paths: only the app-private INTERNAL files dir,
+     where UpdateDownloader writes penpal-update.apk. Nothing under
+     external storage is shared any more (audit low-risk). -->
 <paths>
-    <external-files-path name="apk" path="Download/" />
+    <files-path name="apk" path="/" />
 </paths>

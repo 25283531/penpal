@@ -1,116 +1,95 @@
 package com.junze.penpal.data.update
 
-import android.app.DownloadManager
 import android.content.Context
-import android.net.Uri
-import android.os.Environment
+import com.junze.penpal.data.api.CertificatePins
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.io.File
+import java.util.concurrent.TimeUnit
 
 /**
- * Downloads the update APK with the system DownloadManager
- * (resumable, survives the app being killed, shows its own
- * notification with progress).
+ * Downloads the update APK by streaming it to internal storage
+ * (`filesDir/penpal-update.apk`) with the pinned client.
  *
- * Destination: the app-private external files dir
- * (`getExternalFilesDir(DIRECTORY_DOWNLOADS)/penpal-update.apk`).
- * Chosen over the public Downloads dir because it needs no storage
- * permission on any API level, the file is private to this app, and
- * FileProvider can serve it to the package installer. The file is
- * overwritten on every new download, so a stale APK can never be
- * installed by mistake.
+ * Audit low-risk: the APK used to go to the app-private EXTERNAL
+ * files dir via DownloadManager, where on Android 10 and below any
+ * app with storage permission could read or replace it between the
+ * hash check and the install. Internal storage is private to this
+ * app (and excluded from backup), so the verified file is the file
+ * that gets installed. DownloadManager cannot target internal
+ * storage, so the download is a plain OkHttp stream instead — it
+ * still reports progress, and cancelling the coroutine deletes the
+ * partial file so a stale APK can never be installed by mistake.
+ * The file is overwritten on every new download.
  */
-class UpdateDownloader(private val context: Context) {
-
-    /** Enqueues the download; returns the DownloadManager id, or
-     * null when enqueueing itself failed. */
-    fun enqueue(info: VersionInfo): Long? {
-        return try {
-            val manager =
-                context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-            val request = DownloadManager.Request(Uri.parse(info.apkUrl))
-                .setTitle(context.getString(com.junze.penpal.R.string.app_name))
-                .setDescription(
-                    context.getString(
-                        com.junze.penpal.R.string.update_downloading
-                    )
-                )
-                .setNotificationVisibility(
-                    DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
-                )
-                .setDestinationInExternalFilesDir(
-                    context,
-                    Environment.DIRECTORY_DOWNLOADS,
-                    APK_FILE_NAME
-                )
-                .setAllowedOverMetered(true)
-                .setAllowedOverRoaming(false)
-            manager.enqueue(request)
-        } catch (_: Exception) {
-            null
-        }
-    }
+class UpdateDownloader(
+    private val context: Context,
+    private val client: OkHttpClient = defaultClient()
+) {
 
     /**
-     * Current progress 0..100, or null when the download is gone /
-     * failed (caller treats null as failure). Returns 100 only when
-     * DownloadManager reports STATUS_SUCCESSFUL.
+     * Streams [info]'s APK to internal storage, calling [onProgress]
+     * with 0..100 as bytes arrive. Returns the file on success, null
+     * on any failure (network, non-200, empty body, I/O error). A
+     * cancelled download deletes the partial file and rethrows the
+     * CancellationException; a failed one deletes it and returns null.
+     * The caller still runs [verifyDownloadedApk] before installing.
      */
-    fun progress(downloadId: Long): Int? {
-        val manager =
-            context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-        val query = DownloadManager.Query().setFilterById(downloadId)
-        return try {
-            manager.query(query).use { cursor ->
-                if (!cursor.moveToFirst()) return null
-                val status = cursor.getInt(
-                    cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)
-                )
-                when (status) {
-                    DownloadManager.STATUS_SUCCESSFUL -> 100
-                    DownloadManager.STATUS_FAILED -> null
-                    DownloadManager.STATUS_PENDING,
-                    DownloadManager.STATUS_PAUSED,
-                    DownloadManager.STATUS_RUNNING -> {
-                        val total = cursor.getLong(
-                            cursor.getColumnIndexOrThrow(
-                                DownloadManager.COLUMN_TOTAL_SIZE_BYTES
-                            )
-                        )
-                        val done = cursor.getLong(
-                            cursor.getColumnIndexOrThrow(
-                                DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR
-                            )
-                        )
-                        if (total <= 0) 0
-                        else ((done * 100L / total).coerceIn(0, 100)).toInt()
+    suspend fun download(info: VersionInfo, onProgress: (Int) -> Unit): File? =
+        withContext(Dispatchers.IO) {
+            val file = File(context.filesDir, APK_FILE_NAME)
+            try {
+                val request = Request.Builder().url(info.apkUrl).build()
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return@withContext null
+                    val body = response.body ?: return@withContext null
+                    val total = body.contentLength()
+                    body.byteStream().use { input ->
+                        file.outputStream().use { output ->
+                            val buffer = ByteArray(BUFFER_SIZE)
+                            var read: Int
+                            var done = 0L
+                            while (input.read(buffer).also { read = it } != -1) {
+                                ensureActive()
+                                output.write(buffer, 0, read)
+                                done += read
+                                if (total > 0) {
+                                    onProgress(
+                                        ((done * 100L / total).coerceIn(0, 100)).toInt()
+                                    )
+                                }
+                            }
+                        }
                     }
-                    else -> null
                 }
+                onProgress(100)
+                file.takeIf { it.isFile }
+            } catch (e: CancellationException) {
+                file.delete()
+                throw e
+            } catch (_: Exception) {
+                file.delete()
+                null
             }
-        } catch (_: Exception) {
-            null
         }
-    }
 
     /** The downloaded file, only once the download succeeded. */
-    fun downloadedFile(downloadId: Long): File? {
-        if (progress(downloadId) != 100) return null
-        val file = File(
-            context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS),
-            APK_FILE_NAME
-        )
+    fun downloadedFile(): File? {
+        val file = File(context.filesDir, APK_FILE_NAME)
         return file.takeIf { it.isFile }
-    }
-
-    fun cancel(downloadId: Long) {
-        runCatching {
-            val manager =
-                context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-            manager.remove(downloadId)
-        }
     }
 
     companion object {
         const val APK_FILE_NAME = "penpal-update.apk"
+        private const val BUFFER_SIZE = 8192
+
+        private fun defaultClient(): OkHttpClient = CertificatePins.pinnedClientBuilder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .build()
     }
 }

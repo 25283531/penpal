@@ -2,7 +2,6 @@ package com.junze.penpal.data.api
 
 import com.google.gson.FieldNamingPolicy
 import com.google.gson.GsonBuilder
-import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
@@ -36,7 +35,9 @@ class ApiClient {
         val logging = HttpLoggingInterceptor().apply {
             level = HttpLoggingInterceptor.Level.BASIC
         }
-        val client = OkHttpClient.Builder()
+        // Pinned to the server's roots (see CertificatePins): the leaf
+        // rotates weekly, the roots do not.
+        val client = CertificatePins.pinnedClientBuilder()
             .addInterceptor(logging)
             .build()
         return Retrofit.Builder()

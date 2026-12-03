@@ -43,7 +43,6 @@ enum class ErrorKey {
     SESSION_EXPIRED,
     INVALID_EMAIL,
     PASSWORD_TOO_SHORT,
-    EMAIL_REGISTERED,
     INVALID_CREDENTIALS,
     INVALID_REQUEST,
     CODE_INVALID,
@@ -99,7 +98,6 @@ fun ErrorKey.resId(): Int = when (this) {
     ErrorKey.SESSION_EXPIRED -> R.string.err_session_expired
     ErrorKey.INVALID_EMAIL -> R.string.err_invalid_email
     ErrorKey.PASSWORD_TOO_SHORT -> R.string.err_password_too_short
-    ErrorKey.EMAIL_REGISTERED -> R.string.err_email_registered
     ErrorKey.INVALID_CREDENTIALS -> R.string.err_invalid_credentials
     ErrorKey.INVALID_REQUEST -> R.string.err_invalid_request
     ErrorKey.CODE_INVALID -> R.string.err_code_invalid
@@ -140,7 +138,15 @@ fun ErrorKey.resId(): Int = when (this) {
     ErrorKey.UNKNOWN_ERROR -> R.string.unknown_error
 }
 
-/** Backend `code` -> key. Exact match wins over detail inference. */
+/** Backend `code` -> key. Exact match wins over detail inference.
+ *
+ * Deliberately NO mapping for `email_already_registered` (audit M6):
+ * the backend no longer distinguishes an already-registered email
+ * (HTTP 200 generic reply, no token — see PenpalRepository.register),
+ * and an older server's 400 with that code must fall through to the
+ * generic per-status text instead of telling the user the email
+ * exists. The same applies to the "该邮箱已注册" detail wording in
+ * DETAIL_RULES below. */
 private fun keyForCode(code: String): ErrorKey? = when (code) {
     "unanswered_letter" -> ErrorKey.UNANSWERED_LETTER
     "active_character_limit" -> ErrorKey.CHARACTER_LIMIT
@@ -153,7 +159,6 @@ private fun keyForCode(code: String): ErrorKey? = when (code) {
     "invalid_token", "unknown_device", "missing_token" -> ErrorKey.SESSION_EXPIRED
     "invalid_email" -> ErrorKey.INVALID_EMAIL
     "password_too_short" -> ErrorKey.PASSWORD_TOO_SHORT
-    "email_already_registered" -> ErrorKey.EMAIL_REGISTERED
     "invalid_credentials" -> ErrorKey.INVALID_CREDENTIALS
     "invalid_request" -> ErrorKey.INVALID_REQUEST
     "verification_code_invalid", "verification_code_wrong" -> ErrorKey.CODE_INVALID
@@ -234,7 +239,6 @@ private val DETAIL_RULES: List<Pair<String, ErrorKey>> = listOf(
     "邮箱格式不正确" to ErrorKey.INVALID_EMAIL,
     "密码至少 8 位" to ErrorKey.PASSWORD_TOO_SHORT,
     "新密码至少 8 位" to ErrorKey.PASSWORD_TOO_SHORT,
-    "该邮箱已注册" to ErrorKey.EMAIL_REGISTERED,
     "邮箱或密码错误" to ErrorKey.INVALID_CREDENTIALS,
     "请求无效" to ErrorKey.INVALID_REQUEST,
     "email not configured" to ErrorKey.EMAIL_NOT_CONFIGURED,
