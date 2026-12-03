@@ -1,15 +1,11 @@
 """Photos shipped in the image — run with: python -m pytest tests/ -q
 
-Covers: GET /api/v1/characters returns real photo URLs for P01–P05
-(avatar + 3 life + 2 candid), every one of the 30 URLs serves 200
-image/jpeg from the in-image static dir, unknown ids / filenames 404,
-and an already-deployed DB seeded when photos were still pending is
-healed on startup (backfill in _seed_characters plus the read-time
-fallback in _decode_character). P06–P20 are seeded with the same
-relative-URL scheme, but their photo files are NOT in the image yet
-(separate photo batch) — the API advertises the URLs and the files
-404 until that batch lands; this file asserts that current state
-rather than pretending the files exist.
+Covers: GET /api/v1/characters returns real photo URLs for all 20
+characters (avatar + 3 life + 2 candid), every one of the 120 URLs
+serves 200 image/jpeg from the in-image static dir, unknown ids /
+filenames 404, and an already-deployed DB seeded when photos were
+still pending is healed on startup (backfill in _seed_characters
+plus the read-time fallback in _decode_character).
 """
 import json
 import os
@@ -40,32 +36,14 @@ def _new_device(device_id: str, age: int = 30) -> str:
     return r.json()["token"]
 
 
-def test_all_30_photo_urls_serve_jpeg():
+def test_all_120_photo_urls_serve_jpeg():
     tok = _new_device("photos-device-001")
     r = client.get("/api/v1/characters", headers=_auth(tok))
     assert r.status_code == 200
     chars = {c["id"]: c for c in r.json()}
     assert set(chars) == {f"P{i:02d}" for i in range(1, 21)}
-    # Only P01–P05 have photo files shipped; P06–P20 URLs are the
-    # same relative scheme but their files land with the photo batch.
-    shipped = {cid: c for cid, c in chars.items() if cid <= "P05"}
-    pending = {cid: c for cid, c in chars.items() if cid >= "P06"}
-    assert len(shipped) == 5 and len(pending) == 15
-    for cid, c in pending.items():
-        assert c["photo_url"] == f"/static/photos/{cid}/avatar.jpg"
-        assert c["photo_status"] == "ready"
-        assert [p["photo_url"] for p in c["photos"]] == [
-            f"/static/photos/{cid}/life1.jpg",
-            f"/static/photos/{cid}/life2.jpg",
-            f"/static/photos/{cid}/life3.jpg",
-        ]
-        assert [p["photo_url"] for p in c["candid_photos"]] == [
-            f"/static/photos/{cid}/candid1.jpg",
-            f"/static/photos/{cid}/candid2.jpg",
-        ]
-        assert client.get(c["photo_url"]).status_code == 404  # files not shipped yet
     seen: set[str] = set()
-    for cid, c in shipped.items():
+    for cid, c in chars.items():
         assert c["photo_status"] == "ready", cid
         urls = [c["photo_url"]]
         urls += [p["photo_url"] for p in c["photos"]]
@@ -81,11 +59,11 @@ def test_all_30_photo_urls_serve_jpeg():
             assert resp.headers["content-type"].startswith("image/jpeg"), url
             assert len(resp.content) > 10_000, url  # a real photo, not an empty file
             assert "max-age=86400" in resp.headers.get("cache-control", ""), url
-    assert len(seen) == 30  # 5 characters x 6 files, all distinct
+    assert len(seen) == 120  # 20 characters x 6 files, all distinct
 
 
 def test_photo_404s():
-    assert client.get("/static/photos/P06/avatar.jpg").status_code == 404
+    assert client.get("/static/photos/P21/avatar.jpg").status_code == 404
     assert client.get("/static/photos/P01/avatar.png").status_code == 404
     assert client.get("/static/photos/P01/does-not-exist.jpg").status_code == 404
     # (A literal ".." segment is normalized away by the HTTP client
