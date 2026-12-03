@@ -41,6 +41,10 @@
     <string name="character_thread_count">Letters between you (%1$d)</string>
     <string name="character_topics">Favourite topics</string>
     <string name="character_locked">Not unlocked yet</string>
+    <string name="character_unlock_points">%1$d more points to unlock</string>
+    <string name="character_unlock_referrals">Invite %1$d more people to unlock</string>
+    <string name="character_unlock_queue">Opens after unlocking %1$d more pen pals</string>
+    <string name="character_coming_soon">Coming soon</string>
     <string name="character_age">%1$d years old</string>
     <string name="character_hobbies">Hobbies: %1$s</string>
     <string name="character_hobbies_title">Hobbies</string>

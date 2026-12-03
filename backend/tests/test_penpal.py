@@ -146,12 +146,12 @@ def test_membership_status_phase1_free():
 
 # ---------- characters ----------
 
-def test_characters_seed_p01_p05_only():
+def test_characters_seed_all_20_p06_p20_locked_by_default():
     tok = _new_device("char-device-001")
     r = client.get("/api/v1/characters", headers=_auth(tok))
     assert r.status_code == 200
     chars = r.json()
-    assert [c["id"] for c in chars] == ["P01", "P02", "P03", "P04", "P05"]
+    assert [c["id"] for c in chars] == [f"P{i:02d}" for i in range(1, 21)]
     p01 = chars[0]
     assert p01["name"] == "林澈" and p01["age"] == 26
     assert p01["occupation"] == "助理建筑师"
@@ -173,11 +173,15 @@ def test_characters_seed_p01_p05_only():
         "/static/photos/P01/candid2.jpg",
     ]
     assert all(p["is_placeholder"] is False for p in p01["candid_photos"])
-    assert all(c["unlocked"] is True for c in chars)
+    # Default pool is P01–P05 only; P06–P20 are seeded but locked.
+    assert all(c["unlocked"] is True for c in chars[:5])
+    assert all(c["unlocked"] is False for c in chars[5:])
 
-    # P06 is not seeded in M0
+    # P06 is seeded now (locked by default, not 404).
     r = client.get("/api/v1/characters/P06", headers=_auth(tok))
-    assert r.status_code == 404
+    assert r.status_code == 200
+    assert r.json()["unlocked"] is False
+    assert r.json()["name"] == "何以安"
 
     # Life history is verbatim in the DB seed and in the LLM context,
     # not invented on the fly.
@@ -448,13 +452,14 @@ def test_referral_counter_and_success_on_first_letter():
 def test_unlocks_entitlement_counts():
     device_id = "unlock-device-001"
     _new_device(device_id)
-    # 100 points -> entitled to P06 (first in UNLOCK_ORDER); P06 is not
-    # seeded in M0, so no row is granted yet — but the entitlement is computed.
+    # 100 points -> entitled to P06 (first in UNLOCK_ORDER); P06 is
+    # seeded now, so the unlock row is actually granted.
     for i in range(100):
         database.award_point(device_id, "write", ref_id=f"w{i}")
     assert database.points_balance(device_id) >= 100
     entitled = database.evaluate_unlocks(device_id)
     assert entitled == ["P06"]
+    assert "P06" in database.unlocked_character_ids(device_id)
     r = client.get("/api/v1/unlocks", headers=_auth(_new_device("unlock-device-002")))
     assert r.json()["thresholds"] == {"points": [100, 300], "referrals": [1, 10, 30, 40, 50]}
 
