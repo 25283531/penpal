@@ -18,10 +18,13 @@ import org.junit.Test
  */
 class VersionInfoTest {
 
+    // A real 64-hex SHA-256 (the parser requires one since 0.2.2, M12).
+    private val testSha256 = "0123456789abcdef".repeat(4)
+
     private fun validJson(
         versionCode: Int = 2,
         mandatory: Boolean = false,
-        sha256: String = "abc123",
+        sha256: String = testSha256,
         changelog: String = "修复了一些问题",
         changelogEn: String = "Fixed some issues"
     ): String = """
@@ -70,7 +73,7 @@ class VersionInfoTest {
         assertEquals("0.2.0", parsed.versionName)
         assertEquals("https://example.com/penpal-0.2.0.apk", parsed.apkUrl)
         assertEquals(1234567L, parsed.apkSize)
-        assertEquals("abc123", parsed.apkSha256)
+        assertEquals(testSha256, parsed.apkSha256)
         assertEquals("修复了一些问题", parsed.changelog)
         assertEquals("Fixed some issues", parsed.changelogEn)
         assertTrue(parsed.mandatory)
@@ -82,10 +85,25 @@ class VersionInfoTest {
         assertFalse(parseVersionJson(json)!!.mandatory)
     }
 
+    // Audit M12: apkSha256 is mandatory since 0.2.2 — an empty,
+    // missing or malformed hash rejects the whole manifest, so the
+    // hash check can no longer be skipped by leaving the field blank.
     @Test
-    fun emptySha256_becomesNull_hashCheckSkipped() {
-        val json = validJson(sha256 = "")
-        assertNull(parseVersionJson(json)!!.apkSha256)
+    fun emptySha256_returnsNull() {
+        assertNull(parseVersionJson(validJson(sha256 = "")))
+    }
+
+    @Test
+    fun missingSha256_returnsNull() {
+        val json = validJson().replace(Regex("\"apkSha256\": \"[0-9a-f]+\",\\s*"), "")
+        assertNull(parseVersionJson(json))
+    }
+
+    @Test
+    fun malformedSha256_returnsNull() {
+        assertNull(parseVersionJson(validJson(sha256 = "abc123")))
+        assertNull(parseVersionJson(validJson(sha256 = "z".repeat(64))))
+        assertNull(parseVersionJson(validJson(sha256 = "0".repeat(63))))
     }
 
     @Test
@@ -159,6 +177,20 @@ class VersionInfoTest {
                 validJson().replace(
                     "https://example.com/penpal-0.2.0.apk",
                     "ftp://example.com/penpal.apk"
+                )
+            )
+        )
+    }
+
+    @Test
+    fun httpApkUrl_returnsNull() {
+        // Audit M12: downloads only over https — an http URL rejects
+        // the whole manifest, even though the host is the same.
+        assertNull(
+            parseVersionJson(
+                validJson().replace(
+                    "https://example.com/penpal-0.2.0.apk",
+                    "http://example.com/penpal-0.2.0.apk"
                 )
             )
         )
@@ -244,18 +276,19 @@ class VersionInfoTest {
     }
 
     @Test
-    fun verifyApk_emptyHash_onlyChecksSize() {
+    fun verifyApk_emptyHash_fails() {
+        // Audit M12: a blank expected hash fails outright — there is
+        // no "size only" path any more, even for a correct size.
         val bytes = "fake apk bytes".toByteArray()
         val file = tempFileWith(bytes)
-        assertTrue(verifyDownloadedApk(file, bytes.size.toLong(), null))
-        assertTrue(verifyDownloadedApk(file, bytes.size.toLong(), ""))
-        assertFalse(verifyDownloadedApk(file, bytes.size + 1L, null))
+        assertFalse(verifyDownloadedApk(file, bytes.size.toLong(), ""))
+        assertFalse(verifyDownloadedApk(file, bytes.size.toLong(), "   "))
     }
 
     @Test
     fun verifyApk_missingFile_fails() {
         assertFalse(
-            verifyDownloadedApk(File("/nonexistent/penpal.apk"), 10L, null)
+            verifyDownloadedApk(File("/nonexistent/penpal.apk"), 10L, testSha256)
         )
     }
 }

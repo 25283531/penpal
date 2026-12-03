@@ -43,6 +43,13 @@ data class LetterEntity(
     @PrimaryKey val id: Int,
     val characterId: String,
     val direction: String,
+    /**
+     * Letter body, AES-256-GCM encrypted (audit H5) — see
+     * LetterTextCrypto and the repository mapping. The plaintext is
+     * NEVER stored in this table: [PenpalRepository] encrypts on
+     * write and decrypts on read. A value that cannot be decrypted
+     * reads back as "" and is replaced by the next server refresh.
+     */
     val text: String,
     val status: String?,
     val replyDueAt: String?,
@@ -69,6 +76,9 @@ interface CharacterDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(characters: List<CharacterEntity>)
+
+    @Query("DELETE FROM characters")
+    suspend fun clearAll()
 }
 
 @Dao
@@ -87,16 +97,25 @@ interface LetterDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(letter: LetterEntity)
+
+    @Query("DELETE FROM letters")
+    suspend fun clearAll()
 }
 
 // ---------- Database ----------
 
+// v4 encrypts letter text at rest (audit H5): LetterEntity.text holds
+// AES-256-GCM ciphertext (see LetterTextCrypto + the repository
+// mapping). The upgrade uses the existing destructive migration — the
+// old plaintext letter cache is dropped, not re-encrypted row by row,
+// and rebuilt from the server on the next refresh (every letter still
+// exists server-side).
 // v3 adds character candidPhotos (cached for future reply attachments).
 // v2 adds character gender/motto/city/photos and letter
 // user_read_at / character_read_at / expected_reply_at /
 // delivery_stage(_text). Pre-release app: destructive migration is fine
 // (the cache is rebuilt from the server on next refresh).
-@Database(entities = [CharacterEntity::class, LetterEntity::class], version = 3, exportSchema = false)
+@Database(entities = [CharacterEntity::class, LetterEntity::class], version = 4, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun characterDao(): CharacterDao
     abstract fun letterDao(): LetterDao

@@ -17,7 +17,9 @@
 
     <application
         android:name=".PenpalApp"
-        android:allowBackup="true"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
@@ -38,7 +40,8 @@
         <!-- WorkManager reschedules itself after reboot; no receiver needed. -->
 
         <!-- Serves downloaded update APKs to the system installer.
-             Only the app-private external Downloads dir is shared. -->
+             Only the app-private internal files dir is shared
+             (UpdateDownloader writes penpal-update.apk there). -->
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

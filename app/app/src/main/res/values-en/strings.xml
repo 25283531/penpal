@@ -139,6 +139,7 @@
     <string name="account_captcha_load_failed">Couldn\'t load the captcha: the server is unreachable. Please try again later.</string>
     <string name="account_register_success">Registration complete</string>
     <string name="account_register_hint">You\'re already signed in — no need to enter your password again. You can use the app without verifying your email; verification is only needed to change or recover your password.</string>
+    <string name="account_register_check_email">Please check your email and follow the instructions there to verify, then sign in.</string>
     <string name="account_verify_later">Verify later</string>
     <string name="account_verify_go_home">Verify later, back to Home</string>
     <string name="account_go_write">Write a letter first</string>
@@ -212,7 +213,6 @@
     <string name="err_session_expired">Your session has expired. Please sign in again.</string>
     <string name="err_invalid_email">That email address doesn\'t look right.</string>
     <string name="err_password_too_short">Your password must be at least 8 characters.</string>
-    <string name="err_email_registered">This email is already registered. Please sign in instead.</string>
     <string name="err_invalid_credentials">The email or password is incorrect.</string>
     <string name="err_invalid_request">The request was invalid. Please check your input and try again.</string>
     <string name="err_code_invalid">The verification code is incorrect or has expired. Please request a new one.</string>

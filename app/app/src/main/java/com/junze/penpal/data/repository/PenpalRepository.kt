@@ -34,6 +34,7 @@ import com.junze.penpal.data.api.VerifyResponse
 import com.junze.penpal.data.local.AppDatabase
 import com.junze.penpal.data.local.CharacterEntity
 import com.junze.penpal.data.local.LetterEntity
+import com.junze.penpal.data.local.LetterTextCrypto
 import com.junze.penpal.data.prefs.SettingsStore
 import com.junze.penpal.ui.components.DeviceAuthException
 import com.junze.penpal.ui.components.SessionExpiredException
@@ -168,9 +169,13 @@ class PenpalRepository(
      * Backend responses are flat (email / email_verified at top level);
      * a nested `user` object is accepted as a fallback. Registering /
      * logging in also retires the anonymous identity on this device and
-     * stores the virtual-world name the user chose. */
+     * stores the virtual-world name the user chose. A response without
+     * a token stores nothing — callers must check for that first
+     * (see [register]: a token-less 200 is the generic "already
+     * registered" reply, not a login). */
     private suspend fun saveAccountSession(response: AuthResponse) {
-        settings.saveToken(response.token)
+        val token = response.token
+        if (!token.isNullOrBlank()) settings.saveToken(token)
         val email = response.user?.email ?: response.email
         if (email != null) settings.saveAccountEmail(email)
         val verified = response.user?.emailVerified ?: response.emailVerified
@@ -221,15 +226,36 @@ class PenpalRepository(
      * migrates the trial period's data into the new account and retires
      * the anonymous identity. From then on the email account is the only
      * identity on this device.
+     *
+     * Anti-enumeration (audit M6): when the email is already
+     * registered the backend answers HTTP 200 with a generic message
+     * and NO token. That is [RegisterOutcome.CheckEmail] — the app
+     * shows one generic "check your email" notice, stores nothing
+     * and does NOT log the user in.
      */
+    sealed interface RegisterOutcome {
+        /** A new account: the token is stored, the user is logged in. */
+        data class LoggedIn(val response: AuthResponse) : RegisterOutcome
+
+        /** Generic 200 without a token (already-registered email):
+         * show the generic notice, stay on the register page. */
+        data object CheckEmail : RegisterOutcome
+    }
+
     suspend fun register(
         email: String, password: String, birthDate: String, captchaToken: String, captchaText: String,
         displayName: String
-    ): Result<AuthResponse> = runCatching {
+    ): Result<RegisterOutcome> = runCatching {
         val (deviceId, deviceToken) = anonymousLink()
-        apiClient.service().register(
+        val response = apiClient.service().register(
             RegisterRequest(email, password, birthDate, captchaToken, captchaText, displayName, deviceId, deviceToken)
-        ).also { saveAccountSession(it) }
+        )
+        if (response.token.isNullOrBlank()) {
+            RegisterOutcome.CheckEmail
+        } else {
+            saveAccountSession(response)
+            RegisterOutcome.LoggedIn(response)
+        }
     }
 
     suspend fun sendCode(
@@ -248,12 +274,17 @@ class PenpalRepository(
      * Log in with email. When the current session is still anonymous, the
      * anonymous device is handed over for the same one-time migration as
      * register (accounts registered before the merge existed). Afterwards
-     * the email account is the only identity.
+     * the email account is the only identity. A response without a token
+     * is a server error, not a login — it fails generically.
      */
     suspend fun loginEmail(email: String, password: String): Result<AuthResponse> = runCatching {
         val (deviceId, deviceToken) = anonymousLink()
-        apiClient.service().loginEmail(LoginEmailRequest(email, password, deviceId, deviceToken))
-            .also { saveAccountSession(it) }
+        val response = apiClient.service().loginEmail(LoginEmailRequest(email, password, deviceId, deviceToken))
+        if (response.token.isNullOrBlank()) {
+            throw IllegalStateException("login response without token")
+        }
+        saveAccountSession(response)
+        response
     }
 
     /** Server-truth profile (email + virtual-world name); syncs the local
@@ -277,18 +308,31 @@ class PenpalRepository(
         }
 
     /**
-     * Log out of the email account. The anonymous identity stays retired:
-     * the session is simply cleared and the UI asks the user to sign in
-     * again — the app never silently creates a fresh anonymous account
-     * (its letters / points would be empty). On a device that never
+     * Log out of the email account (audit H1 companion): first tell
+     * the backend to revoke the token (POST /api/v1/auth/logout),
+     * then clear the local token and the cached letters/characters
+     * and return to the signed-out state. The server call is best
+     * effort — if it fails (offline, or an older server that does not
+     * have the endpoint yet) the local logout still happens, so the
+     * user is never stuck signed in; the next sign-in issues a fresh
+     * token. The anonymous identity stays retired: the session is
+     * simply cleared and the UI asks the user to sign in again — the
+     * app never silently creates a fresh anonymous account (its
+     * letters / points would be empty). On a device that never
      * registered, the old behaviour (anonymous re-auth) is kept.
      */
     suspend fun logout(): Result<Unit> = runCatching {
         val retired = isAnonymousRetired()
+        val header = settings.token.first()?.takeIf { it.isNotBlank() }?.let { "Bearer $it" }
+        if (header != null) {
+            runCatching { apiClient.service().logout(header) }
+        }
         settings.saveToken(null)
         settings.saveAccountEmail(null)
         settings.saveEmailVerified(false)
         settings.saveDisplayName(null)
+        db.letterDao().clearAll()
+        db.characterDao().clearAll()
         if (!retired) authenticate()
         Unit
     }
@@ -442,7 +486,12 @@ class PenpalRepository(
     )
 
     private fun LetterDto.toEntity() = LetterEntity(
-        id = id, characterId = characterId, direction = direction, text = text,
+        id = id, characterId = characterId, direction = direction,
+        // Encrypted at rest (audit H5): the plaintext body never
+        // reaches the database file. Encryption failure stores "" —
+        // the cached copy is lost, but the server still holds the
+        // letter and the next refresh restores it.
+        text = runCatching { LetterTextCrypto.encrypt(text) }.getOrElse { "" },
         status = status, replyDueAt = replyDueAt, isFirst = isFirst,
         aiGenerated = aiGenerated, readAt = readAt, createdAt = createdAt,
         userReadAt = userReadAt, characterReadAt = characterReadAt,
@@ -451,7 +500,12 @@ class PenpalRepository(
     )
 
     private fun LetterEntity.toDto() = LetterDto(
-        id = id, characterId = characterId, direction = direction, text = text,
+        id = id, characterId = characterId, direction = direction,
+        // Decrypt failure (corrupt row, or a plaintext row left by an
+        // older version) reads back as "" — replaced by the next
+        // server refresh, never written back in plaintext.
+        text = if (text.isEmpty()) "" else
+            runCatching { LetterTextCrypto.decrypt(text) }.getOrElse { "" },
         status = status, replyDueAt = replyDueAt, isFirst = isFirst,
         aiGenerated = aiGenerated,
         aiLabel = if (aiGenerated == true) "AI 生成" else null,

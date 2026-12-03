@@ -8,6 +8,8 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import java.util.UUID
@@ -15,20 +17,33 @@ import java.util.UUID
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "penpal_settings")
 
 /**
- * Small persistent settings: device id (generated once), auth token,
- * logged-in account email + whether that email is verified.
+ * Small persistent settings: device id, logged-in account email +
+ * whether that email is verified.
+ *
+ * The auth token does NOT live here any more (audit H5): it lives
+ * in [TokenStore] (EncryptedSharedPreferences). This class still
+ * owns the token's Flow / save API so callers do not change, and it
+ * runs the one-time migration of a token stored by an older version
+ * in plaintext DataStore (see [migrateLegacyToken], called once
+ * from PenpalApp.onCreate before anything reads the token).
  * The backend address is built into the app (ApiClient.DEFAULT_BASE_URL)
  * and is deliberately NOT stored here — the user cannot change it.
  */
 class SettingsStore(context: Context) {
 
     private val store = context.applicationContext.dataStore
+    private val tokenStore = TokenStore(context.applicationContext)
 
     val deviceId: Flow<String> = store.data.map { prefs ->
         prefs[KEY_DEVICE_ID] ?: ""
     }
 
-    val token: Flow<String?> = store.data.map { prefs -> prefs[KEY_TOKEN] }
+    /**
+     * The current auth token, from encrypted storage. Backed by a
+     * StateFlow seeded at construction; [saveToken] keeps it in sync.
+     */
+    private val _token = MutableStateFlow(tokenStore.getToken())
+    val token: Flow<String?> = _token.asStateFlow()
 
     val accountEmail: Flow<String?> = store.data.map { prefs -> prefs[KEY_ACCOUNT_EMAIL] }
 
@@ -84,8 +99,27 @@ class SettingsStore(context: Context) {
     }
 
     suspend fun saveToken(token: String?) {
-        store.edit { prefs ->
-            if (token == null) prefs.remove(KEY_TOKEN) else prefs[KEY_TOKEN] = token
+        tokenStore.saveToken(token)
+        _token.value = token
+    }
+
+    /**
+     * One-time migration (0.2.2, audit H5): a token written by an
+     * older version into plaintext DataStore is moved into encrypted
+     * storage and deleted from DataStore. Runs once at app start
+     * (PenpalApp.onCreate), before any repository call reads the
+     * token. Safe to call again: when encrypted storage already
+     * holds a token the legacy value is stale and only deleted, and
+     * when there is no legacy value it is a no-op.
+     */
+    suspend fun migrateLegacyToken() {
+        val legacy = store.data.map { it[KEY_TOKEN] }.first()
+        if (!legacy.isNullOrBlank() && tokenStore.getToken().isNullOrBlank()) {
+            tokenStore.saveToken(legacy)
+            _token.value = legacy
+        }
+        if (legacy != null) {
+            store.edit { it.remove(KEY_TOKEN) }
         }
     }
 

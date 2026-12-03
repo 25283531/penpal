@@ -108,9 +108,15 @@ data class AccountDto(
  * email, email_verified — there is NO nested `user` object and NO
  * `email_sent` (registration sends no email; verification uses send-code).
  * The nested-user fields are kept only as a fallback if the backend
- * ever nests them. */
+ * ever nests them.
+ *
+ * [token] is nullable on purpose (audit M6): for an already-registered
+ * email the backend answers HTTP 200 with a generic message and NO
+ * token. Callers must treat a missing token as "not logged in"
+ * (see PenpalRepository.register) — never store a null token as a
+ * session. */
 data class AuthResponse(
-    val token: String,
+    val token: String? = null,
     val deviceId: String? = null,
     val email: String? = null,
     val emailVerified: Boolean? = null,
@@ -412,6 +418,13 @@ interface ApiService {
 
     @POST("auth/login-email")
     suspend fun loginEmail(@Body request: LoginEmailRequest): AuthResponse
+
+    /** Revoke the current token (audit H1 companion). The app clears
+     * its local session regardless of the outcome — see
+     * PenpalRepository.logout — so this is best effort from the
+     * caller's side; the server revokes when the endpoint exists. */
+    @POST("auth/logout")
+    suspend fun logout(@Header("Authorization") token: String): GenericOkResponse
 
     /** Profile for the 我的 page: email account + virtual-world name. */
     @GET("auth/me")

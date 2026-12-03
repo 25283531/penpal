@@ -43,7 +43,9 @@ android {
         // rule is safe for this app's lifetime; the require() below fails the
         // build loudly instead of silently overflowing if that ever changes.
         // versionName is still bumped by hand per release (0.2.0 = P06–P20
-        // character data + in-app update check; 0.2.1 = HTTPS switch).
+        // character data + in-app update check; 0.2.1 = HTTPS switch;
+        // 0.2.2 = security fixes: encrypted token/letter storage, cert
+        // pinning, update verification hardening).
         val buildDate = LocalDate.now(ZoneId.of("Asia/Shanghai"))
             .format(DateTimeFormatter.BASIC_ISO_DATE) // yyyyMMdd
         val buildNo = (project.findProperty("buildNo") as String?)
@@ -54,7 +56,7 @@ android {
                 "date-based YYYYMMDDNN rule no longer fits in an int"
         }
         versionCode = generatedVersionCode
-        versionName = "0.2.1"
+        versionName = "0.2.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -105,8 +107,12 @@ dependencies {
     implementation(libs.androidx.room.ktx)
     ksp(libs.androidx.room.compiler)
 
-    // DataStore (device id, token, account email, verification state)
+    // DataStore (device id, account email, verification state)
     implementation(libs.androidx.datastore.preferences)
+
+    // EncryptedSharedPreferences (auth token — H5: the token must
+    // never sit in plaintext DataStore where a backup can lift it)
+    implementation(libs.androidx.security.crypto)
 
     // WorkManager (daily local reminders)
     implementation(libs.androidx.work.runtime.ktx)

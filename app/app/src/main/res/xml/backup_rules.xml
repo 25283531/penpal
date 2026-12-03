@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Full-backup rules for Android 11 and below (dataExtractionRules
+     only applies on API 31+). allowBackup is false, so this is a
+     second layer: even if allowBackup is ever flipped back on, no
+     shared prefs, database, file or external file is included. -->
+<full-backup-content>
+    <exclude domain="sharedpref" path="." />
+    <exclude domain="database" path="." />
+    <exclude domain="file" path="." />
+    <exclude domain="external" path="." />
+</full-backup-content>

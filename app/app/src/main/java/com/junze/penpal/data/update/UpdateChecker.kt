@@ -5,6 +5,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.concurrent.TimeUnit
+import com.junze.penpal.data.api.CertificatePins
 
 /**
  * Fetches version.json over the existing OkHttp stack (no new
@@ -32,7 +33,7 @@ class UpdateChecker(
         const val VERSION_JSON_URL =
             "https://152.136.230.132:32124/d/friend/version.json"
 
-        private fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
+        private fun defaultClient(): OkHttpClient = CertificatePins.pinnedClientBuilder()
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.SECONDS)
             .build()

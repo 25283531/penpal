@@ -15,7 +15,6 @@ import com.junze.penpal.data.update.shouldAutoCheckToday
 import com.junze.penpal.data.update.verifyDownloadedApk
 import com.junze.penpal.ui.components.Notice
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
@@ -42,14 +41,17 @@ sealed interface UpdateUiState {
 }
 
 /**
- * Owns the whole update flow: auto check (at most one popup a day),
+ * Owns the whole update flow: auto check (at most one non-mandatory
+ * popup a day; mandatory updates check on every Home entry),
  * manual check, download with progress, and verification.
  *
  * Auto check is silent on every failure: no network, missing
  * version.json, bad JSON — the state just returns to Idle. The
- * "last auto-check date" is only recorded after a check that
- * actually got a parseable answer, so a failed attempt retries on
- * the next Home visit instead of losing the whole day.
+ * "last auto-check date" is recorded only after the user has acted
+ * on the popup (dismiss / start download) or when the check finds
+ * nothing to show, so a failed attempt — or an app killed with the
+ * dialog unseen — retries on the next Home visit instead of losing
+ * the whole day. Mandatory updates never record the date.
  *
  * Manual check always answers: "already the latest" or the update
  * dialog, or one failure message via [manualMessage] (consumed by
@@ -79,15 +81,22 @@ class AppUpdateViewModel(
 
     private var downloadJob: Job? = null
 
-    /** Automatic check on entering Home. Gated to at most one popup
-     * per day; the fetch itself may run again after a failed attempt
-     * (see the class doc). Safe to call on every Home visit. */
+    /** Automatic check on entering Home. Safe to call on every Home visit.
+     *
+     * Audit M14: the "last auto-check date" used to be recorded BEFORE
+     * the update dialog was shown, so killing the app with the dialog
+     * up silenced the rest of the day. It is now recorded only after
+     * the user has actually acted on the dialog (see [dismissUpdate]
+     * / [startDownload]) — or when the check finds nothing to show,
+     * where recording loses nothing. A mandatory update never records
+     * the date at all and skips the once-a-day throttle: the fetch
+     * runs on every Home entry, so a mandatory update published
+     * after a non-mandatory one was dismissed the same day still
+     * shows up immediately. */
     fun checkAuto() {
         if (_state.value != UpdateUiState.Idle) return
         viewModelScope.launch {
             val today = LocalDate.now().toString()
-            val last = settings.lastAutoUpdateCheckDate.first()
-            if (!shouldAutoCheckToday(last, today)) return@launch
             _state.value = UpdateUiState.Checking
             val info = checker.fetch()
             if (info == null) {
@@ -95,12 +104,29 @@ class AppUpdateViewModel(
                 _state.value = UpdateUiState.Idle
                 return@launch
             }
-            settings.saveLastAutoUpdateCheckDate(today)
-            _state.value = if (isUpdateAvailable(BuildConfig.VERSION_CODE, info)) {
-                UpdateUiState.Available(info)
-            } else {
-                UpdateUiState.Idle
+            if (!isUpdateAvailable(BuildConfig.VERSION_CODE, info)) {
+                // Nothing to show: recording the date loses nothing.
+                settings.saveLastAutoUpdateCheckDate(today)
+                _state.value = UpdateUiState.Idle
+                return@launch
             }
+            if (info.mandatory) {
+                // Mandatory updates bypass the once-a-day throttle
+                // entirely: no date is ever recorded for them, and
+                // the dialog shows on every Home entry until installed.
+                _state.value = UpdateUiState.Available(info)
+                return@launch
+            }
+            // Non-mandatory: at most one popup a day. The date is
+            // recorded only once the user acts on the dialog
+            // (dismiss / start download), so killing the app with
+            // the dialog unseen does not silence the rest of the day.
+            val last = settings.lastAutoUpdateCheckDate.first()
+            if (!shouldAutoCheckToday(last, today)) {
+                _state.value = UpdateUiState.Idle
+                return@launch
+            }
+            _state.value = UpdateUiState.Available(info)
         }
     }
 
@@ -127,44 +153,41 @@ class AppUpdateViewModel(
         }
     }
 
-    /** Starts the DownloadManager download for the offered version. */
+    /** Starts the download for the offered version, streaming the
+     * APK to internal storage (see UpdateDownloader). The user has
+     * acted on the dialog, so for a non-mandatory update this is
+     * also when the once-a-day date is recorded (audit M14). */
     fun startDownload() {
         val info = (_state.value as? UpdateUiState.Available)?.info ?: return
-        viewModelScope.launch {
-            val downloadId = downloader.enqueue(info)
-            if (downloadId == null) {
-                _manualMessage.value = Notice(R.string.update_download_failed)
-                _state.value = UpdateUiState.Idle
-                return@launch
+        recordAutoCheckDate(info)
+        _state.value = UpdateUiState.Downloading(0)
+        downloadJob = viewModelScope.launch {
+            val file = downloader.download(info) { progress ->
+                _state.value = UpdateUiState.Downloading(progress)
             }
-            _state.value = UpdateUiState.Downloading(0)
-            downloadJob = viewModelScope.launch {
-                while (true) {
-                    delay(PROGRESS_POLL_MS)
-                    when (val progress = downloader.progress(downloadId)) {
-                        null -> {
-                            _manualMessage.value =
-                                Notice(R.string.update_download_failed)
-                            _state.value = UpdateUiState.Idle
-                            return@launch
-                        }
-                        100 -> {
-                            val file = downloader.downloadedFile(downloadId)
-                            if (file == null ||
-                                !verifyDownloadedApk(file, info.apkSize, info.apkSha256)
-                            ) {
-                                _manualMessage.value =
-                                    Notice(R.string.update_verify_failed)
-                                _state.value = UpdateUiState.Idle
-                            } else {
-                                _state.value = UpdateUiState.ReadyToInstall(file)
-                            }
-                            return@launch
-                        }
-                        else -> _state.value = UpdateUiState.Downloading(progress)
-                    }
+            when {
+                file == null -> {
+                    _manualMessage.value = Notice(R.string.update_download_failed)
+                    _state.value = UpdateUiState.Idle
                 }
+                !verifyDownloadedApk(file, info.apkSize, info.apkSha256) -> {
+                    _manualMessage.value = Notice(R.string.update_verify_failed)
+                    _state.value = UpdateUiState.Idle
+                }
+                else -> _state.value = UpdateUiState.ReadyToInstall(file)
             }
+        }
+    }
+
+    /**
+     * Records "the user saw and acted on today's auto-check popup"
+     * (audit M14). Mandatory updates never record it — they bypass
+     * the once-a-day throttle and are re-checked on every Home entry.
+     */
+    private fun recordAutoCheckDate(info: VersionInfo) {
+        if (info.mandatory) return
+        viewModelScope.launch {
+            settings.saveLastAutoUpdateCheckDate(LocalDate.now().toString())
         }
     }
 
@@ -176,8 +199,13 @@ class AppUpdateViewModel(
     }
 
     /** Dismisses the update dialog ("Later", or back press on a
-     * non-mandatory update). The next auto popup waits until tomorrow. */
+     * non-mandatory update). The user has seen the popup, so for a
+     * non-mandatory update this is when the once-a-day date is
+     * recorded (audit M14) — the next auto popup waits until
+     * tomorrow. A mandatory update has no Later button. */
     fun dismissUpdate() {
+        val info = (_state.value as? UpdateUiState.Available)?.info
+        if (info != null) recordAutoCheckDate(info)
         _state.value = UpdateUiState.Idle
     }
 
@@ -202,10 +230,6 @@ class AppUpdateViewModel(
 
     fun clearManualMessage() {
         _manualMessage.value = null
-    }
-
-    companion object {
-        const val PROGRESS_POLL_MS = 500L
     }
 }
 

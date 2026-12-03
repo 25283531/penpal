@@ -9,7 +9,17 @@ on:
   pull_request:
     paths:
       - "app/**"
+  # Release builds: versionCode is YYYYMMDDNN (Asia/Shanghai date +
+  # per-day build number, see app/app/build.gradle.kts). Pass the
+  # build number explicitly so same-day rebuilds get a larger
+  # versionCode — e.g. the 0.2.2 release is buildNo 3 on 2026-12-03
+  # (versionCode 2026120303). Push / PR builds use the default (1).
   workflow_dispatch:
+    inputs:
+      buildNo:
+        description: "Build number of the day (NN in YYYYMMDDNN versionCode)"
+        required: false
+        default: "1"
 
 jobs:
   build:
@@ -48,7 +58,16 @@ jobs:
 
       - name: Build debug APK
         working-directory: app
-        run: gradle assembleDebug --stacktrace
+        run: gradle assembleDebug -PbuildNo=${{ inputs.buildNo || '1' }} --stacktrace
+
+      # The release's version identity, straight from the built APK:
+      # a wrong versionCode (e.g. a same-day rebuild without a larger
+      # -PbuildNo) must be visible here, before the APK is published.
+      - name: Verify APK version
+        run: |
+          AAPT2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | head -n 1)
+          echo "aapt2: $AAPT2"
+          "$AAPT2" dump badging app/app/build/outputs/apk/debug/app-debug.apk | grep -E "^package: "
 
       # On failure, keep the JUnit XML (expected/actual per test) so a
       # failing navigation assertion can be read instead of guessed.
