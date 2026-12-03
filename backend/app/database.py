@@ -369,14 +369,16 @@ def _migrate_columns() -> None:
 
 
 def _seed_characters() -> None:
-    """Seed P01–P05 from app/characters.py (fixed text). Idempotent:
-    existing rows are left alone so a future edit of the seed does not
-    silently rewrite a live character — except the profile/photo
-    fields (city/motto/photos/candid_photos/photo_url/photo_status),
-    which are backfilled where they are still NULL / "pending" /
-    placeholders, because no live data ever lived in them. This is
-    what heals an already-deployed DB whose rows were seeded when
-    photos were still pending."""
+    """Seed all 20 characters from app/characters.py (fixed text).
+    Idempotent: existing rows are left alone so a future edit of the
+    seed does not silently rewrite a live character — except the
+    profile/photo fields (city/motto/photos/candid_photos/photo_url/
+    photo_status), which are backfilled where they are still NULL /
+    "pending" / placeholders, because no live data ever lived in them.
+    This is what heals an already-deployed DB whose rows were seeded
+    when photos were still pending — and what INSERTs P06–P20 into an
+    old DB that only has P01–P05 (INSERT OR IGNORE adds the missing
+    rows; the P01–P05 rows are untouched)."""
     with connect() as conn:
         for c in CHARACTERS:
             conn.execute(
@@ -1787,10 +1789,11 @@ def mark_referral_successful(referred_device_id: str) -> None:
 
 def evaluate_unlocks(device_id: str) -> list[str]:
     """Grant unlock rows for newly entitled characters (in UNLOCK_ORDER).
-    Entitlement = points unlocks + referral unlocks. M0 only seeds
-    P01–P05, so no new rows can be granted yet — the function returns
-    the entitled character ids (including unseeded P06+) so the logic
-    is testable, and grants rows for any that are seeded."""
+    Entitlement = points unlocks + referral unlocks. Only 7 unlock
+    slots exist today (2 points + 5 referral), so entitlement reaches
+    at most P12; P13–P20 stay locked until more unlock paths are added.
+    The function returns the entitled character ids and grants rows
+    for any that are seeded (all 20 are seeded now)."""
     entitled_n = points_unlocks(points_balance(device_id)) + referral_unlocks(referral_count(device_id))
     entitled = UNLOCK_ORDER[:entitled_n]
     now = _now_iso()
@@ -1809,8 +1812,12 @@ def evaluate_unlocks(device_id: str) -> list[str]:
 
 
 def unlocked_character_ids(device_id: str) -> list[str]:
-    """Characters this device may choose: default P01–P05 + granted unlocks."""
-    ids = [c["id"] for c in CHARACTERS]
+    """Characters this device may choose: the default-unlocked set
+    (`unlocked_by_default`, P01–P05) + granted unlocks. Locked
+    characters (P06–P20 unless granted) are NEVER in this list just
+    because they are seeded — CHARACTERS is the full catalogue, not
+    the default pool."""
+    ids = [c["id"] for c in CHARACTERS if c.get("unlocked_by_default")]
     with connect() as conn:
         rows = conn.execute(
             "SELECT character_id FROM unlocks WHERE device_id = ? ORDER BY character_id",

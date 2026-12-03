@@ -108,13 +108,28 @@ def test_character_detail_fields_complete():
     r = client.get("/api/v1/characters", headers=_auth(tok))
     assert r.status_code == 200
     chars = {c["id"]: c for c in r.json()}
-    assert set(chars) == {"P01", "P02", "P03", "P04", "P05"}
+    assert set(chars) == {f"P{i:02d}" for i in range(1, 21)}
     expected = {
         "P01": ("男", "male", 26, "上海"),
         "P02": ("女", "female", 29, "北京"),
         "P03": ("男", "male", 34, "潍坊"),
         "P04": ("女", "female", 27, "杭州"),
         "P05": ("男", "male", 31, "武汉"),
+        "P06": ("男", "male", 24, "长沙"),
+        "P07": ("女", "female", 21, "南京"),
+        "P08": ("男", "male", 28, "合肥"),
+        "P09": ("女", "female", 26, "广州"),
+        "P10": ("女", "female", 32, "北京"),
+        "P11": ("男", "male", 68, "平顶山"),
+        "P12": ("男", "male", 55, "黔东南"),
+        "P13": ("男", "male", 42, "烟台"),
+        "P14": ("男", "male", 61, "苏州"),
+        "P15": ("女", "female", 36, "昆明"),
+        "P16": ("女", "female", 30, "哈尔滨"),
+        "P17": ("男", "male", 38, "成都"),
+        "P18": ("女", "female", 29, "天津"),
+        "P19": ("女", "female", 23, "南京"),
+        "P20": ("男", "male", 27, "西安"),
     }
     for cid, (_zh, gender, age, city) in expected.items():
         c = chars[cid]
