@@ -1,3 +1,7 @@
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -40,8 +44,8 @@ android {
         // build loudly instead of silently overflowing if that ever changes.
         // versionName is still bumped by hand per release (0.2.0 = P06–P20
         // character data + in-app update check).
-        val buildDate = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Shanghai"))
-            .format(java.time.format.DateTimeFormatter.BASIC_ISO_DATE) // yyyyMMdd
+        val buildDate = LocalDate.now(ZoneId.of("Asia/Shanghai"))
+            .format(DateTimeFormatter.BASIC_ISO_DATE) // yyyyMMdd
         val buildNo = (project.findProperty("buildNo") as String?)
             ?.toIntOrNull()?.coerceIn(1, 99) ?: 1
         val generatedVersionCode = (buildDate + buildNo.toString().padStart(2, '0')).toInt()
