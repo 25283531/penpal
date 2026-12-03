@@ -40,6 +40,9 @@ android {
 
     buildFeatures {
         compose = true
+        // AppUpdateViewModel reads BuildConfig.VERSION_CODE; AGP does not
+        // generate BuildConfig unless this is set explicitly.
+        buildConfig = true
     }
 }
 

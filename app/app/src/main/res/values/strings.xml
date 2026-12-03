@@ -172,6 +172,22 @@
     <string name="about_text">笔友 · 慢信 + 虚拟笔友：选一位虚拟知己，慢慢写信，慢慢等回信。\n所有人物均为 AI 生成的虚拟人物，不是真人；回信由 AI 生成，并标有「AI 生成」。\n信件内容加密保存，管理员看不到任何单个用户的内容。</string>
     <string name="version">版本 0.1.0</string>
 
+    <!-- In-app update (version.json on Alist, DownloadManager, FileProvider install) -->
+    <string name="update_check">检查更新</string>
+    <string name="update_checking">正在检查更新…</string>
+    <string name="update_up_to_date">已是最新版本</string>
+    <string name="update_check_failed">检查更新失败，请检查网络后重试</string>
+    <string name="update_available_title">发现新版本 %1$s</string>
+    <string name="update_update_now">立即更新</string>
+    <string name="update_later">稍后再说</string>
+    <string name="update_mandatory_note">此版本为必须更新，请更新后继续使用。</string>
+    <string name="update_downloading">正在下载新版本…</string>
+    <string name="update_download_progress">已下载 %1$d%%</string>
+    <string name="update_download_failed">下载失败，请检查网络后重试</string>
+    <string name="update_verify_failed">安装包校验失败，请重新下载</string>
+    <string name="update_install_blocked">未开启“允许安装未知来源应用”，请在设置中开启后重试</string>
+    <string name="update_install_failed">安装失败，请重试</string>
+
     <string name="reminder_channel_name">回信提醒</string>
     <string name="reminder_channel_desc">早上和晚上的回信提醒</string>
     <string name="unread_channel_name">未读回信角标</string>
