@@ -41,6 +41,10 @@
     <string name="character_thread_count">往来信件（%1$d）</string>
     <string name="character_topics">常聊的话题</string>
     <string name="character_locked">尚未解锁</string>
+    <string name="character_unlock_points">再得 %1$d 分可解锁</string>
+    <string name="character_unlock_referrals">再邀请 %1$d 人可解锁</string>
+    <string name="character_unlock_queue">再解锁 %1$d 位笔友后开放</string>
+    <string name="character_coming_soon">即将开放</string>
     <string name="character_age">%1$d 岁</string>
     <string name="character_hobbies">爱好：%1$s</string>
     <string name="character_hobbies_title">兴趣爱好</string>
