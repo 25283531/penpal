@@ -21,7 +21,9 @@ import retrofit2.converter.gson.GsonConverterFactory
  */
 class ApiClient {
 
-    /** Fixed built-in server address (HTTPS only). */
+    /** Fixed built-in server address (plain HTTP to the public IP;
+     * see network_security_config.xml — cleartext is allowed only
+     * for 152.136.230.132). */
     val baseUrl: String = DEFAULT_BASE_URL
 
     private val service: ApiService = buildService(baseUrl)
@@ -48,6 +50,6 @@ class ApiClient {
 
     companion object {
         /** Built-in backend address. The app never lets the user change it. */
-        const val DEFAULT_BASE_URL = "https://penpal.250886.xyz:32123"
+        const val DEFAULT_BASE_URL = "http://152.136.230.132:32123"
     }
 }

@@ -30,7 +30,7 @@ class UpdateChecker(
 
     companion object {
         const val VERSION_JSON_URL =
-            "https://alist.250886.xyz:32123/d/friend/version.json"
+            "http://152.136.230.132:32124/d/friend/version.json"
 
         private fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
