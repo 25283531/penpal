@@ -52,7 +52,7 @@ PHOTO_SCENES = ("主生活照", "工作场景", "日常场景")
 # GET /static/photos/<PID>/<file>.jpg (see main.py). URLs are
 # RELATIVE paths on purpose: the same image serves from a local
 # dev server (:7000) and from the built-in app address
-# (https://penpal.250886.xyz:32123) — the client prepends its own
+# (http://152.136.230.132:32123) — the client prepends its own
 # base URL. Only the 6 final files per character are shipped; the
 # 18 rejected candidates per character stay out of the image.
 PHOTO_FILES = ("avatar.jpg", "life1.jpg", "life2.jpg", "life3.jpg",

@@ -2,12 +2,19 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- Network (penpal backend, fixed address, HTTPS) -->
+    <!-- Network (penpal backend, fixed address, plain HTTP to the
+         public server IP; cleartext allowed only for that IP — see
+         res/xml/network_security_config.xml) -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Local reminder notifications (Android 13+) -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- In-app update: install a downloaded APK (FileProvider + ACTION_VIEW).
+         The DownloadManager notification on Android 13+ is posted by the
+         system download provider; no extra permission is requested here —
+         the app already asks POST_NOTIFICATIONS at launch for reminders. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
         android:name=".PenpalApp"
@@ -15,6 +22,7 @@
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
+        android:networkSecurityConfig="@xml/network_security_config"
         android:supportsRtl="true"
         android:theme="@style/Theme.Penpal"
         tools:targetApi="34">
@@ -30,5 +38,17 @@
         </activity>
 
         <!-- WorkManager reschedules itself after reboot; no receiver needed. -->
+
+        <!-- Serves downloaded update APKs to the system installer.
+             Only the app-private external Downloads dir is shared. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 </manifest>

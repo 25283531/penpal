@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- FileProvider paths: only the app-private external Downloads dir,
+     where UpdateDownloader writes penpal-update.apk. -->
+<paths>
+    <external-files-path name="apk" path="Download/" />
+</paths>

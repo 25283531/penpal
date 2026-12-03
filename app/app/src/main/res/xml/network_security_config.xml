@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Cleartext (plain HTTP) is allowed ONLY for the public server IP
+     152.136.230.132 — the penpal backend (port 32123) and the Alist
+     file service (port 32124) both run there without TLS, because the
+     old domain is no longer used (no ICP filing, cannot resolve
+     to a bare-IP public server). Everything else stays HTTPS-only
+     (default cleartextTrafficPermitted=false). -->
+<network-security-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">152.136.230.132</domain>
+    </domain-config>
+</network-security-config>

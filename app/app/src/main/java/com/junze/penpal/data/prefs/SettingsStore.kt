@@ -55,6 +55,20 @@ class SettingsStore(context: Context) {
         prefs[KEY_LANGUAGE] ?: LANGUAGE_DEFAULT
     }
 
+    /**
+     * Date (yyyy-MM-dd) of the last automatic update check that got a
+     * parseable answer. The auto check pops at most once a day; a
+     * failed attempt records nothing so it retries on the next Home
+     * visit. Null = never auto-checked.
+     */
+    val lastAutoUpdateCheckDate: Flow<String?> = store.data.map { prefs ->
+        prefs[KEY_LAST_AUTO_UPDATE_CHECK_DATE]
+    }
+
+    suspend fun saveLastAutoUpdateCheckDate(date: String) {
+        store.edit { it[KEY_LAST_AUTO_UPDATE_CHECK_DATE] = date }
+    }
+
     suspend fun saveLanguage(code: String) {
         val normalized = if (code == LANGUAGE_EN) LANGUAGE_EN else LANGUAGE_DEFAULT
         store.edit { it[KEY_LANGUAGE] = normalized }
@@ -105,5 +119,7 @@ class SettingsStore(context: Context) {
         private val KEY_DISPLAY_NAME = stringPreferencesKey("display_name")
         private val KEY_ANONYMOUS_RETIRED = booleanPreferencesKey("anonymous_retired")
         private val KEY_LANGUAGE = stringPreferencesKey("language")
+        private val KEY_LAST_AUTO_UPDATE_CHECK_DATE =
+            stringPreferencesKey("last_auto_update_check_date")
     }
 }

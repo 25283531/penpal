@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.padding
@@ -26,6 +27,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
@@ -40,6 +42,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.junze.penpal.data.update.ApkInstaller
 import com.junze.penpal.ui.account.AccountScreen
 import com.junze.penpal.ui.account.AccountViewModel
 import com.junze.penpal.ui.home.HomeScreen
@@ -55,6 +58,10 @@ import com.junze.penpal.ui.letters.WriteLetterViewModel
 import com.junze.penpal.ui.components.LocaleHelper
 import com.junze.penpal.ui.me.MeScreen
 import com.junze.penpal.ui.me.MeViewModel
+import com.junze.penpal.ui.update.AppUpdateViewModel
+import com.junze.penpal.ui.update.UpdateDialog
+import com.junze.penpal.ui.update.UpdateDownloadDialog
+import com.junze.penpal.ui.update.UpdateUiState
 import com.junze.penpal.ui.privacy.PrivacyScreen
 import com.junze.penpal.ui.privacy.PrivacyViewModel
 import com.junze.penpal.ui.components.Notice
@@ -220,6 +227,52 @@ private fun MainScaffold(app: PenpalApp, onLanguageChange: (String) -> Unit) {
         factory = vmFactory { HomeViewModel(app.repository, app.settings) }
     )
 
+    // App update: one shared ViewModel for the whole scaffold — the
+    // auto check fires on entering Home, the manual check lives on
+    // the Me page, and the dialogs overlay whichever tab is open.
+    val updateViewModel: AppUpdateViewModel = viewModel(
+        factory = vmFactory { AppUpdateViewModel(app, app.settings) }
+    )
+    val updateState by updateViewModel.state.collectAsState()
+    val appLanguage by app.settings.language.collectAsState(initial = "zh")
+    val context = LocalContext.current
+
+    // Unknown-sources round-trip: when the user has not allowed this
+    // app to install APKs yet, they are sent to Settings; on return
+    // the pending APK install is retried (or they get one message).
+    val unknownSourcesLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        val pending = updateViewModel.pendingInstallFile ?: return@rememberLauncherForActivityResult
+        if (ApkInstaller.canInstallUnknownSources(context)) {
+            runCatching {
+                context.startActivity(ApkInstaller.installIntent(context, pending))
+            }.onFailure { updateViewModel.reportInstallFailed() }
+        } else {
+            updateViewModel.clearPendingInstall()
+        }
+    }
+
+    fun tryInstall(file: java.io.File) {
+        if (ApkInstaller.canInstallUnknownSources(context)) {
+            runCatching {
+                context.startActivity(ApkInstaller.installIntent(context, file))
+            }.onFailure { updateViewModel.reportInstallFailed() }
+            updateViewModel.markInstallStarted(file)
+        } else {
+            updateViewModel.markInstallStarted(file)
+            unknownSourcesLauncher.launch(
+                ApkInstaller.unknownSourcesSettingsIntent(context)
+            )
+        }
+    }
+
+    // A verified download hands the APK to the installer exactly once.
+    LaunchedEffect(updateState) {
+        val ready = updateState as? UpdateUiState.ReadyToInstall ?: return@LaunchedEffect
+        tryInstall(ready.file)
+    }
+
     // Whether an email account is registered: gates all write entries
     // (anonymous browsing is read-only). Null = not loaded yet.
     val registeredEmail by app.settings.accountEmail.collectAsState(initial = null)
@@ -229,6 +282,9 @@ private fun MainScaffold(app: PenpalApp, onLanguageChange: (String) -> Unit) {
         unreadViewModel.refresh()
         if (navBackStackEntry?.destination?.route == Routes.HOME) {
             homeViewModel.refresh()
+            // Auto update check: at most one popup a day (gated inside
+            // the ViewModel); silent on every failure.
+            updateViewModel.checkAuto()
         }
     }
 
@@ -397,6 +453,7 @@ private fun MainScaffold(app: PenpalApp, onLanguageChange: (String) -> Unit) {
                 )
                 MeScreen(
                     viewModel = vm,
+                    updateViewModel = updateViewModel,
                     onAccountClick = { navController.navigate(Routes.ACCOUNT) },
                     onPrivacyClick = { navController.navigate(Routes.PRIVACY) },
                     onLanguageChange = onLanguageChange
@@ -430,6 +487,22 @@ private fun MainScaffold(app: PenpalApp, onLanguageChange: (String) -> Unit) {
                     onBack = { navController.popBackStack() }
                 )
             }
+        }
+
+        // Update dialogs overlay whichever tab is open (auto check
+        // fires from Home, manual check from Me — one shared state).
+        when (val state = updateState) {
+            is UpdateUiState.Available -> UpdateDialog(
+                info = state.info,
+                language = appLanguage,
+                onUpdateNow = { updateViewModel.startDownload() },
+                onLater = { updateViewModel.dismissUpdate() }
+            )
+            is UpdateUiState.Downloading -> UpdateDownloadDialog(
+                progress = state.progress,
+                onCancel = { updateViewModel.cancelDownload() }
+            )
+            else -> Unit
         }
     }
 }
