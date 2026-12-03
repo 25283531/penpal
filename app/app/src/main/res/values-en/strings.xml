@@ -168,6 +168,22 @@
     <string name="about_text">Penpal · Slow letters + fictional pen pals: pick a fictional confidant, write slowly, and wait slowly for the reply.\nAll characters are AI-generated fictional people, not real people; replies are AI-generated and labelled “AI-generated”.\nLetters are stored encrypted — admins can\'t see any individual user\'s content.</string>
     <string name="version">Version 0.1.0</string>
 
+    <!-- In-app update (version.json on Alist, DownloadManager, FileProvider install) -->
+    <string name="update_check">Check for updates</string>
+    <string name="update_checking">Checking for updates…</string>
+    <string name="update_up_to_date">You\'re on the latest version</string>
+    <string name="update_check_failed">Couldn\'t check for updates. Please check your network and try again.</string>
+    <string name="update_available_title">New version %1$s available</string>
+    <string name="update_update_now">Update now</string>
+    <string name="update_later">Later</string>
+    <string name="update_mandatory_note">This is a mandatory update — please update to keep using the app.</string>
+    <string name="update_downloading">Downloading the new version…</string>
+    <string name="update_download_progress">Downloaded %1$d%%</string>
+    <string name="update_download_failed">Download failed. Please check your network and try again.</string>
+    <string name="update_verify_failed">The update file failed verification. Please download it again.</string>
+    <string name="update_install_blocked">Installing from unknown sources isn\'t allowed. Please enable it in Settings and try again.</string>
+    <string name="update_install_failed">Installation failed. Please try again.</string>
+
     <string name="reminder_channel_name">Reply reminders</string>
     <string name="reminder_channel_desc">Morning and evening reply reminders</string>
     <string name="unread_channel_name">Unread reply badge</string>

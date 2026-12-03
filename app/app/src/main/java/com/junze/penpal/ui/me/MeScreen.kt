@@ -64,6 +64,8 @@ import com.junze.penpal.ui.components.LocaleHelper
 import com.junze.penpal.ui.components.Notice
 import com.junze.penpal.ui.components.isValidDisplayName
 import com.junze.penpal.ui.components.userNotice
+import com.junze.penpal.ui.update.AppUpdateViewModel
+import com.junze.penpal.ui.update.UpdateUiState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -181,6 +183,7 @@ class MeViewModel(
 @Composable
 fun MeScreen(
     viewModel: MeViewModel,
+    updateViewModel: AppUpdateViewModel,
     onAccountClick: () -> Unit,
     onPrivacyClick: () -> Unit,
     onLanguageChange: (String) -> Unit = {}
@@ -204,6 +207,22 @@ fun MeScreen(
         noticeText?.let {
             snackbarHostState.showSnackbar(it)
             viewModel.clearNotice()
+        }
+    }
+
+    // Manual update check answers through the same snackbar ("already
+    // the latest" / check failed / download / verify / install
+    // failures). The update dialog itself is rendered at scaffold
+    // level, so this page only needs the message.
+    val updateState by updateViewModel.state.collectAsState()
+    val updateMessage by updateViewModel.manualMessage.collectAsState()
+    val updateMessageText = updateMessage?.let {
+        stringResource(it.resId, *it.args.toTypedArray())
+    }
+    LaunchedEffect(updateMessageText) {
+        updateMessageText?.let {
+            snackbarHostState.showSnackbar(it)
+            updateViewModel.clearManualMessage()
         }
     }
 
@@ -639,6 +658,37 @@ fun MeScreen(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                Spacer(modifier = Modifier.height(8.dp))
+                // Manual update check: one tap, one check, always an
+                // answer (snackbar, or the update dialog). While a
+                // check / download is running the row is disabled.
+                val updateBusy = updateState is UpdateUiState.Checking ||
+                    updateState is UpdateUiState.Downloading
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(enabled = !updateBusy) {
+                            updateViewModel.checkManual()
+                        }
+                        .padding(vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (updateBusy) {
+                            stringResource(R.string.update_checking)
+                        } else {
+                            stringResource(R.string.update_check)
+                        },
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Icon(
+                        Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
                 Spacer(modifier = Modifier.height(8.dp))
                 OutlinedButton(onClick = onPrivacyClick) {
                     Text(text = stringResource(R.string.privacy_policy))
