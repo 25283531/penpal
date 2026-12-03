@@ -37,16 +37,18 @@ jobs:
         with:
           gradle-version: "8.7"
 
+      # Unit tests run BEFORE the APK build: a failing test must fail the
+      # workflow before an APK is produced or uploaded. (This is the only
+      # test step: the post-build "Run unit tests" step that origin/main
+      # already had is folded into this one — running the same suite twice
+      # wastes a full build cycle.)
+      - name: Run unit tests
+        working-directory: app
+        run: gradle testDebugUnitTest --stacktrace
+
       - name: Build debug APK
         working-directory: app
         run: gradle assembleDebug --stacktrace
-
-      # Run the local unit tests (incl. the navigation tests that prove
-      # the bottom-tab destinations). Previously CI only assembled the
-      # APK, so unit tests were never executed anywhere.
-      - name: Run unit tests
-        working-directory: app
-        run: gradle :app:testDebugUnitTest --stacktrace
 
       # On failure, keep the JUnit XML (expected/actual per test) so a
       # failing navigation assertion can be read instead of guessed.

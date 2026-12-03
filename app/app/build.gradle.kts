@@ -1,3 +1,7 @@
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -13,8 +17,44 @@ android {
         applicationId = "com.junze.penpal"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
+        // ---- Versioning rule (2026-12-03, feature/update-versioning) ----
+        // versionCode = YYYYMMDDNN (int), computed from the BUILD DATE plus a
+        // per-day build number NN:
+        //   * YYYYMMDD = build date in Asia/Shanghai (pinned explicitly, NOT
+        //     the machine's local zone: CI runners run on UTC, so LocalDate.now()
+        //     without a zone could be a day behind a local Shanghai build).
+        //   * NN = build number of the day, 01..99, default 01. Pass it with
+        //     `-PbuildNo=N` on the Gradle command line, e.g.
+        //     `gradle assembleDebug -PbuildNo=2`.
+        //   * Example: first build on 2026-12-03 -> 2026120301.
+        // Why date-based instead of git commit count: GitHub Actions checks out
+        // a shallow clone by default (fetch-depth: 1), so `git rev-list --count`
+        // is wrong in CI unless the workflow opts into a full clone; the date
+        // rule behaves identically locally and in CI and needs no git history.
+        // Monotonicity: strictly increasing as long as (a) no more than 99
+        // builds happen in one day and (b) same-day rebuilds pass a larger
+        // -PbuildNo than the previous build that day. Two builds on the same
+        // day with the same (default) buildNo produce the SAME versionCode —
+        // for a RELEASE build always pass an explicit, increasing -PbuildNo and
+        // record it in the release notes / version.json. A rebuild on a later
+        // day is always larger, whatever NN was used before.
+        // Int limit: versionCode is a 32-bit signed int, max 2100000000.
+        // YYYYMMDDNN stays below that until the year 2100 (2099123199), so the
+        // rule is safe for this app's lifetime; the require() below fails the
+        // build loudly instead of silently overflowing if that ever changes.
+        // versionName is still bumped by hand per release (0.2.0 = P06–P20
+        // character data + in-app update check).
+        val buildDate = LocalDate.now(ZoneId.of("Asia/Shanghai"))
+            .format(DateTimeFormatter.BASIC_ISO_DATE) // yyyyMMdd
+        val buildNo = (project.findProperty("buildNo") as String?)
+            ?.toIntOrNull()?.coerceIn(1, 99) ?: 1
+        val generatedVersionCode = (buildDate + buildNo.toString().padStart(2, '0')).toInt()
+        require(generatedVersionCode in 1 until 2_100_000_000) {
+            "Generated versionCode $generatedVersionCode is out of range (max 2100000000); " +
+                "date-based YYYYMMDDNN rule no longer fits in an int"
+        }
+        versionCode = generatedVersionCode
+        versionName = "0.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
