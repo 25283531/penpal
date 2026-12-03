@@ -43,7 +43,7 @@ android {
         // rule is safe for this app's lifetime; the require() below fails the
         // build loudly instead of silently overflowing if that ever changes.
         // versionName is still bumped by hand per release (0.2.0 = P06–P20
-        // character data + in-app update check).
+        // character data + in-app update check; 0.2.1 = HTTPS switch).
         val buildDate = LocalDate.now(ZoneId.of("Asia/Shanghai"))
             .format(DateTimeFormatter.BASIC_ISO_DATE) // yyyyMMdd
         val buildNo = (project.findProperty("buildNo") as String?)
@@ -54,7 +54,7 @@ android {
                 "date-based YYYYMMDDNN rule no longer fits in an int"
         }
         versionCode = generatedVersionCode
-        versionName = "0.2.0"
+        versionName = "0.2.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
