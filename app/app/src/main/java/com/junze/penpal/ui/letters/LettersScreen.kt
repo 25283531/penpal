@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -46,6 +47,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -62,6 +64,7 @@ import com.junze.penpal.data.api.ApiClient
 import com.junze.penpal.data.api.CharacterDto
 import com.junze.penpal.data.api.CharacterPhotoDto
 import com.junze.penpal.data.api.LetterDto
+import com.junze.penpal.data.api.UnlocksDto
 import com.junze.penpal.data.prefs.SettingsStore
 import com.junze.penpal.data.repository.MAX_LETTER_CHARS
 import com.junze.penpal.data.repository.PenpalRepository
@@ -128,6 +131,17 @@ class CharactersViewModel(
     private val _charactersErrorSessionExpired = MutableStateFlow(false)
     val charactersErrorSessionExpired: StateFlow<Boolean> = _charactersErrorSessionExpired
 
+    /**
+     * Unlock progress from GET /unlocks (points / referral count /
+     * thresholds / entitled ids). Best-effort: a failed fetch leaves
+     * the last good value (null = never loaded), and locked cards
+     * then fall back to the static "coming soon" copy instead of
+     * inventing progress. Fetched on every refresh so the list's
+     * unlock copy tracks the real balance.
+     */
+    private val _unlocks = MutableStateFlow<UnlocksDto?>(null)
+    val unlocks: StateFlow<UnlocksDto?> = _unlocks
+
     init {
         refresh()
     }
@@ -137,6 +151,7 @@ class CharactersViewModel(
             _isLoading.value = true
             _charactersError.value = null
             _charactersErrorSessionExpired.value = false
+            repository.getUnlocks().onSuccess { _unlocks.value = it }
             repository.refreshCharacters()
                 .onSuccess {
                     _charactersError.value = null
@@ -173,6 +188,106 @@ class CharactersViewModel(
     }
 }
 
+// ---------- Locked characters (P06–P20) ----------
+
+/**
+ * Unlock order for locked characters, matching the backend
+ * (backend/app/characters.py UNLOCK_ORDER, database.evaluate_unlocks).
+ * Entitlement = points unlocks (100 -> 1, 300 -> another 1) +
+ * referral unlocks (1 / 10 / 30 / 40 / 50 referrals -> 1..5), so at
+ * most 7 characters can ever be earned: P06–P12. P13–P20 have no
+ * unlock path yet and are always "coming soon" — never invent one.
+ */
+val UNLOCK_ORDER = listOf(
+    "P06", "P07", "P08", "P09", "P10", "P11", "P12", "P13",
+    "P14", "P15", "P16", "P17", "P18", "P19", "P20"
+)
+
+/** How many locked characters an unlock path can ever grant (2 points + 5 referral). */
+const val MAX_EARNABLE_UNLOCKS = 7
+
+/** Fallback thresholds when GET /unlocks omits them (the server's own defaults). */
+val DEFAULT_POINTS_THRESHOLDS = listOf(100, 300)
+val DEFAULT_REFERRAL_MILESTONES = listOf(1, 10, 30, 40, 50)
+
+enum class UnlockHintKind { POINTS, REFERRALS, QUEUE, COMING_SOON }
+
+/**
+ * What a locked card / detail page tells the user. [remaining] is the
+ * points / people still needed (POINTS / REFERRALS) or the pen pals
+ * still ahead in the queue (QUEUE); unused for COMING_SOON.
+ */
+data class UnlockHint(val kind: UnlockHintKind, val remaining: Int = 0)
+
+/**
+ * The unlock copy for one locked character, from GET /unlocks data.
+ * - Next in line (P06–P12, first not yet entitled): progress on the
+ *   nearer of the two paths that would grant the next unlock — the
+ *   smaller remaining count wins, ties go to points.
+ * - Further back in the queue: how many pen pals are still ahead.
+ * - P13–P20, or no unlocks data at all: static "coming soon".
+ * Never called for unlocked characters; an id outside the unlock
+ * order also falls back to "coming soon".
+ */
+fun unlockHintFor(characterId: String, unlocks: UnlocksDto?): UnlockHint {
+    val index = UNLOCK_ORDER.indexOf(characterId)
+    if (index < 0 || index >= MAX_EARNABLE_UNLOCKS) return UnlockHint(UnlockHintKind.COMING_SOON)
+    if (unlocks == null) return UnlockHint(UnlockHintKind.COMING_SOON)
+    val entitled = unlocks.entitledCharacterIds?.size
+        ?: ((unlocks.pointsUnlocks ?: 0) + (unlocks.referralUnlocks ?: 0))
+    if (index < entitled) return UnlockHint(UnlockHintKind.COMING_SOON)
+    if (index > entitled) return UnlockHint(UnlockHintKind.QUEUE, index - entitled)
+    // Next in line: nearest remaining milestone on either path.
+    val pointsThresholds = unlocks.thresholds?.get("points")
+        ?.filter { it > 0 }?.sorted()?.takeIf { it.isNotEmpty() }
+        ?: DEFAULT_POINTS_THRESHOLDS
+    val referralMilestones = unlocks.thresholds?.get("referrals")
+        ?.filter { it > 0 }?.sorted()?.takeIf { it.isNotEmpty() }
+        ?: DEFAULT_REFERRAL_MILESTONES
+    val pointsRemaining = unlocks.points?.let { points ->
+        pointsThresholds.firstOrNull { it > points }?.minus(points)
+    }
+    val referralsRemaining = unlocks.referralCount?.let { refs ->
+        referralMilestones.firstOrNull { it > refs }?.minus(refs)
+    }
+    return when {
+        pointsRemaining != null && referralsRemaining != null ->
+            if (pointsRemaining <= referralsRemaining) {
+                UnlockHint(UnlockHintKind.POINTS, pointsRemaining)
+            } else {
+                UnlockHint(UnlockHintKind.REFERRALS, referralsRemaining)
+            }
+        pointsRemaining != null -> UnlockHint(UnlockHintKind.POINTS, pointsRemaining)
+        referralsRemaining != null -> UnlockHint(UnlockHintKind.REFERRALS, referralsRemaining)
+        else -> UnlockHint(UnlockHintKind.COMING_SOON)
+    }
+}
+
+/**
+ * Dating-page order: P01–P20 by id, unlocked and locked together.
+ * The order never reshuffles as characters unlock, so a person is
+ * always found by number; the locked state is shown on the card
+ * instead of moving people around. (The backend already returns
+ * ORDER BY id; this only guards the cached Room order.)
+ */
+fun sortCharactersForDating(characters: List<CharacterDto>): List<CharacterDto> =
+    characters.sortedBy { it.id }
+
+/** The write entry is open only for an unlocked character AND a
+ * registered (email) account — either gate alone keeps it shut. */
+fun canWriteToCharacter(character: CharacterDto, isRegistered: Boolean): Boolean =
+    character.unlocked && isRegistered
+
+/** Localised copy for an [UnlockHint] (used on locked cards and on the
+ * locked detail page's disabled write entry). */
+@Composable
+fun unlockHintText(hint: UnlockHint): String = when (hint.kind) {
+    UnlockHintKind.POINTS -> stringResource(R.string.character_unlock_points, hint.remaining)
+    UnlockHintKind.REFERRALS -> stringResource(R.string.character_unlock_referrals, hint.remaining)
+    UnlockHintKind.QUEUE -> stringResource(R.string.character_unlock_queue, hint.remaining)
+    UnlockHintKind.COMING_SOON -> stringResource(R.string.character_coming_soon)
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CharactersScreen(
@@ -185,9 +300,12 @@ fun CharactersScreen(
     val isLoading by viewModel.isLoading.collectAsState()
     val charactersError by viewModel.charactersError.collectAsState()
     val charactersErrorSessionExpired by viewModel.charactersErrorSessionExpired.collectAsState()
+    val unlocks by viewModel.unlocks.collectAsState()
 
-    // Locked characters are hidden (M0: P01–P05 are all unlocked by default).
-    val unlocked = characters.filter { it.unlocked }
+    // All 20 characters in P01–P20 order, locked ones included:
+    // locked cards are greyed out with a lock mark + unlock copy, and
+    // still open the full detail page (the write entry there is shut).
+    val sorted = sortCharactersForDating(characters)
 
     Scaffold(
         topBar = { TopAppBar(title = { Text(text = stringResource(R.string.characters_title)) }) }
@@ -236,7 +354,7 @@ fun CharactersScreen(
                                 text = stringResource(error.resId, *error.args.toTypedArray()),
                                 style = MaterialTheme.typography.bodyLarge
                             )
-                            if (unlocked.isNotEmpty()) {
+                            if (sorted.isNotEmpty()) {
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
                                     text = stringResource(R.string.characters_cached_notice),
@@ -259,7 +377,7 @@ fun CharactersScreen(
                     }
                 }
             }
-            if (unlocked.isEmpty() && !isLoading && error == null) {
+            if (sorted.isEmpty() && !isLoading && error == null) {
                 item {
                     EmptyBox(
                         message = stringResource(R.string.characters_empty),
@@ -267,8 +385,16 @@ fun CharactersScreen(
                     )
                 }
             }
-            items(unlocked, key = { it.id }) { character ->
-                CharacterCard(character = character, onClick = { onCharacterClick(character.id) })
+            items(sorted, key = { it.id }) { character ->
+                CharacterCard(
+                    character = character,
+                    onClick = { onCharacterClick(character.id) },
+                    unlockHint = if (character.unlocked) {
+                        null
+                    } else {
+                        unlockHintFor(character.id, unlocks)
+                    }
+                )
             }
             item { Spacer(modifier = Modifier.height(16.dp)) }
         }
@@ -355,10 +481,19 @@ fun CharacterAvatar(character: CharacterDto, size: androidx.compose.ui.unit.Dp) 
 }
 
 @Composable
-fun CharacterCard(character: CharacterDto, onClick: () -> Unit) {
+fun CharacterCard(
+    character: CharacterDto,
+    onClick: () -> Unit,
+    /** Null = unlocked (unchanged card); non-null = locked, greyed out
+     * with a lock mark + the unlock copy. The card stays clickable:
+     * the detail page shows the full profile, only writing is shut. */
+    unlockHint: UnlockHint? = null
+) {
+    val locked = unlockHint != null
     Card(
         modifier = Modifier
             .fillMaxWidth()
+            .then(if (locked) Modifier.alpha(0.72f) else Modifier)
             .clickable(onClick = onClick),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceVariant
@@ -382,7 +517,12 @@ fun CharacterCard(character: CharacterDto, onClick: () -> Unit) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = character.name,
-                    style = MaterialTheme.typography.titleMedium
+                    style = MaterialTheme.typography.titleMedium,
+                    color = if (locked) {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    }
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
@@ -414,6 +554,33 @@ fun CharacterCard(character: CharacterDto, onClick: () -> Unit) {
                         maxLines = 2
                     )
                 }
+                if (locked) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.Filled.Lock,
+                            contentDescription = stringResource(R.string.character_locked),
+                            modifier = Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = stringResource(R.string.character_locked),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(4.dp))
+                    unlockHint?.let { hint ->
+                        Text(
+                            text = unlockHintText(hint),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
             }
         }
     }
@@ -437,6 +604,7 @@ fun CharacterDetailScreen(
     var character by remember { mutableStateOf<CharacterDto?>(null) }
     val thread by viewModel.thread(characterId).collectAsState(initial = emptyList())
     val notice by viewModel.notice.collectAsState()
+    val unlocks by viewModel.unlocks.collectAsState()
 
     val snackbarHostState = remember { SnackbarHostState() }
     val noticeText = notice?.let { stringResource(it.resId, *it.args.toTypedArray()) }
@@ -644,7 +812,30 @@ fun CharacterDetailScreen(
                 }
             }
             item {
-                if (isRegistered) {
+                // Write gate, mirroring canWriteToCharacter's rule:
+                // locked OR unregistered keeps the entry shut; the two
+                // shut states say why (unlock copy vs register prompt).
+                if (!current.unlocked) {
+                    // Locked character: the full profile + photos above
+                    // stay visible, only the write entry is shut, with
+                    // the unlock copy underneath — never a dead button
+                    // with no reason, and never a way through to the
+                    // write screen (the server 403s locked writes too).
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {},
+                            enabled = false,
+                            modifier = Modifier.fillMaxWidth().height(48.dp)
+                        ) {
+                            Text(text = stringResource(R.string.character_write))
+                        }
+                        Text(
+                            text = unlockHintText(unlockHintFor(current.id, unlocks)),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                } else if (isRegistered) {
                     Button(
                         onClick = onWriteClick,
                         modifier = Modifier.fillMaxWidth().height(48.dp)
