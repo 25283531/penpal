@@ -7,8 +7,9 @@ gate for NEW email registrations:
 - under-18 (by birth date) refused with stable code age_under_18;
 - boundary: 18th birthday itself passes, one day before it refuses;
 - future dates and malformed dates refused;
-- legacy age-only clients keep the old behaviour (14+ gate,
-  14-17 minor_mode) and are marked age_source="legacy_age";
+- legacy age-only clients are REFUSED (H3, 2026-12-04): an age
+  number alone never registers any more — birth_date is required,
+  so the 18+ gate cannot be bypassed by omitting it;
 - birth date encrypted at rest (never plaintext) and never returned
   by any API (at most the `is_adult` flag);
 - anonymous device auth keeps NO age gate at all: any age or birth
@@ -186,40 +187,39 @@ def test_birth_date_wins_over_age():
     assert user["age"] == 30
 
 
-# ---------- legacy age-only clients keep working ----------
+# ---------- legacy age-only clients are now refused (H3) ----------
 
-def test_legacy_age_only_register_still_works():
+def test_legacy_age_only_register_refused():
+    # H3: birth_date is required for new registrations — an age
+    # number alone never registers any more, not even for adults.
     r = _register("bd-legacy30@example.com", age=30)
-    assert r.status_code == 200, r.text
-    body = r.json()
-    assert body["age"] == 30
-    assert body["is_adult"] is True
-    assert body["age_source"] == "legacy_age"
-    assert _raw_birth_date("users", "email", "bd-legacy30@example.com") is None
-    assert _raw_birth_date("devices", "device_id", body["device_id"]) is None
+    assert r.status_code == 400, r.text
+    assert r.json()["code"] == "birth_date_required"
+    assert database.get_user_by_email("bd-legacy30@example.com") is None
 
 
-def test_legacy_age_only_minor_keeps_old_gate():
-    # 14-17: old behaviour — registered, minor_mode on.
+def test_legacy_age_only_minor_refused():
+    # 14-17 by age number alone: previously minor_mode, now refused
+    # outright — the 18+ gate cannot be bypassed by omitting
+    # birth_date.
     r = _register("bd-legacy16@example.com", age=16)
-    assert r.status_code == 200, r.text
-    body = r.json()
-    assert body["minor_mode"] is True
-    assert body["is_adult"] is False
-    assert body["age_source"] == "legacy_age"
-    # Under 14: old gate still refuses.
+    assert r.status_code == 400, r.text
+    assert r.json()["code"] == "birth_date_required"
+    assert database.get_user_by_email("bd-legacy16@example.com") is None
+    # Under 14 by age number alone: likewise refused (birth date is
+    # checked before any age gate).
     r = _register("bd-legacy13@example.com", age=13)
     assert r.status_code == 400, r.text
-    assert r.json()["code"] == "underage_refused"
+    assert r.json()["code"] == "birth_date_required"
     assert database.get_user_by_email("bd-legacy13@example.com") is None
 
 
 def test_register_without_any_age_refused():
-    # Neither birth_date nor age: the old refusal (400 age_required),
-    # not a successful registration.
+    # Neither birth_date nor age: refused for the missing birth date
+    # (400 birth_date_required), not a successful registration.
     r = _register("bd-noage@example.com")
     assert r.status_code == 400, r.text
-    assert r.json()["code"] == "age_required"
+    assert r.json()["code"] == "birth_date_required"
     assert database.get_user_by_email("bd-noage@example.com") is None
 
 

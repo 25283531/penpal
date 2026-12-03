@@ -18,7 +18,7 @@ database.init_db()
 client = TestClient(app)
 
 OLD_PASSWORD = "TestPass123"
-NEW_PASSWORD = "NewPass456"
+NEW_PASSWORD = "NewPass45678"  # 12 chars: admin change-password now requires >= 12
 
 CHANGE_URL = "/api/v1/admin/change-password"
 
@@ -86,7 +86,14 @@ def test_change_password_too_short():
     })
     assert r.status_code == 400, r.text
     assert r.json()["code"] == "admin_password_too_short"
-    assert r.json()["detail"] == "新密码至少 8 位"
+    assert r.json()["detail"] == "新密码至少 12 位"
+    # an 11-char password is still too short under the 12-char rule
+    r = c.post(CHANGE_URL, json={
+        "current_password": OLD_PASSWORD, "new_password": "ElevenChar1",
+    })
+    assert r.status_code == 400, r.text
+    assert r.json()["code"] == "admin_password_too_short"
+    assert r.json()["detail"] == "新密码至少 12 位"
     # the password was not changed
     _login(OLD_PASSWORD)
     _login_fails(NEW_PASSWORD)

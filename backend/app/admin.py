@@ -29,6 +29,7 @@ own; the admin must present the key each time.
 """
 import hashlib
 import hmac
+import logging
 import secrets
 
 from cryptography.fernet import InvalidToken
@@ -39,6 +40,8 @@ from pydantic import BaseModel, Field
 
 from . import crypto, database
 from .llm import PROVIDER_NAMES
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/admin", tags=["admin"])
 
@@ -97,7 +100,29 @@ def _is_admin(request: Request) -> bool:
 
 
 class PasswordIn(BaseModel):
+    """Admin LOGIN: keeps the original 6-char minimum. An existing
+    (weak) admin password must never be locked out by validation
+    (422) — a wrong password is a 401, and the 12-char rule only
+    bites when the password is next CHANGED (see change-password)."""
     password: str = Field(..., min_length=6, max_length=128)
+
+
+class SetupPasswordIn(BaseModel):
+    """First-time admin setup: at least 8 chars (H2 — the old 6-char
+    minimum was too weak for a fresh password)."""
+    password: str = Field(..., min_length=8, max_length=128)
+
+
+# H2 brute-force lockout (admin login): 3 failures lock the IP for
+# 10 minutes; the 4th attempt inside the window gets 429 + Retry-After.
+ADMIN_LOCK_MAX_FAILURES = 3
+ADMIN_LOCK_SECONDS = 600
+
+
+def _admin_client_ip(request: Request) -> str:
+    if request.client:
+        return request.client.host
+    return "unknown"
 
 
 @router.get("/status")
@@ -106,7 +131,7 @@ def admin_status(request: Request):
 
 
 @router.post("/setup")
-def admin_setup(body: PasswordIn, response: Response):
+def admin_setup(body: SetupPasswordIn, response: Response):
     if _password_set():
         raise ApiError(400, "admin_password_already_set", "admin password already set")
     database.set_setting("admin.password_hash", hash_password(body.password))
@@ -115,10 +140,28 @@ def admin_setup(body: PasswordIn, response: Response):
 
 
 @router.post("/login")
-def admin_login(body: PasswordIn, response: Response):
+def admin_login(body: PasswordIn, response: Response, request: Request):
+    ip = _admin_client_ip(request)
+    # Lock is checked BEFORE the password is verified: a locked IP
+    # learns nothing about whether the password was right.
+    retry_after = database.login_lock_retry_after(
+        "admin", ip, "", ADMIN_LOCK_MAX_FAILURES, ADMIN_LOCK_SECONDS,
+    )
+    if retry_after:
+        # No password (or hash) is ever logged — only the IP and the
+        # remaining lock time.
+        logger.warning(
+            "admin login locked out: ip=%s retry_after=%ss", ip, retry_after,
+        )
+        raise ApiError(
+            429, "rate_limited", "登录尝试次数过多，请稍后再试",
+            headers={"Retry-After": str(retry_after)},
+        )
     stored = database.get_setting("admin.password_hash", "")
     if not stored or not verify_password(body.password, stored):
+        database.record_login_failure("admin", ip)
         raise ApiError(401, "admin_wrong_password", "wrong password")
+    database.clear_login_failures("admin", ip)
     _new_session(response)
     return {"ok": True}
 
@@ -146,8 +189,8 @@ def admin_change_password(body: ChangePasswordIn, request: Request):
     stored = database.get_setting("admin.password_hash", "")
     if not stored or not verify_password(body.current_password, stored):
         raise ApiError(401, "admin_wrong_password", "当前密码错误")
-    if len(body.new_password) < 8:
-        raise ApiError(400, "admin_password_too_short", "新密码至少 8 位")
+    if len(body.new_password) < 12:
+        raise ApiError(400, "admin_password_too_short", "新密码至少 12 位")
     database.set_setting("admin.password_hash", hash_password(body.new_password))
     database.delete_admin_sessions_except(token)
     return {"ok": True}
