@@ -293,10 +293,13 @@ def test_change_password_with_code(fake_smtp, smtp_configured):
     r = client.post("/api/v1/auth/login-email",
                     json={"email": "changecode@example.com", "password": "codepass789"})
     assert r.status_code == 200
-    # the code is single-use now
+    # the code is single-use now (note: the registration token above
+    # was revoked by the password change itself — H1 — so the retry
+    # needs a fresh token from the new-password login).
+    fresh_token = r.json()["token"]
     r = client.post("/api/v1/auth/change-password",
                     json={"code": code, "new_password": "anotherpass1"},
-                    headers=_auth(reg["token"]))
+                    headers=_auth(fresh_token))
     assert r.status_code == 400
 
 

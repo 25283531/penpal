@@ -45,7 +45,7 @@
     <h2>笔友 · 后台登录</h2>
     <p class="muted">请输入管理员密码。</p>
     <label>管理员密码</label>
-    <input type="password" id="auth-password" placeholder="至少 6 位" autocomplete="current-password">
+    <input type="password" id="auth-password" placeholder="至少 8 位" autocomplete="current-password">
     <button class="btn" id="auth-submit" style="width:100%">登录</button>
     <p class="hint" id="auth-error" style="color:#c0392b"></p>
   </div>
@@ -76,7 +76,7 @@
       <input type="password" id="change-pw-current" autocomplete="current-password">
       <label>新密码</label>
       <input type="password" id="change-pw-new" autocomplete="new-password">
-      <p class="hint">新密码至少 8 位</p>
+      <p class="hint">新密码至少 12 位</p>
       <label>确认新密码</label>
       <input type="password" id="change-pw-confirm" autocomplete="new-password">
       <button class="btn" id="change-pw-btn">修改密码</button>
@@ -393,7 +393,7 @@ $("change-pw-btn").addEventListener("click", async () => {
   const cf = $("change-pw-confirm").value;
   msg.style.color = "#c0392b";
   if (!cur) { msg.textContent = "请填写当前密码"; return; }
-  if (nw.length < 8) { msg.textContent = "新密码至少 8 位"; return; }
+  if (nw.length < 12) { msg.textContent = "新密码至少 12 位"; return; }
   if (nw !== cf) { msg.textContent = "两次输入的新密码不一致"; return; }
   btn.disabled = true;
   try {

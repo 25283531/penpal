@@ -49,6 +49,10 @@ CREATE TABLE IF NOT EXISTS devices (
     plan TEXT NOT NULL DEFAULT 'free',
     emergency_contact TEXT,
     birth_date TEXT,
+    -- H1: token version embedded in every issued token; bumping it
+    -- revokes all previously issued tokens for the device (logout /
+    -- password change / reset). 0 = pre-versioning rows.
+    token_version INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS characters (
@@ -243,6 +247,17 @@ CREATE TABLE IF NOT EXISTS email_send_failures (
     ip TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+-- H2: login-failure log for brute-force lockout (admin + email
+-- login). Rows are keyed by kind ("admin" / "email"), client IP and
+-- account ("" for admin, normalized email for email login). Only
+-- counts + timestamps are stored — never a password.
+CREATE TABLE IF NOT EXISTS login_attempts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    ip TEXT NOT NULL,
+    account TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
 -- Reply scheduler runs (Bug 1 fix): one row per automatic pass, counts
 -- only — no device ids, no letter text, no letter ids. The admin
 -- dashboard reads these aggregates; a failed letter stays in_transit
@@ -330,6 +345,7 @@ def init_db() -> None:
     with connect() as conn:
         conn.executescript(SCHEMA)
     _migrate_columns()
+    _migrate_token_versions()
     _seed_characters()
     _migrate_encryption()
     _seed_content()
@@ -358,6 +374,7 @@ def _migrate_columns() -> None:
         ],
         "devices": [
             ("birth_date", "TEXT"),
+            ("token_version", "INTEGER NOT NULL DEFAULT 0"),
         ],
     }
     with connect() as conn:
@@ -366,6 +383,21 @@ def _migrate_columns() -> None:
             for name, coltype in cols:
                 if name not in existing:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {coltype}")
+
+
+def _migrate_token_versions() -> None:
+    """H1 one-time migration: bump every existing device's
+    token_version by 1. Tokens issued before the expiry/version
+    scheme existed were 3-segment and already fail the new parser,
+    so this only matters for defence in depth — but it also makes
+    the "all old tokens die on deploy" consequence explicit in the
+    data, not just in the token format. Guarded by a settings marker
+    so it runs exactly once, even across restarts/redeploys."""
+    if get_setting("security.token_version_migrated", "") == "1":
+        return
+    with connect() as conn:
+        conn.execute("UPDATE devices SET token_version = token_version + 1")
+    set_setting("security.token_version_migrated", "1")
 
 
 def _seed_characters() -> None:
@@ -906,7 +938,7 @@ def get_device(device_id: str) -> dict | None:
     with connect() as conn:
         row = conn.execute(
             "SELECT device_id, age, minor_mode, plan, emergency_contact,"
-            " birth_date, created_at"
+            " birth_date, token_version, created_at"
             " FROM devices WHERE device_id = ?",
             (device_id,),
         ).fetchone()
@@ -969,8 +1001,8 @@ def get_or_create_device(
     with connect() as conn:
         conn.execute(
             "INSERT INTO devices (device_id, age, minor_mode, plan, emergency_contact,"
-            " birth_date, created_at)"
-            " VALUES (?, ?, ?, 'free', ?, ?, ?)",
+            " birth_date, token_version, created_at)"
+            " VALUES (?, ?, ?, 'free', ?, ?, 0, ?)",
             (
                 device_id, age, minor_mode,
                 encrypt_text(emergency_contact) if emergency_contact else None,
@@ -979,6 +1011,24 @@ def get_or_create_device(
             ),
         )
     return get_device(device_id)
+
+
+def bump_token_version(device_id: str) -> int:
+    """H1: revoke every token ever issued for this device. The next
+    issue_token embeds the new version; verify_token rejects any
+    token carrying the old version (401 token_revoked). Used by
+    logout, user password change and password reset. Returns the new
+    version (0 when the device does not exist)."""
+    with connect() as conn:
+        conn.execute(
+            "UPDATE devices SET token_version = token_version + 1 WHERE device_id = ?",
+            (device_id,),
+        )
+        row = conn.execute(
+            "SELECT token_version FROM devices WHERE device_id = ?",
+            (device_id,),
+        ).fetchone()
+    return row["token_version"] if row else 0
 
 
 def set_device_plan(device_id: str, plan: str) -> dict:
@@ -2333,3 +2383,72 @@ def count_send_failures(email: str | None = None, ip: str | None = None, since: 
     with connect() as conn:
         row = conn.execute(q, params).fetchone()
     return row[0]
+
+
+# ---- H2: login brute-force protection ----
+
+def record_login_failure(kind: str, ip: str, account: str = "") -> None:
+    """Log one failed login. Only kind / IP / account / time are
+    stored — never a password or password hash."""
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO login_attempts (kind, ip, account, created_at)"
+            " VALUES (?, ?, ?, ?)",
+            (kind, ip, account, _now_iso()),
+        )
+
+
+def count_login_failures(kind: str, ip: str, account: str = "",
+                         since: str = "") -> int:
+    q = "SELECT COUNT(*) FROM login_attempts WHERE kind = ? AND ip = ? AND created_at >= ?"
+    params: list = [kind, ip, since]
+    if account:
+        q += " AND account = ?"
+        params.append(account)
+    with connect() as conn:
+        row = conn.execute(q, params).fetchone()
+    return row[0]
+
+
+def latest_login_failure_at(kind: str, ip: str, account: str = "",
+                            since: str = "") -> str | None:
+    q = ("SELECT MAX(created_at) FROM login_attempts"
+         " WHERE kind = ? AND ip = ? AND created_at >= ?")
+    params: list = [kind, ip, since]
+    if account:
+        q += " AND account = ?"
+        params.append(account)
+    with connect() as conn:
+        row = conn.execute(q, params).fetchone()
+    return row[0] if row else None
+
+
+def clear_login_failures(kind: str, ip: str, account: str = "") -> None:
+    """Clear the failure log after a successful login (or an admin
+    unlock). With no account given, clears that kind+IP entirely."""
+    q = "DELETE FROM login_attempts WHERE kind = ? AND ip = ?"
+    params: list = [kind, ip]
+    if account:
+        q += " AND account = ?"
+        params.append(account)
+    with connect() as conn:
+        conn.execute(q, params)
+
+
+def login_lock_retry_after(kind: str, ip: str, account: str,
+                           max_failures: int, lock_seconds: int) -> int:
+    """Seconds until the current login lockout lifts, or 0 when not
+    locked. A lock starts once `max_failures` failures happened inside
+    the last `lock_seconds` and lasts `lock_seconds` after the latest
+    failure — so each further failed attempt extends the lock."""
+    since = (datetime.now(timezone.utc) - timedelta(seconds=lock_seconds)).isoformat()
+    if count_login_failures(kind, ip, account, since) < max_failures:
+        return 0
+    latest = latest_login_failure_at(kind, ip, account, since)
+    if not latest:
+        return 0
+    try:
+        locked_until = datetime.fromisoformat(latest) + timedelta(seconds=lock_seconds)
+    except ValueError:
+        return lock_seconds
+    return max(1, int((locked_until - datetime.now(timezone.utc)).total_seconds()))

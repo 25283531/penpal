@@ -12,13 +12,12 @@ Anonymous device auth has NO age gate: a fresh device always gets a
 token (age stored NULL when unknown), so first launch can always
 browse. Email registration takes a birth date (strict YYYY-MM-DD)
 and refuses anyone under 18 on the day of registration
-(age_under_18). The birth date is encrypted at rest and never
-returned — APIs only ever expose an `is_adult` flag. Legacy clients
-that only send an `age` number keep the old behaviour (under-14s
-refused, 14–17s get minor_mode=1) so old apps do not break;
-already-registered accounts are never re-gated. Full minor mode is
-M2). Phase 1 is FREE: everyone is on the free tier, no payment is
-taken; tier checks are enforced anyway.
+(age_under_18); a registration without a birth date is refused
+(birth_date_required) — the age number alone never registers. The
+birth date is encrypted at rest and never returned — APIs only ever
+expose an `is_adult` flag. Already-registered accounts are never
+re-gated. Full minor mode is M2). Phase 1 is FREE: everyone is on
+the free tier, no payment is taken; tier checks are enforced anyway.
 
 Anonymous browsing is READ-ONLY: an anonymous device can look around
 but cannot send letters (403 anonymous_letter_forbidden) and earns no
@@ -159,9 +158,10 @@ class RegisterIn(BaseModel):
     email: str
     password: str = Field(..., min_length=1, max_length=128)
     age: int | None = Field(None, ge=1, le=120)
-    # Birth date (YYYY-MM-DD, required for new clients): the 18+
-    # gate is computed from it; `age` is kept only so legacy clients
-    # that cannot send a birth date keep working (old 14+ gate).
+    # Birth date (YYYY-MM-DD, REQUIRED for new registrations): the
+    # 18+ gate is computed from it. `age` is accepted alongside it
+    # but never substitutes for it — an age-only registration is
+    # refused with birth_date_required (H3).
     birth_date: str | None = None
     captcha_token: str | None = None
     captcha_text: str | None = None
@@ -318,10 +318,11 @@ def _resolve_registration_age(
     registrant must be 18+ on the day of registration (whole years —
     the birthday must already have passed this year). Failures raise
     ApiError with stable codes (invalid_birth_date /
-    birth_date_in_future / age_under_18). Legacy clients that only
-    send `age` return age_source="legacy_age" and keep the old
-    behaviour (the 14+ gate lives in get_or_create_device); the
-    response marks them so the old client is observable.
+    birth_date_in_future / age_under_18). `birth_date` is required by
+    the register endpoint before this is called, so the legacy
+    age-only branch below is unreachable for new registrations and is
+    kept only as a defensive fallback; the old 14+ age gate no longer
+    registers anyone.
     """
     if birth_date is not None:
         try:
@@ -353,6 +354,15 @@ def _resolve_registration_age(
 @app.post("/api/v1/auth/device")
 def auth_device(body: DeviceAuthIn):
     device_id = body.device_id.strip()
+    # H4: a device already bound to an email account never gets a
+    # token from a bare device_id — knowing the id is not proof of
+    # ownership. The owner must use email login instead. Unbound
+    # (anonymous) devices are issued tokens exactly as before.
+    if database.get_user_by_device(device_id) is not None:
+        raise ApiError(
+            403, "device_email_bound",
+            "该设备已绑定邮箱账号，请使用邮箱登录",
+        )
     # Anonymous browsing has NO age gate (the 18+ gate lives only on
     # email registration): a fresh device with no age at all must
     # always get a token, and a supplied age / birth date can never
@@ -403,7 +413,25 @@ def auth_login(device_id: str = Depends(get_current_device)):
     return {"device_id": device_id, "points_awarded": awarded, "points": database.points_balance(device_id)}
 
 
+@app.post("/api/v1/auth/logout")
+def auth_logout(device_id: str = Depends(get_current_device)):
+    """H1: revoke every token for this device (bump token_version).
+    The token used for this very call stops working immediately
+    afterwards — the client must re-authenticate (/auth/device for
+    anonymous devices, /auth/login-email for email accounts)."""
+    database.bump_token_version(device_id)
+    return {"ok": True}
+
+
 # ---------- email accounts (M1) ----------
+
+# H2 brute-force lockout (email login): 5 failures for one IP+account
+# lock that pair for 15 minutes; the 6th attempt inside the window
+# gets 429 + Retry-After. The lock is checked BEFORE the password is
+# verified, so a locked account leaks nothing about the password.
+EMAIL_LOCK_MAX_FAILURES = 5
+EMAIL_LOCK_SECONDS = 900
+
 
 def _client_ip(request: Request) -> str:
     if request.client:
@@ -486,13 +514,18 @@ def auth_register(body: RegisterIn):
         raise ApiError(400, "invalid_email", "邮箱格式不正确")
     if len(body.password) < 8:
         raise ApiError(400, "password_too_short", "密码至少 8 位")
+    # H3: birth_date is REQUIRED for new registrations. The legacy
+    # age number alone never registers any more — not even 14-17
+    # (previously minor_mode) — so the 18+ gate cannot be bypassed
+    # by omitting birth_date. Already-registered accounts are never
+    # re-gated; /auth/device keeps its existing behaviour.
+    if body.birth_date is None:
+        raise ApiError(400, "birth_date_required", "请填写出生日期")
     # Birth-date gate first, before the single-use captcha is spent:
     # an under-18 / malformed / future birth date must not burn it.
     effective_age, birth_date_iso, age_source = _resolve_registration_age(
         body.birth_date, body.age,
     )
-    if age_source == "legacy_age":
-        logger.info("register: legacy age-only client (no birth_date)")
     _require_captcha_or_400(body.captcha_token, body.captcha_text)
     if database.get_user_by_email(email):
         raise ApiError(400, "email_already_registered", "该邮箱已注册")
@@ -543,11 +576,27 @@ def auth_register(body: RegisterIn):
 
 
 @app.post("/api/v1/auth/login-email")
-def auth_login_email(body: LoginEmailIn):
+def auth_login_email(body: LoginEmailIn, request: Request):
     email = email_auth.normalize_email(body.email)
+    ip = _client_ip(request)
+    retry_after = database.login_lock_retry_after(
+        "email", ip, email, EMAIL_LOCK_MAX_FAILURES, EMAIL_LOCK_SECONDS,
+    )
+    if retry_after:
+        # No password — and no email — is ever logged here, only the
+        # IP and the remaining lock time.
+        logger.warning(
+            "email login locked out: ip=%s retry_after=%ss", ip, retry_after,
+        )
+        raise ApiError(
+            429, "rate_limited", "登录尝试次数过多，请稍后再试",
+            headers={"Retry-After": str(retry_after)},
+        )
     user = database.get_user_by_email(email)
     if not user or not email_auth.verify_password(body.password, user["password_hash"]):
+        database.record_login_failure("email", ip, email)
         raise ApiError(401, "invalid_credentials", "邮箱或密码错误")
+    database.clear_login_failures("email", ip, email)
     device_id = user["device_id"]
     linked = _resolve_link_device(body.device_id, body.device_token)
     migrated = dict(database.ZERO_MERGE)
@@ -707,6 +756,8 @@ def auth_change_password(body: ChangePasswordIn, device_id: str = Depends(get_cu
     ):
         raise ApiError(400, "current_password_wrong", "当前密码错误")
     database.update_user_password(user["email"], email_auth.hash_password(body.new_password))
+    # H1: the password change revokes every token issued before it.
+    database.bump_token_version(device_id)
     return {"ok": True}
 
 
@@ -736,6 +787,8 @@ def auth_reset_password(body: ResetPasswordIn):
     email_auth.consume_code(email)
     database.invalidate_codes_for_email(email)
     database.update_user_password(email, email_auth.hash_password(body.new_password))
+    # H1: the reset revokes every token issued before it.
+    database.bump_token_version(user["device_id"])
     return {"ok": True}
 
 
