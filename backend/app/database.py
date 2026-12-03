@@ -554,6 +554,14 @@ def delete_admin_session(token: str) -> None:
         conn.execute("DELETE FROM admin_sessions WHERE token = ?", (token,))
 
 
+def delete_admin_sessions_except(token: str) -> None:
+    """Revoke every admin session except the given one (e.g. after a
+    password change: the session that made the change stays valid, all
+    other logins are signed out)."""
+    with connect() as conn:
+        conn.execute("DELETE FROM admin_sessions WHERE token != ?", (token,))
+
+
 # ---- admin audit log (append-only) ----
 
 AUDIT_ACTIONS = {"letter_view", "letter_view_failed", "letter_export"}

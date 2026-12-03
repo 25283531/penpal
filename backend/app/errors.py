@@ -88,6 +88,7 @@ ERROR_CODES: dict[str, str] = {
     "admin_login_required": "admin login required",
     "admin_password_already_set": "admin password already set",
     "admin_wrong_password": "admin password is wrong",
+    "admin_password_too_short": "new admin password must be at least 8 chars",
     "unknown_setting": "unknown admin setting key",
     "unknown_llm_provider": "unknown LLM provider",
     "invalid_consolidation_interval": "consolidation interval must be an integer 1-7",

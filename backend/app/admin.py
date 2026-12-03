@@ -132,6 +132,27 @@ def admin_logout(request: Request, response: Response):
     return {"ok": True}
 
 
+class ChangePasswordIn(BaseModel):
+    current_password: str = Field(...)
+    new_password: str = Field(...)
+
+
+@router.post("/change-password")
+def admin_change_password(body: ChangePasswordIn, request: Request):
+    """Change the admin password. The session that makes the change
+    stays valid (no re-login needed); every other admin session is
+    revoked. Password values are never logged or returned."""
+    token = require_admin(request)
+    stored = database.get_setting("admin.password_hash", "")
+    if not stored or not verify_password(body.current_password, stored):
+        raise ApiError(401, "admin_wrong_password", "当前密码错误")
+    if len(body.new_password) < 8:
+        raise ApiError(400, "admin_password_too_short", "新密码至少 8 位")
+    database.set_setting("admin.password_hash", hash_password(body.new_password))
+    database.delete_admin_sessions_except(token)
+    return {"ok": True}
+
+
 @router.get("/dashboard")
 def admin_dashboard(request: Request):
     require_admin(request)
