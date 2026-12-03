@@ -166,7 +166,7 @@
     <string name="privacy_load_failed">Couldn\'t load the Privacy Policy. Please check your network and try again.</string>
     <string name="about_title">About</string>
     <string name="about_text">Penpal · Slow letters + fictional pen pals: pick a fictional confidant, write slowly, and wait slowly for the reply.\nAll characters are AI-generated fictional people, not real people; replies are AI-generated and labelled “AI-generated”.\nLetters are stored encrypted — admins can\'t see any individual user\'s content.</string>
-    <string name="version">Version 0.1.0</string>
+    <string name="version">Version 0.2.0</string>
 
     <string name="reminder_channel_name">Reply reminders</string>
     <string name="reminder_channel_desc">Morning and evening reply reminders</string>
