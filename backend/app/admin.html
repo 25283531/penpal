@@ -23,6 +23,7 @@
   textarea { min-height: 110px; }
   .hint { font-size: 12px; color: #999; margin-top: 4px; }
   .btn { background: #2F5D50; color: #fff; border: none; border-radius: 6px; padding: 9px 18px; cursor: pointer; font-size: 14px; margin-top: 14px; }
+  .btn:disabled { opacity: .6; cursor: default; }
   .btn.secondary { background: #fff; color: #2F5D50; border: 1px solid #2F5D50; }
   .cards { display: flex; gap: 12px; flex-wrap: wrap; }
   .card { background: #F2F0EB; border: 1px solid #D8D2C4; border-radius: 8px; padding: 12px 18px; min-width: 120px; }
@@ -70,6 +71,16 @@
   <main>
     <section id="tab-dashboard" class="active">
       <h2>仪表盘</h2>
+      <h3>修改管理员密码</h3>
+      <label>当前密码</label>
+      <input type="password" id="change-pw-current" autocomplete="current-password">
+      <label>新密码</label>
+      <input type="password" id="change-pw-new" autocomplete="new-password">
+      <p class="hint">新密码至少 8 位</p>
+      <label>确认新密码</label>
+      <input type="password" id="change-pw-confirm" autocomplete="new-password">
+      <button class="btn" id="change-pw-btn">修改密码</button>
+      <p class="hint" id="change-pw-msg"></p>
       <div class="privacy">隐私说明：后台只展示汇总数字，不查看任何单个用户的内容（信件、记忆原文均不展示）。第一阶段不收费，所有用户均为免费档。例外：信件查看（审计）页可解密查看单封信件，但必须填写查看原因、并当场出示解密密钥（粘贴密钥内容或上传密钥文件），每一次查看都会记入审计日志。服务器仍保留密钥文件用于生成回信，改的只是管理员查看这条路：随手点开看不到内容，必须本次出示密钥才能解密查看。</div>
       <div class="cards" id="stat-cards"></div>
       <h3>今日活跃（去重设备数）</h3>
@@ -373,6 +384,33 @@ $("new-msg-btn").addEventListener("click", async () => {
 });
 $("new-act-btn").addEventListener("click", async () => {
   try { await api("/api/v1/admin/activities", { method: "POST", body: JSON.stringify({ title: $("new-act-title").value, body: $("new-act-body").value }) }); toast("已创建"); await loadAll(); } catch (e) { toast("创建失败：" + e.message); }
+});
+$("change-pw-btn").addEventListener("click", async () => {
+  const btn = $("change-pw-btn");
+  const msg = $("change-pw-msg");
+  const cur = $("change-pw-current").value;
+  const nw = $("change-pw-new").value;
+  const cf = $("change-pw-confirm").value;
+  msg.style.color = "#c0392b";
+  if (!cur) { msg.textContent = "请填写当前密码"; return; }
+  if (nw.length < 8) { msg.textContent = "新密码至少 8 位"; return; }
+  if (nw !== cf) { msg.textContent = "两次输入的新密码不一致"; return; }
+  btn.disabled = true;
+  try {
+    await api("/api/v1/admin/change-password", { method: "POST", body: JSON.stringify({ current_password: cur, new_password: nw }) });
+    msg.style.color = "#1e8e3e";
+    msg.textContent = "密码已修改";
+    $("change-pw-current").value = "";
+    $("change-pw-new").value = "";
+    $("change-pw-confirm").value = "";
+    toast("密码已修改");
+  } catch (e) {
+    let reason = "修改失败，请稍后再试";
+    try { const d = JSON.parse(e.message); if (d && d.detail) reason = d.detail; } catch (_) { if (e.message) reason = e.message; }
+    msg.textContent = reason;
+  } finally {
+    btn.disabled = false;
+  }
 });
 $("logout-btn").addEventListener("click", async () => { await api("/api/v1/admin/logout", { method: "POST" }); location.reload(); });
 async function boot() {
