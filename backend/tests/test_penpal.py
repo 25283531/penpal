@@ -171,13 +171,13 @@ def test_characters_seed_21_intl_default_six_locked_rest():
     assert us01["relationship"] == "知己"
     assert us01["is_ai"] is True
     assert us01["ai_label"] == "AI 生成 · 虚拟人物"
-    # Photos are all pending placeholders for the new cast: no URL,
+    # Final photos ready for the new cast:
     # never claimed ready/generated.
-    assert us01["photo_url"] is None
-    assert us01["photo_status"] == "pending"
+    assert us01["photo_url"] == "/static/photos/US01/avatar.jpg"
+    assert us01["photo_status"] == "ready"
     assert len(us01["photos"]) == 3
-    assert all(p["photo_url"] is None for p in us01["photos"])
-    assert all(p["is_placeholder"] is True for p in us01["photos"])
+    assert all(p["photo_url"] for p in us01["photos"])
+    assert all(p["is_placeholder"] is False for p in us01["photos"])
     assert all(p["label"] == "AI 生成 · 虚拟人物" for p in us01["photos"])
     # Default pool is exactly the 6 default-unlocked characters.
     default_unlocked = {"US01", "UK01", "CA01", "AU01", "SG01", "AI01"}

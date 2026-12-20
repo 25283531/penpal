@@ -107,8 +107,8 @@ def test_seed_fields_complete_and_photos_all_ready():
         db_c = database.get_character(cid)
         assert db_c is not None, cid
         assert db_c["life_history"] == c["life_history"], cid
-        assert db_c["photo_url"] is None, cid
-        assert db_c["photo_status"] == "pending", cid
+        assert db_c["photo_url"] == f"/static/photos/{cid}/avatar.jpg", cid
+        assert db_c["photo_status"] == "ready", cid
         assert db_c["unlocked_by_default"] is (cid in DEFAULT_UNLOCKED), cid
     assert len(life_histories) == 21  # nobody shares a life history
 
@@ -124,9 +124,9 @@ def test_ai01_ari_is_explicitly_ai_with_no_age():
                     ("occupation", "motto", "personality", "appearance",
                      "life_history"))
     assert "AI" in copy
-    # Abstract avatar still pending like everyone else.
-    assert ari["photo_url"] is None
-    assert ari["photo_status"] == "pending"
+    # Abstract avatar ready like everyone else.
+    assert ari["photo_url"] == "/static/photos/AI01/avatar.jpg"
+    assert ari["photo_status"] == "ready"
     db_ari = database.get_character("AI01")
     assert db_ari is not None and db_ari["age"] is None
 
@@ -154,8 +154,8 @@ def test_characters_endpoint_21_default_six_unlocked():
     assert [c["id"] for c in chars] == ARCHIVE_ORDER
     for c in chars:
         assert c["unlocked"] is (c["id"] in DEFAULT_UNLOCKED), c["id"]
-        assert c["photo_url"] is None, c["id"]
-        assert c["photo_status"] == "pending", c["id"]
+        assert c["photo_url"] == f"/static/photos/{c['id']}/avatar.jpg", c["id"]
+        assert c["photo_status"] == "ready", c["id"]
         # Public view never leaks the fixed life history or boundaries.
         assert "life_history" not in c, c["id"]
         assert "boundaries" not in c, c["id"]
@@ -165,8 +165,8 @@ def test_characters_endpoint_21_default_six_unlocked():
     r = client.get("/api/v1/characters/HK01", headers=_auth(tok))
     assert r.status_code == 200
     assert r.json()["unlocked"] is False
-    assert r.json()["photo_url"] is None
-    assert r.json()["photo_status"] == "pending"
+    assert r.json()["photo_url"].endswith("/avatar.jpg")
+    assert r.json()["photo_status"] == "ready"
 
 
 def _expected_region_order(region: str) -> list[str]:
