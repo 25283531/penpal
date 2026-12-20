@@ -320,6 +320,11 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     status TEXT NOT NULL,
     expires_at TEXT,
     auto_renew INTEGER NOT NULL DEFAULT 0,
+    -- Last applied Apple Server Notification (idempotency/ordering):
+    -- redeliveries of the same UUID are dropped and notifications
+    -- with an older signedDate than the last applied one are stale.
+    last_notification_uuid TEXT,
+    last_notification_signed_date INTEGER,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -418,6 +423,10 @@ def _migrate_columns() -> None:
         "devices": [
             ("birth_date", "TEXT"),
             ("token_version", "INTEGER NOT NULL DEFAULT 0"),
+        ],
+        "subscriptions": [
+            ("last_notification_uuid", "TEXT"),
+            ("last_notification_signed_date", "INTEGER"),
         ],
     }
     with connect() as conn:
@@ -1275,8 +1284,10 @@ def list_subscriptions(device_id: str) -> list[dict]:
 def update_subscription(subscription_id: int, **fields) -> dict | None:
     """Partial update from a store notification (RTDN / Apple Server
     Notifications). Only status / expires_at / auto_renew /
-    product_id / tier may change; identity fields never do."""
-    allowed = {"status", "expires_at", "auto_renew", "product_id", "tier"}
+    product_id / tier and the Apple notification idempotency fields
+    may change; identity fields never do."""
+    allowed = {"status", "expires_at", "auto_renew", "product_id", "tier",
+               "last_notification_uuid", "last_notification_signed_date"}
     unknown = set(fields) - allowed
     if unknown:
         raise ValueError(f"subscription fields not updatable: {sorted(unknown)}")

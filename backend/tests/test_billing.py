@@ -29,7 +29,7 @@ _BILLING_ENV = (
     "GOOGLE_PLAY_SERVICE_ACCOUNT_JSON", "GOOGLE_PLAY_PACKAGE_NAME",
     "GOOGLE_PLAY_RTDN_SECRET", "APPLE_ISSUER_ID", "APPLE_KEY_ID",
     "APPLE_PRIVATE_KEY", "APPLE_BUNDLE_ID", "APPLE_ROOT_CA_PEM",
-    "APPLE_ENVIRONMENT",
+    "APPLE_ENVIRONMENT", "BILLING_ENVIRONMENT",
 )
 
 
@@ -37,6 +37,9 @@ _BILLING_ENV = (
 def _clean_billing_env(monkeypatch):
     for name in _BILLING_ENV:
         monkeypatch.delenv(name, raising=False)
+    # RTDN secret is mandatory (fail-closed); tests present it via
+    # the _rtdn helper unless they override/delete it explicitly.
+    monkeypatch.setenv("GOOGLE_PLAY_RTDN_SECRET", "test-rtdn-secret")
 
 
 def _auth(token):
@@ -62,8 +65,9 @@ def _future(days=30):
 
 def _google_payload(product_id, *, state="SUBSCRIPTION_STATE_ACTIVE",
                     expires=None, auto_renew=True,
-                    ack="ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED"):
-    return {
+                    ack="ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED",
+                    test_purchase=False):
+    payload = {
         "kind": "androidpublisher#subscriptionPurchaseV2",
         "subscriptionState": state,
         "latestOrderId": "GPA.1234-5678",
@@ -75,6 +79,9 @@ def _google_payload(product_id, *, state="SUBSCRIPTION_STATE_ACTIVE",
             "autoRenewingPlan": {"autoRenewEnabled": auto_renew},
         }],
     }
+    if test_purchase:
+        payload["testPurchase"] = {}
+    return payload
 
 
 def _mock_google(monkeypatch, payload, ack_calls=None):
@@ -107,7 +114,29 @@ def _rtdn(notification, **kwargs):
         "data": base64.b64encode(json.dumps(notification).encode()).decode(),
         "messageId": "1",
     }, "subscription": "projects/x/subscriptions/y"}
+    kwargs.setdefault("headers", {"X-RTDN-Secret": "test-rtdn-secret"})
     return client.post("/api/v1/billing/google/rtdn", json=envelope, **kwargs)
+
+
+def _configure_google(monkeypatch):
+    monkeypatch.setenv(
+        "GOOGLE_PLAY_SERVICE_ACCOUNT_JSON",
+        json.dumps({"client_email": "x@example.com",
+                    "private_key": "dummy"}),
+    )
+    monkeypatch.setenv("GOOGLE_PLAY_PACKAGE_NAME", "com.example.penpal")
+
+
+def _mock_google_ref(monkeypatch, holder):
+    """Fetch mock whose payload the test swaps between RTDN calls
+    (holder["payload"]) to simulate authoritative state changes."""
+    monkeypatch.setattr(
+        billing, "_google_fetch_subscription",
+        lambda token: holder["payload"],
+    )
+    monkeypatch.setattr(
+        billing, "_google_acknowledge", lambda token, product: None,
+    )
 
 
 # ---------- Google verify ----------
@@ -226,11 +255,18 @@ def test_no_direct_plan_flip_path():
 
 def test_rtdn_cancel_keeps_paid_period_then_refund_ends_it(monkeypatch):
     tok, device_id = _registered("billing-r1@example.com")
-    _mock_google(monkeypatch, _google_payload("penpal_member_monthly"))
+    holder = {"payload": _google_payload("penpal_member_monthly")}
+    _mock_google_ref(monkeypatch, holder)
     assert _verify_google(
         tok, "rtdn-token-r1", "penpal_member_monthly").status_code == 200
+    _configure_google(monkeypatch)
 
-    # SUBSCRIPTION_CANCELED: auto-renew off, tier kept until expiry.
+    # SUBSCRIPTION_CANCELED: authoritative state is canceled —
+    # auto-renew off, tier kept until expiry.
+    holder["payload"] = _google_payload(
+        "penpal_member_monthly",
+        state="SUBSCRIPTION_STATE_CANCELED", auto_renew=False,
+    )
     r = _rtdn({"subscriptionNotification": {
         "notificationType": 3, "purchaseToken": "rtdn-token-r1",
         "subscriptionId": "penpal_member_monthly",
@@ -241,7 +277,13 @@ def test_rtdn_cancel_keeps_paid_period_then_refund_ends_it(monkeypatch):
     assert ent["auto_renew"] is False
     assert ent["tier"] == "member"
 
-    # SUBSCRIPTION_REVOKED (refund): entitlement ends immediately.
+    # SUBSCRIPTION_REVOKED (refund): authoritative state confirms
+    # the purchase ended, entitlement ends immediately.
+    holder["payload"] = _google_payload(
+        "penpal_member_monthly",
+        state="SUBSCRIPTION_STATE_EXPIRED",
+        expires=_future(-1), auto_renew=False,
+    )
     r = _rtdn({"subscriptionNotification": {
         "notificationType": 12, "purchaseToken": "rtdn-token-r1",
         "subscriptionId": "penpal_member_monthly",
@@ -255,9 +297,16 @@ def test_rtdn_cancel_keeps_paid_period_then_refund_ends_it(monkeypatch):
 
 def test_rtdn_expired_and_unknown_token(monkeypatch):
     tok, _device_id = _registered("billing-r2@example.com")
-    _mock_google(monkeypatch, _google_payload("penpal_member_monthly"))
+    holder = {"payload": _google_payload("penpal_member_monthly")}
+    _mock_google_ref(monkeypatch, holder)
     assert _verify_google(
         tok, "rtdn-token-r2", "penpal_member_monthly").status_code == 200
+    _configure_google(monkeypatch)
+    holder["payload"] = _google_payload(
+        "penpal_member_monthly",
+        state="SUBSCRIPTION_STATE_EXPIRED",
+        expires=_future(-1), auto_renew=False,
+    )
     r = _rtdn({"subscriptionNotification": {
         "notificationType": 13, "purchaseToken": "rtdn-token-r2",
         "subscriptionId": "penpal_member_monthly",
@@ -277,9 +326,14 @@ def test_rtdn_expired_and_unknown_token(monkeypatch):
 
 
 def test_rtdn_shared_secret_enforced(monkeypatch):
-    monkeypatch.setenv("GOOGLE_PLAY_RTDN_SECRET", "rtdn-secret")
     note = {"testNotification": {"version": "1.0"}}
-    assert _rtdn(note).status_code == 401
+    # Unconfigured secret: fail-closed 503, never an open endpoint.
+    monkeypatch.delenv("GOOGLE_PLAY_RTDN_SECRET", raising=False)
+    r = _rtdn(note, headers={})
+    assert r.status_code == 503
+    assert r.json()["code"] == "billing_not_configured"
+    monkeypatch.setenv("GOOGLE_PLAY_RTDN_SECRET", "rtdn-secret")
+    assert _rtdn(note, headers={}).status_code == 401
     assert _rtdn(note, headers={"X-RTDN-Secret": "wrong"}).status_code == 401
     r = _rtdn(note, headers={"X-RTDN-Secret": "rtdn-secret"})
     assert r.status_code == 200
@@ -296,7 +350,7 @@ def _apple_txn(product_id="penpal_premium_yearly", *,
         "productId": product_id,
         "expiresDate": int((expires or _future(365)).timestamp() * 1000),
         "type": "Auto-Renewable Subscription",
-        "environment": "Sandbox",
+        "environment": "Production",
     }
     txn.update(extra)
     return txn
@@ -352,7 +406,8 @@ def _make_apple_chain():
     from cryptography.hazmat.primitives.asymmetric import ec
     from cryptography.x509.oid import NameOID
 
-    def cert(subject, issuer_name, public_key, issuer_key, oid=None):
+    def cert(subject, issuer_name, public_key, issuer_key, oid=None,
+             ca=False):
         builder = (
             x509.CertificateBuilder()
             .subject_name(x509.Name(
@@ -363,6 +418,10 @@ def _make_apple_chain():
             .serial_number(x509.random_serial_number())
             .not_valid_before(datetime.now(timezone.utc) - timedelta(days=1))
             .not_valid_after(datetime.now(timezone.utc) + timedelta(days=30))
+            .add_extension(
+                x509.BasicConstraints(ca=ca, path_length=1 if ca else None),
+                critical=True,
+            )
         )
         if oid:
             builder = builder.add_extension(
@@ -376,9 +435,9 @@ def _make_apple_chain():
     inter_key = ec.generate_private_key(ec.SECP256R1())
     leaf_key = ec.generate_private_key(ec.SECP256R1())
     root = cert("Test Root CA", "Test Root CA",
-                root_key.public_key(), root_key)
+                root_key.public_key(), root_key, ca=True)
     inter = cert("Test WWDR", "Test Root CA", inter_key.public_key(),
-                 root_key, oid=billing._APPLE_INTERMEDIATE_OID)
+                 root_key, oid=billing._APPLE_INTERMEDIATE_OID, ca=True)
     leaf = cert("Test Leaf", "Test WWDR", leaf_key.public_key(),
                 inter_key, oid=billing._APPLE_LEAF_OID)
     root_pem = root.public_bytes(serialization.Encoding.PEM).decode()
@@ -434,9 +493,10 @@ def test_apple_notification_refund_updates_status(monkeypatch):
         "notificationType": "REFUND",
         "notificationUUID": "00000000-0000-0000-0000-000000000001",
         "version": "2.0",
+        "signedDate": int(datetime.now(timezone.utc).timestamp() * 1000),
         "data": {
             "bundleId": "com.example.penpal",
-            "environment": "Sandbox",
+            "environment": "Production",
             "signedTransactionInfo": _sign_apple_jws(
                 txn, leaf, inter, leaf_key),
             "signedRenewalInfo": _sign_apple_jws(
@@ -457,6 +517,7 @@ def test_apple_notification_refund_updates_status(monkeypatch):
 
 def test_apple_notification_bad_signature_and_no_root(monkeypatch):
     root_pem, leaf, inter, leaf_key = _make_apple_chain()
+    monkeypatch.setenv("APPLE_BUNDLE_ID", "com.example.penpal")
     payload = {"notificationType": "TEST", "version": "2.0"}
     signed = _sign_apple_jws(payload, leaf, inter, leaf_key)
 
@@ -558,16 +619,20 @@ def test_grace_keeps_tier_on_hold_does_not():
 
 
 def test_subscription_moves_on_anonymous_merge(monkeypatch):
-    # Purchase verified on an anonymous device, then the user
-    # registers: the subscription follows the email account.
+    # Anonymous devices may no longer verify purchases (see
+    # test_anonymous_cannot_verify), but a subscription row that
+    # already exists on an anonymous device (legacy) still follows
+    # the user when they register an email account.
     r = client.post("/api/v1/auth/device",
                     json={"device_id": "billing-anon-merge-1"})
     assert r.status_code == 200, r.text
-    anon_tok = r.json()["token"]
-    _mock_google(monkeypatch, _google_payload("penpal_member_monthly"))
-    assert _verify_google(
-        anon_tok, "merge-token-1", "penpal_member_monthly",
-    ).status_code == 200
+    database.upsert_subscription(
+        device_id="billing-anon-merge-1", platform="google",
+        product_id="penpal_member_monthly", tier="member",
+        purchase_token_hash=hashlib.sha256(b"merge-token-1").hexdigest(),
+        original_transaction_id=None, status="active",
+        expires_at=_future().isoformat(), auto_renew=True,
+    )
     from app import email_auth
 
     token, code, _png = email_auth.create_captcha()
@@ -602,9 +667,12 @@ def test_apple_notification_auto_renew_disabled_keeps_period(monkeypatch):
     payload = {
         "notificationType": "DID_CHANGE_RENEWAL_STATUS",
         "subtype": "AUTO_RENEW_DISABLED",
+        "notificationUUID": "00000000-0000-0000-0000-000000000005",
         "version": "2.0",
+        "signedDate": int(datetime.now(timezone.utc).timestamp() * 1000),
         "data": {
             "bundleId": "com.example.penpal",
+            "environment": "Production",
             "signedTransactionInfo": _sign_apple_jws(
                 _apple_txn(original_id="1000000000000005"),
                 leaf, inter, leaf_key),
@@ -622,3 +690,435 @@ def test_apple_notification_auto_renew_disabled_keeps_period(monkeypatch):
     assert ent["status"] == "canceled"
     assert ent["auto_renew"] is False
     assert ent["tier"] == "premium"  # paid period still running
+
+
+# ---------- security hardening regressions ----------
+
+def test_rtdn_forged_voided_does_not_revoke(monkeypatch):
+    tok, _device_id = _registered("billing-sec-r1@example.com")
+    holder = {"payload": _google_payload("penpal_member_monthly")}
+    _mock_google_ref(monkeypatch, holder)
+    assert _verify_google(
+        tok, "sec-token-r1", "penpal_member_monthly").status_code == 200
+    _configure_google(monkeypatch)
+    voided = {"voidedPurchaseNotification": {
+        "purchaseToken": "sec-token-r1", "productId": "penpal_member_monthly",
+        "refundType": 1,
+    }}
+    # No secret presented: rejected, entitlement untouched.
+    assert _rtdn(voided, headers={}).status_code == 401
+    assert _entitlement(tok)["tier"] == "member"
+    # Secret presented but Google still reports the purchase active:
+    # the forged voided notice alone must not strip entitlement.
+    r = _rtdn(voided)
+    assert r.status_code == 200, r.text
+    ent = _entitlement(tok)
+    assert ent["status"] == "active"
+    assert ent["tier"] == "member"
+    # Genuine void: authoritative state has ended -> refunded.
+    holder["payload"] = _google_payload(
+        "penpal_member_monthly", state="SUBSCRIPTION_STATE_EXPIRED",
+        expires=_future(-1), auto_renew=False,
+    )
+    r = _rtdn(voided)
+    assert r.status_code == 200, r.text
+    assert _entitlement(tok)["status"] == "refunded"
+    assert _entitlement(tok)["tier"] == "free"
+
+
+def test_rtdn_refetch_failure_is_5xx_and_keeps_state(monkeypatch):
+    tok, _device_id = _registered("billing-sec-r2@example.com")
+    _mock_google(monkeypatch, _google_payload("penpal_member_monthly"))
+    assert _verify_google(
+        tok, "sec-token-r2", "penpal_member_monthly").status_code == 200
+    note = {"subscriptionNotification": {
+        "notificationType": 13, "purchaseToken": "sec-token-r2",
+        "subscriptionId": "penpal_member_monthly",
+    }}
+    # Google credentials unconfigured: 503 for Pub/Sub retry, and
+    # the notification type mapping is NOT applied as a fallback.
+    r = _rtdn(note)
+    assert r.status_code == 503
+    assert r.json()["code"] == "billing_not_configured"
+    assert _entitlement(tok)["status"] == "active"
+    # Authoritative re-fetch failing (upstream or not-found): 5xx,
+    # state untouched, never fall through to the notification body.
+    _configure_google(monkeypatch)
+    for status, code in ((502, "billing_upstream_error"),
+                         (400, "billing_purchase_not_found")):
+        def _fail(token, _s=status, _c=code):
+            raise billing.ApiError(_s, _c, "boom")
+        monkeypatch.setattr(billing, "_google_fetch_subscription", _fail)
+        r = _rtdn(note)
+        assert r.status_code >= 500, r.text
+        assert _entitlement(tok)["status"] == "active"
+        assert _entitlement(tok)["tier"] == "member"
+
+
+def test_google_test_purchase_rejected_in_production(monkeypatch):
+    tok, device_id = _registered("billing-sec-g1@example.com")
+    _mock_google(monkeypatch, _google_payload(
+        "penpal_member_monthly", test_purchase=True))
+    r = _verify_google(tok, "test-token-1", "penpal_member_monthly")
+    assert r.status_code == 403
+    assert r.json()["code"] == "billing_test_purchase_forbidden"
+    assert database.list_subscriptions(device_id) == []
+    assert _entitlement(tok)["tier"] == "free"
+    # Explicit sandbox configuration allows license-tester purchases.
+    monkeypatch.setenv("BILLING_ENVIRONMENT", "sandbox")
+    r = _verify_google(tok, "test-token-1", "penpal_member_monthly")
+    assert r.status_code == 200, r.text
+    assert _entitlement(tok)["tier"] == "member"
+
+
+def test_anonymous_cannot_verify(monkeypatch):
+    r = client.post("/api/v1/auth/device",
+                    json={"device_id": "billing-anon-verify-1"})
+    assert r.status_code == 200, r.text
+    anon_tok = r.json()["token"]
+    _mock_google(monkeypatch, _google_payload("penpal_member_monthly"))
+    r = _verify_google(anon_tok, "anon-token-1", "penpal_member_monthly")
+    assert r.status_code == 403
+    assert r.json()["code"] == "billing_registration_required"
+    monkeypatch.setenv("APPLE_BUNDLE_ID", "com.example.penpal")
+    r = client.post(
+        "/api/v1/billing/apple/verify",
+        json={"transaction_id": "2000000000000099"},
+        headers=_auth(anon_tok),
+    )
+    assert r.status_code == 403
+    assert r.json()["code"] == "billing_registration_required"
+    assert database.list_subscriptions("billing-anon-verify-1") == []
+
+
+def _custom_chain(*, leaf_key=None, inter_key=None, leaf_ca=False,
+                  inter_ca=True, inter_issuer="Test Root CA"):
+    """Apple-shaped chain with caller-chosen key types / CA flags,
+    for hostile-x5c tests. Returns (root_pem, leaf, inter, leaf_key)
+    where leaf_key is the EC key that signs the JWS (may differ
+    from the leaf certificate's key)."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    def cert(subject, issuer_name, public_key, issuer_key, oid, ca):
+        builder = (
+            x509.CertificateBuilder()
+            .subject_name(x509.Name(
+                [x509.NameAttribute(NameOID.COMMON_NAME, subject)]))
+            .issuer_name(x509.Name(
+                [x509.NameAttribute(NameOID.COMMON_NAME, issuer_name)]))
+            .public_key(public_key)
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(datetime.now(timezone.utc) - timedelta(days=1))
+            .not_valid_after(datetime.now(timezone.utc) + timedelta(days=30))
+            .add_extension(
+                x509.BasicConstraints(ca=ca, path_length=1 if ca else None),
+                critical=True,
+            )
+        )
+        if oid:
+            builder = builder.add_extension(
+                x509.UnrecognizedExtension(
+                    x509.ObjectIdentifier(oid), b"\x05\x00"),
+                critical=False,
+            )
+        # Ed25519/Ed448 sign without a hash algorithm.
+        from cryptography.hazmat.primitives.asymmetric import (
+            ed448, ed25519,
+        )
+        if isinstance(issuer_key, (ed25519.Ed25519PrivateKey,
+                                   ed448.Ed448PrivateKey)):
+            return builder.sign(issuer_key, None)
+        return builder.sign(issuer_key, hashes.SHA256())
+
+    root_key = ec.generate_private_key(ec.SECP256R1())
+    inter_key = inter_key or ec.generate_private_key(ec.SECP256R1())
+    sign_key = ec.generate_private_key(ec.SECP256R1())
+    leaf_key = leaf_key or sign_key
+    root = cert("Test Root CA", "Test Root CA", root_key.public_key(),
+                root_key, None, True)
+    inter = cert("Test WWDR", inter_issuer, inter_key.public_key(),
+                 root_key, billing._APPLE_INTERMEDIATE_OID, inter_ca)
+    leaf = cert("Test Leaf", "Test WWDR", leaf_key.public_key(),
+                inter_key, billing._APPLE_LEAF_OID, leaf_ca)
+    root_pem = root.public_bytes(serialization.Encoding.PEM).decode()
+    return root_pem, leaf, inter, sign_key
+
+
+def _post_apple_notification(signed):
+    return client.post(
+        "/api/v1/billing/apple/notifications",
+        json={"signedPayload": signed},
+    )
+
+
+def test_apple_jws_hostile_key_types_never_500(monkeypatch):
+    from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
+
+    monkeypatch.setenv("APPLE_BUNDLE_ID", "com.example.penpal")
+    payload = {"notificationType": "TEST", "version": "2.0"}
+
+    # RSA intermediate (validly signed chain): verifies cleanly.
+    root_pem, leaf, inter, sign_key = _custom_chain(
+        inter_key=rsa.generate_private_key(
+            public_exponent=65537, key_size=2048),
+    )
+    monkeypatch.setenv("APPLE_ROOT_CA_PEM", root_pem)
+    r = _post_apple_notification(
+        _sign_apple_jws(payload, leaf, inter, sign_key))
+    assert r.status_code == 200, r.text
+
+    # Ed25519 intermediate: no signature_hash_algorithm — must not
+    # 500 (valid chain verifies, or at worst a clean 401).
+    root_pem, leaf, inter, sign_key = _custom_chain(
+        inter_key=ed25519.Ed25519PrivateKey.generate(),
+    )
+    monkeypatch.setenv("APPLE_ROOT_CA_PEM", root_pem)
+    r = _post_apple_notification(
+        _sign_apple_jws(payload, leaf, inter, sign_key))
+    assert r.status_code in (200, 401), r.text
+
+    # Ed25519 leaf certificate: ES256 JWS cannot verify against it.
+    root_pem, leaf, inter, sign_key = _custom_chain(
+        leaf_key=ed25519.Ed25519PrivateKey.generate(),
+    )
+    monkeypatch.setenv("APPLE_ROOT_CA_PEM", root_pem)
+    r = _post_apple_notification(
+        _sign_apple_jws(payload, leaf, inter, sign_key))
+    assert r.status_code == 401
+    assert r.json()["code"] == "billing_invalid_signature"
+
+    # RSA leaf certificate likewise.
+    root_pem, leaf, inter, sign_key = _custom_chain(
+        leaf_key=rsa.generate_private_key(
+            public_exponent=65537, key_size=2048),
+    )
+    monkeypatch.setenv("APPLE_ROOT_CA_PEM", root_pem)
+    r = _post_apple_notification(
+        _sign_apple_jws(payload, leaf, inter, sign_key))
+    assert r.status_code == 401
+
+
+def test_apple_jws_chain_shape_enforced(monkeypatch):
+    from cryptography.hazmat.primitives import serialization
+
+    monkeypatch.setenv("APPLE_BUNDLE_ID", "com.example.penpal")
+    payload = {"notificationType": "TEST", "version": "2.0"}
+
+    # Single-leaf chain: WWDR intermediate is mandatory.
+    root_pem, leaf, inter, sign_key = _custom_chain()
+    monkeypatch.setenv("APPLE_ROOT_CA_PEM", root_pem)
+    signed = _sign_apple_jws(payload, leaf, inter, sign_key)
+    header = json.loads(base64.urlsafe_b64decode(
+        signed.split(".")[0] + "=="))
+    header["x5c"] = [base64.b64encode(
+        leaf.public_bytes(serialization.Encoding.DER)).decode()]
+    head = base64.urlsafe_b64encode(
+        json.dumps(header).encode()).decode().rstrip("=")
+    r = _post_apple_notification(
+        f"{head}.{signed.split('.')[1]}.{signed.split('.')[2]}")
+    assert r.status_code == 401
+    assert r.json()["code"] == "billing_invalid_signature"
+
+    # Leaf claiming CA, intermediate without CA, broken
+    # issuer/subject linkage: all 401.
+    for kwargs in ({"leaf_ca": True}, {"inter_ca": False},
+                   {"inter_issuer": "Some Other CA"}):
+        root_pem, leaf, inter, sign_key = _custom_chain(**kwargs)
+        monkeypatch.setenv("APPLE_ROOT_CA_PEM", root_pem)
+        r = _post_apple_notification(
+            _sign_apple_jws(payload, leaf, inter, sign_key))
+        assert r.status_code == 401, (kwargs, r.text)
+        assert r.json()["code"] == "billing_invalid_signature"
+
+
+def _apple_notification_payload(txn, leaf, inter, leaf_key, *,
+                                notification_type="DID_RENEW",
+                                uuid="00000000-0000-0000-0000-0000000000aa",
+                                signed_date=None, data_bundle="com.example.penpal",
+                                data_env="Production", subtype=None):
+    payload = {
+        "notificationType": notification_type,
+        "notificationUUID": uuid,
+        "version": "2.0",
+        "signedDate": signed_date if signed_date is not None else int(
+            datetime.now(timezone.utc).timestamp() * 1000),
+        "data": {
+            "bundleId": data_bundle,
+            "environment": data_env,
+            "signedTransactionInfo": _sign_apple_jws(
+                txn, leaf, inter, leaf_key),
+            "signedRenewalInfo": _sign_apple_jws(
+                {"autoRenewStatus": 1}, leaf, inter, leaf_key),
+        },
+    }
+    if subtype:
+        payload["subtype"] = subtype
+    return _sign_apple_jws(payload, leaf, inter, leaf_key)
+
+
+def _seed_apple_sub(monkeypatch, email, original_id):
+    tok, device_id = _registered(email)
+    root_pem, leaf, inter, leaf_key = _make_apple_chain()
+    monkeypatch.setenv("APPLE_BUNDLE_ID", "com.example.penpal")
+    monkeypatch.setenv("APPLE_ROOT_CA_PEM", root_pem)
+    monkeypatch.setattr(
+        billing, "_apple_fetch_transaction",
+        lambda txn_id: {
+            "transaction": _apple_txn(original_id=original_id),
+            "status": 1, "auto_renew": True,
+        },
+    )
+    r = client.post(
+        "/api/v1/billing/apple/verify",
+        json={"transaction_id": "2000000000000001"}, headers=_auth(tok),
+    )
+    assert r.status_code == 200, r.text
+    return tok, device_id, leaf, inter, leaf_key
+
+
+def test_apple_bundle_id_enforced(monkeypatch):
+    tok, device_id, leaf, inter, leaf_key = _seed_apple_sub(
+        monkeypatch, "billing-sec-a1@example.com", "1000000000000011")
+    txn = _apple_txn(original_id="1000000000000011")
+    # data.bundleId missing/empty/wrong: never passes.
+    for bad in (None, "", "com.evil.app"):
+        signed = _apple_notification_payload(
+            txn, leaf, inter, leaf_key, data_bundle=bad)
+        r = _post_apple_notification(signed)
+        assert r.status_code == 403, (bad, r.text)
+        assert r.json()["code"] == "billing_account_mismatch"
+    # Inner transaction bundleId wrong/empty: never passes.
+    for bad in ("", "com.evil.app"):
+        signed = _apple_notification_payload(
+            _apple_txn(original_id="1000000000000011", bundleId=bad),
+            leaf, inter, leaf_key)
+        r = _post_apple_notification(signed)
+        assert r.status_code == 403, (bad, r.text)
+    # Bundle unconfigured: 503 on notification and verify alike.
+    monkeypatch.delenv("APPLE_BUNDLE_ID", raising=False)
+    signed = _apple_notification_payload(txn, leaf, inter, leaf_key)
+    r = _post_apple_notification(signed)
+    assert r.status_code == 503
+    assert r.json()["code"] == "billing_not_configured"
+    r = client.post(
+        "/api/v1/billing/apple/verify",
+        json={"jws": _sign_apple_jws(txn, leaf, inter, leaf_key)},
+        headers=_auth(tok),
+    )
+    assert r.status_code == 503
+    assert _entitlement(tok)["tier"] == "premium"  # unchanged
+
+
+def test_apple_sandbox_rejected_in_production(monkeypatch):
+    tok, device_id = _registered("billing-sec-a2@example.com")
+    root_pem, leaf, inter, leaf_key = _make_apple_chain()
+    monkeypatch.setenv("APPLE_BUNDLE_ID", "com.example.penpal")
+    monkeypatch.setenv("APPLE_ROOT_CA_PEM", root_pem)
+    sandbox_txn = _apple_txn(
+        "penpal_member_monthly", original_id="1000000000000012",
+        environment="Sandbox",
+    )
+    # Client JWS verify: Sandbox under production config refused,
+    # and no subscription row is written.
+    r = client.post(
+        "/api/v1/billing/apple/verify",
+        json={"jws": _sign_apple_jws(sandbox_txn, leaf, inter, leaf_key)},
+        headers=_auth(tok),
+    )
+    assert r.status_code == 403
+    assert r.json()["code"] == "billing_environment_mismatch"
+    assert database.list_subscriptions(device_id) == []
+    # Missing environment is refused too.
+    no_env = _apple_txn("penpal_member_monthly",
+                        original_id="1000000000000012")
+    del no_env["environment"]
+    r = client.post(
+        "/api/v1/billing/apple/verify",
+        json={"jws": _sign_apple_jws(no_env, leaf, inter, leaf_key)},
+        headers=_auth(tok),
+    )
+    assert r.status_code == 403
+    assert database.list_subscriptions(device_id) == []
+    # Explicit sandbox config accepts the same Sandbox transaction.
+    monkeypatch.setenv("BILLING_ENVIRONMENT", "sandbox")
+    r = client.post(
+        "/api/v1/billing/apple/verify",
+        json={"jws": _sign_apple_jws(sandbox_txn, leaf, inter, leaf_key)},
+        headers=_auth(tok),
+    )
+    assert r.status_code == 200, r.text
+    assert _entitlement(tok)["tier"] == "member"
+    monkeypatch.delenv("BILLING_ENVIRONMENT", raising=False)
+
+    # Notification: data.environment Sandbox under production
+    # config refused; inner-transaction Sandbox likewise.
+    tok2, _d2, leaf, inter, leaf_key = _seed_apple_sub(
+        monkeypatch, "billing-sec-a3@example.com", "1000000000000013")
+    prod_txn = _apple_txn(original_id="1000000000000013")
+    signed = _apple_notification_payload(
+        prod_txn, leaf, inter, leaf_key,
+        notification_type="EXPIRED", data_env="Sandbox")
+    r = _post_apple_notification(signed)
+    assert r.status_code == 403
+    assert r.json()["code"] == "billing_environment_mismatch"
+    assert _entitlement(tok2)["status"] == "active"
+    signed = _apple_notification_payload(
+        _apple_txn(original_id="1000000000000013",
+                   environment="Sandbox"),
+        leaf, inter, leaf_key, notification_type="EXPIRED")
+    r = _post_apple_notification(signed)
+    assert r.status_code == 403
+    assert _entitlement(tok2)["status"] == "active"
+    assert _entitlement(tok2)["tier"] == "premium"
+
+
+def test_apple_notification_idempotent_and_ordered(monkeypatch):
+    tok, device_id, leaf, inter, leaf_key = _seed_apple_sub(
+        monkeypatch, "billing-sec-a4@example.com", "1000000000000014")
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    renewed_txn = _apple_txn(
+        original_id="1000000000000014", expires=_future(60))
+    # DID_RENEW at T+2000 applies.
+    signed = _apple_notification_payload(
+        renewed_txn, leaf, inter, leaf_key,
+        notification_type="DID_RENEW",
+        uuid="00000000-0000-0000-0000-0000000000b1",
+        signed_date=now_ms + 2000)
+    r = _post_apple_notification(signed)
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "active"
+    expires_after_renew = _entitlement(tok)["expires_at"]
+    # Exact redelivery: duplicate UUID acknowledged, not re-applied.
+    r = _post_apple_notification(signed)
+    assert r.status_code == 200, r.text
+    assert r.json()["ignored"] == "duplicate_notification"
+    # Out-of-order older EXPIRED must not overwrite the renewal.
+    signed_old = _apple_notification_payload(
+        _apple_txn(original_id="1000000000000014", expires=_future(-1)),
+        leaf, inter, leaf_key, notification_type="EXPIRED",
+        uuid="00000000-0000-0000-0000-0000000000b2",
+        signed_date=now_ms + 1000)
+    r = _post_apple_notification(signed_old)
+    assert r.status_code == 200, r.text
+    assert r.json()["ignored"] == "stale_notification"
+    ent = _entitlement(tok)
+    assert ent["status"] == "active"
+    assert ent["tier"] == "premium"
+    assert ent["expires_at"] == expires_after_renew
+    # A genuinely newer EXPIRED still applies.
+    signed_new = _apple_notification_payload(
+        _apple_txn(original_id="1000000000000014", expires=_future(-1)),
+        leaf, inter, leaf_key, notification_type="EXPIRED",
+        uuid="00000000-0000-0000-0000-0000000000b3",
+        signed_date=now_ms + 3000)
+    r = _post_apple_notification(signed_new)
+    assert r.status_code == 200, r.text
+    assert _entitlement(tok)["status"] == "expired"
+    assert _entitlement(tok)["tier"] == "free"
+    sub = database.list_subscriptions(device_id)[0]
+    assert sub["last_notification_uuid"] == \
+        "00000000-0000-0000-0000-0000000000b3"
+    assert sub["last_notification_signed_date"] == now_ms + 3000

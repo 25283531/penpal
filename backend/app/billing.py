@@ -6,9 +6,11 @@ rows are written ONLY after verification against the store:
 - POST /api/v1/billing/google/verify — Play Developer API
   subscriptionsv2.get (+ acknowledge when pending).
 - POST /api/v1/billing/google/rtdn — Real-time Developer
-  Notifications via Pub/Sub push. The notification is a hint; when
-  Google credentials are configured the authoritative state is
-  re-fetched from the Play Developer API before applying.
+  Notifications via Pub/Sub push. The notification body is NEVER
+  trusted: the authoritative state is always re-fetched from the
+  Play Developer API before applying (voided/refund notifications
+  included), and a failed re-fetch returns 5xx so Pub/Sub retries
+  instead of falling through to the notification's own claims.
 - POST /api/v1/billing/apple/verify — App Store Server API
   (Get Transaction Info + Get All Subscription Statuses), or a
   client-supplied signedTransactionInfo JWS verified against the
@@ -26,26 +28,43 @@ never defines or returns a price. Product ids map to tiers below.
 Configuration (environment only, never the settings table — these
 are credentials):
 
+Shared:
+  BILLING_ENVIRONMENT               production | sandbox, default
+      production. Applies to BOTH stores: in production, Apple
+      Sandbox transactions/notifications and Google testPurchase
+      purchases never grant entitlement; they are accepted only
+      under an explicit sandbox configuration. APPLE_ENVIRONMENT
+      is honoured as a legacy alias when BILLING_ENVIRONMENT is
+      unset. An unrecognised value falls back to production
+      (fail-closed: sandbox grants stay off).
+
 Google:
   GOOGLE_PLAY_SERVICE_ACCOUNT_JSON  service-account JSON (raw JSON
       string, or a path to the JSON file). Needs the
       androidpublisher scope and Play Console permission to view
       financial data / manage orders for the app.
   GOOGLE_PLAY_PACKAGE_NAME          e.g. com.example.penpal
-  GOOGLE_PLAY_RTDN_SECRET           optional shared secret for the
-      RTDN push endpoint; when set, requests must present it as the
-      X-RTDN-Secret header or ?secret= query parameter. Strongly
-      recommended (or front the endpoint with Pub/Sub OIDC).
+  GOOGLE_PLAY_RTDN_SECRET           REQUIRED shared secret for the
+      RTDN push endpoint (chosen over Pub/Sub OIDC JWT: the push
+      subscription is configured with this secret, presented as
+      the X-RTDN-Secret header or ?secret= query parameter).
+      Unconfigured = 503 billing_not_configured, never an open
+      endpoint — an unauthenticated RTDN receiver would let anyone
+      who learns a purchase token forge refund/cancel events.
 
 Apple (note: there is no iOS app project yet — this backend path is
 ready for when one exists; it stays 503 until configured):
   APPLE_ISSUER_ID / APPLE_KEY_ID / APPLE_PRIVATE_KEY (.p8 PEM,
-      literal \\n escapes accepted) / APPLE_BUNDLE_ID
+      literal \\n escapes accepted) / APPLE_BUNDLE_ID (required on
+      every Apple path; notification data.bundleId and the inner
+      transaction bundleId must both equal it, empty never passes)
   APPLE_ROOT_CA_PEM                 Apple Root CA (G3) certificate,
       PEM text or a path. Required to verify client JWS and Server
       Notifications; without it those paths return 503.
-  APPLE_ENVIRONMENT                 optional: production | sandbox.
-      Default: try production, fall back to sandbox on 404.
+
+Verify endpoints require a registered (email) account: anonymous
+read-only devices get 403 billing_registration_required, so a
+purchase is always bound to an account that survives device loss.
 
 Unconfigured stores return 503 billing_not_configured — verification
 never pretends to succeed.
@@ -71,7 +90,9 @@ import httpx
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, padding, utils
+from cryptography.hazmat.primitives.asymmetric import (
+    ec, ed448, ed25519, padding, rsa, utils,
+)
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
 
@@ -212,6 +233,35 @@ def _not_configured(store: str) -> ApiError:
         503, "billing_not_configured",
         f"{store} billing is not configured on the server",
     )
+
+
+def _billing_environment() -> str:
+    """production | sandbox (default production). BILLING_ENVIRONMENT
+    is the shared knob for both stores; APPLE_ENVIRONMENT is a legacy
+    alias. Anything unrecognised is production — fail-closed, so a
+    typo can never enable sandbox/test grants."""
+    raw = (
+        os.environ.get("BILLING_ENVIRONMENT", "").strip().lower()
+        or os.environ.get("APPLE_ENVIRONMENT", "").strip().lower()
+    )
+    if raw == "sandbox":
+        return "sandbox"
+    if raw and raw != "production":
+        logger.warning(
+            "unrecognised BILLING_ENVIRONMENT %r; treating as production",
+            raw,
+        )
+    return "production"
+
+
+def _require_registered(device_id: str) -> None:
+    """Anonymous read-only devices may not verify purchases: the
+    entitlement must bind to a registered email account."""
+    if database.get_user_by_device(device_id) is None:
+        raise ApiError(
+            403, "billing_registration_required",
+            "register an email account before purchasing a subscription",
+        )
 
 
 # ---------- shared HTTP / JWT helpers ----------
@@ -441,15 +491,29 @@ class GoogleVerifyIn(BaseModel):
     product_id: str
 
 
+def _is_google_test_purchase(payload: dict) -> bool:
+    """subscriptionsv2 marks license-tester purchases with a
+    testPurchase object. They cost nothing, so in production they
+    must never grant entitlement."""
+    return payload.get("testPurchase") is not None
+
+
 @router.post("/google/verify")
 def google_verify(body: GoogleVerifyIn,
                   device_id: str = Depends(get_current_device)):
+    _require_registered(device_id)
     tier = _require_product(body.product_id)
     if not body.purchase_token.strip():
         raise ApiError(
             400, "billing_purchase_not_found", "purchase_token is empty",
         )
     payload = _google_fetch_subscription(body.purchase_token)
+    if _is_google_test_purchase(payload) \
+            and _billing_environment() != "sandbox":
+        raise ApiError(
+            403, "billing_test_purchase_forbidden",
+            "test purchases do not grant entitlement in production",
+        )
     fields = _google_state_fields(payload, body.product_id)
     # If the client set obfuscatedExternalAccountId (it should set it
     # to the device_id, or its SHA256), it must match this device —
@@ -486,46 +550,40 @@ def google_verify(body: GoogleVerifyIn,
     return {**result, "acknowledged": acknowledged}
 
 
-# RTDN subscriptionNotification.notificationType -> (status, auto_renew)
-# auto_renew None = leave unchanged. This mapping is only the
-# fallback when the authoritative re-fetch is unavailable.
-_RTDN_TYPE_MAP: dict[int, tuple[str | None, bool | None]] = {
-    1: ("active", True),      # SUBSCRIPTION_RECOVERED
-    2: ("active", True),      # SUBSCRIPTION_RENEWED
-    3: ("canceled", False),   # SUBSCRIPTION_CANCELED (paid period runs on)
-    4: ("active", True),      # SUBSCRIPTION_PURCHASED
-    5: ("on_hold", None),     # SUBSCRIPTION_ON_HOLD
-    6: ("grace", True),       # SUBSCRIPTION_IN_GRACE_PERIOD
-    7: ("active", True),      # SUBSCRIPTION_RESTARTED
-    8: (None, None),          # SUBSCRIPTION_PRICE_CHANGE_CONFIRMED
-    9: (None, None),          # SUBSCRIPTION_DEFERRED
-    10: ("on_hold", None),    # SUBSCRIPTION_PAUSED
-    11: (None, None),         # SUBSCRIPTION_PAUSE_SCHEDULE_CHANGED
-    12: ("refunded", False),  # SUBSCRIPTION_REVOKED
-    13: ("expired", False),   # SUBSCRIPTION_EXPIRED
-    20: ("expired", False),   # SUBSCRIPTION_PENDING_PURCHASE_CANCELED
-}
+# RTDN notification types that mean the purchase was taken away
+# (refund / revoke). Even these are only applied after the
+# authoritative re-fetch confirms the subscription has ended — a
+# forged voided/revoked notice against a still-active purchase
+# must not strip entitlement.
+_RTDN_REVOKE_TYPES = {12}  # SUBSCRIPTION_REVOKED
 
 
 @router.post("/google/rtdn")
 async def google_rtdn(request: Request):
     """Pub/Sub push receiver for Real-time Developer Notifications.
-    No device auth (Google calls this); guarded by the optional
-    shared secret. Unknown purchase tokens are acknowledged with
-    200 so Pub/Sub stops retrying — entitlement for them is created
-    by the client's verify call, which binds the device."""
+    No device auth (Google calls this); guarded by the REQUIRED
+    shared secret — unconfigured is 503, never an open endpoint.
+    The notification body is never trusted for state: for a known
+    purchase token the authoritative state is re-fetched from the
+    Play Developer API and only that is applied. A failed re-fetch
+    (or unconfigured Google credentials) returns 5xx so Pub/Sub
+    retries; there is no fallthrough to the notification's claims.
+    Unknown purchase tokens are acknowledged with 200 so Pub/Sub
+    stops retrying — entitlement for them is created by the
+    client's verify call, which binds the device."""
     secret = os.environ.get("GOOGLE_PLAY_RTDN_SECRET", "").strip()
-    if secret:
-        presented = (
-            request.headers.get("x-rtdn-secret")
-            or request.query_params.get("secret")
-            or ""
+    if not secret:
+        raise _not_configured("Google Play RTDN (GOOGLE_PLAY_RTDN_SECRET)")
+    presented = (
+        request.headers.get("x-rtdn-secret")
+        or request.query_params.get("secret")
+        or ""
+    )
+    if not hmac.compare_digest(presented, secret):
+        raise ApiError(
+            401, "billing_unauthorized",
+            "RTDN shared secret mismatch",
         )
-        if not hmac.compare_digest(presented, secret):
-            raise ApiError(
-                401, "billing_unauthorized",
-                "RTDN shared secret mismatch",
-            )
     try:
         envelope = await request.json()
         data = base64.b64decode(envelope["message"]["data"])
@@ -553,47 +611,63 @@ async def google_rtdn(request: Request):
         logger.info("RTDN for unknown purchase token; ignoring")
         return {"ok": True, "ignored": "unknown_purchase_token"}
 
-    if voided:
-        _apply_notification_update(
-            sub, status="refunded", auto_renew=False,
-            expires_at=datetime.now(timezone.utc).isoformat(),
+    # Authoritative re-fetch is mandatory. Unconfigured credentials
+    # or any fetch failure = 5xx for Pub/Sub retry, state untouched.
+    if not google_configured():
+        raise _not_configured("Google Play")
+    try:
+        payload = _google_fetch_subscription(purchase_token)
+    except ApiError as e:
+        if e.status_code >= 500:
+            raise
+        raise ApiError(
+            502, "billing_upstream_error",
+            "RTDN authoritative re-fetch failed; retry",
+        ) from e
+    if _is_google_test_purchase(payload) \
+            and _billing_environment() != "sandbox":
+        return {"ok": True, "ignored": "test_purchase"}
+    # Resolve the product from the authoritative line items: the
+    # notification's subscriptionId wins (plan change), then the
+    # stored product. Neither present = upstream inconsistency,
+    # retry rather than guess.
+    line_product_ids = {
+        li.get("productId") for li in payload.get("lineItems") or []
+    }
+    product_id = next(
+        (pid for pid in (sub_note.get("subscriptionId"),
+                         sub["product_id"])
+         if pid and pid in line_product_ids),
+        None,
+    )
+    if product_id is None:
+        raise ApiError(
+            502, "billing_upstream_error",
+            "RTDN authoritative payload has no known product; retry",
         )
-        return {"ok": True, "status": "refunded"}
-
-    # Preferred path: re-fetch authoritative state from Google.
-    if google_configured():
-        try:
-            payload = _google_fetch_subscription(purchase_token)
-            product_id = sub_note.get("subscriptionId") or sub["product_id"]
-            fields = _google_state_fields(payload, product_id)
-            fields.pop("acknowledgement_pending", None)
-            fields.pop("obfuscated_account_id", None)
-            _apply_subscription(
-                sub["device_id"],
-                platform="google",
-                product_id=product_id,
-                tier=_require_product(product_id),
-                purchase_token_hash=_token_hash(purchase_token),
-                **fields,
-            )
-            return {"ok": True, "status": fields["status"]}
-        except ApiError as e:
-            logger.warning(
-                "RTDN authoritative re-fetch failed (%s); applying "
-                "notification type mapping", e.detail,
-            )
-
-    notification_type = sub_note.get("notificationType")
-    status, auto_renew = _RTDN_TYPE_MAP.get(notification_type, (None, None))
-    if status is None:
-        return {"ok": True, "ignored": f"notification_type_{notification_type}"}
-    fields: dict = {"status": status}
-    if auto_renew is not None:
-        fields["auto_renew"] = auto_renew
-    if status == "refunded":
+    fields = _google_state_fields(payload, product_id)
+    fields.pop("acknowledgement_pending", None)
+    fields.pop("obfuscated_account_id", None)
+    revoke_notice = bool(voided) or \
+        sub_note.get("notificationType") in _RTDN_REVOKE_TYPES
+    if revoke_notice and fields["status"] == "expired":
+        # Authoritative state confirms the purchase ended after a
+        # void/refund notice: record it as refunded, effective now.
+        fields["status"] = "refunded"
+        fields["auto_renew"] = False
         fields["expires_at"] = datetime.now(timezone.utc).isoformat()
-    _apply_notification_update(sub, **fields)
-    return {"ok": True, "status": status}
+    # If a revoke notice arrives but Google still reports the
+    # subscription active/grace/canceled, the authoritative state
+    # above is applied as-is — the notice alone strips nothing.
+    _apply_subscription(
+        sub["device_id"],
+        platform="google",
+        product_id=product_id,
+        tier=_require_product(product_id),
+        purchase_token_hash=_token_hash(purchase_token),
+        **fields,
+    )
+    return {"ok": True, "status": fields["status"]}
 
 
 # ---------- Apple App Store ----------
@@ -616,6 +690,31 @@ def apple_configured() -> bool:
     except ApiError:
         return False
     return True
+
+
+def _require_apple_bundle_id() -> str:
+    """APPLE_BUNDLE_ID is mandatory on every Apple path: without it
+    there is nothing to check a transaction/notification against,
+    so fail closed with 503 instead of skipping the check."""
+    bundle_id = os.environ.get("APPLE_BUNDLE_ID", "").strip()
+    if not bundle_id:
+        raise _not_configured("App Store (APPLE_BUNDLE_ID)")
+    return bundle_id
+
+
+def _require_apple_environment(value) -> None:
+    """Environment isolation: the Apple-side environment string
+    ("Production" / "Sandbox") must match BILLING_ENVIRONMENT
+    exactly. Missing/empty/unknown never passes."""
+    expected = (
+        "Sandbox" if _billing_environment() == "sandbox" else "Production"
+    )
+    if value != expected:
+        raise ApiError(
+            403, "billing_environment_mismatch",
+            f"Apple environment {value!r} does not match the "
+            f"configured {expected} environment",
+        )
 
 
 def _apple_jwt(config: dict) -> str:
@@ -673,20 +772,52 @@ def _cert_has_oid(cert, oid: str) -> bool:
     return any(ext.oid.dotted_string == oid for ext in cert.extensions)
 
 
+def _cert_is_ca(cert) -> bool:
+    try:
+        bc = cert.extensions.get_extension_for_class(
+            x509.BasicConstraints,
+        ).value
+    except x509.ExtensionNotFound:
+        return False
+    return bool(bc.ca)
+
+
 def _verify_cert_signed_by(cert, issuer) -> None:
-    issuer.public_key().verify(
-        cert.signature, cert.tbs_certificate_bytes,
-        ec.ECDSA(cert.signature_hash_algorithm),
-    )
+    """Verify cert's signature with issuer's public key, dispatching
+    on key type. Apple chains are EC, but a hostile x5c may carry
+    RSA / Ed25519 / Ed448 keys: those must verify (or fail) cleanly
+    as InvalidSignature, never crash with TypeError/ValueError
+    (Ed25519 has no signature_hash_algorithm; feeding it to ECDSA
+    used to 500)."""
+    public_key = issuer.public_key()
+    if isinstance(public_key, ec.EllipticCurvePublicKey):
+        public_key.verify(
+            cert.signature, cert.tbs_certificate_bytes,
+            ec.ECDSA(cert.signature_hash_algorithm),
+        )
+    elif isinstance(public_key, rsa.RSAPublicKey):
+        public_key.verify(
+            cert.signature, cert.tbs_certificate_bytes,
+            padding.PKCS1v15(), cert.signature_hash_algorithm,
+        )
+    elif isinstance(public_key, (ed25519.Ed25519PublicKey,
+                                 ed448.Ed448PublicKey)):
+        public_key.verify(cert.signature, cert.tbs_certificate_bytes)
+    else:
+        raise InvalidSignature(
+            f"unsupported issuer key type: {type(public_key).__name__}",
+        )
 
 
 def _verify_apple_jws(jws: str) -> dict:
     """Strictly verify an Apple-signed JWS (client
     signedTransactionInfo / Server Notifications signedPayload):
-    x5c chain to the configured Apple root CA, Apple leaf /
-    intermediate OID markers, certificate validity, ES256 signature.
-    Without a configured root this is 503 — unverified payloads are
-    never accepted."""
+    x5c chain (>= 2 certs: leaf + WWDR intermediate) to the
+    configured Apple root CA, Apple leaf / intermediate OID
+    markers, BasicConstraints CA flags, issuer/subject linkage,
+    certificate validity, ES256 signature. Without a configured
+    root this is 503 — unverified payloads are never accepted.
+    Every malformed/hostile input is 401, never 500."""
     root = _apple_root_cert()
     try:
         header_b64, payload_b64, signature_b64 = jws.split(".")
@@ -697,17 +828,21 @@ def _verify_apple_jws(jws: str) -> dict:
         raise ApiError(
             401, "billing_invalid_signature", "malformed JWS",
         ) from e
-    if header.get("alg") != "ES256" or not header.get("x5c"):
+    if not isinstance(header, dict) or not isinstance(payload, dict) \
+            or header.get("alg") != "ES256" \
+            or not isinstance(header.get("x5c"), list) \
+            or len(header["x5c"]) < 2:
         raise ApiError(
             401, "billing_invalid_signature",
-            "JWS must be ES256 with an x5c certificate chain",
+            "JWS must be ES256 with an x5c chain of at least "
+            "leaf + intermediate",
         )
     try:
         chain = [
             x509.load_der_x509_certificate(base64.b64decode(cert_b64))
             for cert_b64 in header["x5c"]
         ]
-    except ValueError as e:
+    except (ValueError, TypeError) as e:
         raise ApiError(
             401, "billing_invalid_signature",
             "x5c certificate chain is unparsable",
@@ -721,14 +856,52 @@ def _verify_apple_jws(jws: str) -> dict:
                     401, "billing_invalid_signature",
                     "certificate in x5c chain is expired or not yet valid",
                 )
+        # CA flags: leaf must not be a CA; every issuer in the chain
+        # (intermediates, and the root when present in x5c) must be.
+        if _cert_is_ca(chain[0]) or not all(
+                _cert_is_ca(cert) for cert in chain[1:]):
+            raise ApiError(
+                401, "billing_invalid_signature",
+                "x5c BasicConstraints CA flags are wrong",
+            )
+        if not _cert_is_ca(root):
+            raise ApiError(
+                401, "billing_invalid_signature",
+                "configured Apple root CA is not a CA certificate",
+            )
+        # Issuer/subject linkage at every hop, then signature checks.
         for cert, issuer in zip(chain, chain[1:]):
+            if cert.issuer != issuer.subject:
+                raise ApiError(
+                    401, "billing_invalid_signature",
+                    "x5c issuer/subject linkage is broken",
+                )
             _verify_cert_signed_by(cert, issuer)
         last = chain[-1]
-        if last.fingerprint(hashes.SHA256()) != root.fingerprint(hashes.SHA256()):
+        if last.fingerprint(hashes.SHA256()) \
+                == root.fingerprint(hashes.SHA256()):
+            if last.issuer != last.subject:
+                raise ApiError(
+                    401, "billing_invalid_signature",
+                    "x5c root is not self-issued",
+                )
+        else:
+            if last.issuer != root.subject:
+                raise ApiError(
+                    401, "billing_invalid_signature",
+                    "x5c chain does not link to the Apple root CA",
+                )
             _verify_cert_signed_by(last, root)
         # The configured root itself must be self-signed.
+        if root.issuer != root.subject:
+            raise ApiError(
+                401, "billing_invalid_signature",
+                "configured Apple root CA is not self-issued",
+            )
         _verify_cert_signed_by(root, root)
-    except InvalidSignature as e:
+    except ApiError:
+        raise
+    except (InvalidSignature, TypeError, ValueError) as e:
         raise ApiError(
             401, "billing_invalid_signature",
             "x5c certificate chain does not verify to the Apple root CA",
@@ -738,7 +911,7 @@ def _verify_apple_jws(jws: str) -> dict:
             401, "billing_invalid_signature",
             "leaf certificate lacks the Apple JWS marker OID",
         )
-    if len(chain) > 1 and not _cert_has_oid(chain[1], _APPLE_INTERMEDIATE_OID):
+    if not _cert_has_oid(chain[1], _APPLE_INTERMEDIATE_OID):
         raise ApiError(
             401, "billing_invalid_signature",
             "intermediate certificate lacks the Apple WWDR marker OID",
@@ -747,16 +920,23 @@ def _verify_apple_jws(jws: str) -> dict:
         raise ApiError(
             401, "billing_invalid_signature", "ES256 signature must be 64 bytes",
         )
+    leaf_key = chain[0].public_key()
+    if not isinstance(leaf_key, ec.EllipticCurvePublicKey) \
+            or not isinstance(leaf_key.curve, ec.SECP256R1):
+        raise ApiError(
+            401, "billing_invalid_signature",
+            "leaf key is not EC P-256 (ES256)",
+        )
     der = utils.encode_dss_signature(
         int.from_bytes(signature[:32], "big"),
         int.from_bytes(signature[32:], "big"),
     )
     try:
-        chain[0].public_key().verify(
+        leaf_key.verify(
             der, f"{header_b64}.{payload_b64}".encode(),
             ec.ECDSA(hashes.SHA256()),
         )
-    except InvalidSignature as e:
+    except (InvalidSignature, TypeError, ValueError) as e:
         raise ApiError(
             401, "billing_invalid_signature", "JWS signature is invalid",
         ) from e
@@ -773,28 +953,24 @@ def _apple_fetch_transaction(transaction_id: str) -> dict:
     config = _apple_config()
     token = _apple_jwt(config)
     headers = {"Authorization": f"Bearer {token}"}
-    environment = os.environ.get("APPLE_ENVIRONMENT", "").strip().lower()
-    bases = {
+    # Environment isolation: query ONLY the configured environment's
+    # API. No production->sandbox fallback — a sandbox transaction
+    # must never resolve (and grant) under a production config.
+    base = {
         "production": "https://api.storekit.itunes.apple.com",
         "sandbox": "https://api.storekit-sandbox.itunes.apple.com",
-    }
-    order = [environment] if environment in bases else ["production", "sandbox"]
-    body = None
-    base = None
-    for env_name in order:
-        base = bases[env_name]
-        status, body = _http_json(
-            "GET",
-            f"{base}/inApps/v1/transactions/{quote(transaction_id, safe='')}",
-            headers=headers,
+    }[_billing_environment()]
+    status, body = _http_json(
+        "GET",
+        f"{base}/inApps/v1/transactions/{quote(transaction_id, safe='')}",
+        headers=headers,
+    )
+    if status not in (200, 404):
+        raise ApiError(
+            502, "billing_upstream_error",
+            f"App Store transaction lookup failed ({status})",
         )
-        if status == 200 and body and body.get("signedTransactionInfo"):
-            break
-        if status != 404:
-            raise ApiError(
-                502, "billing_upstream_error",
-                f"App Store transaction lookup failed ({status})",
-            )
+    if status != 200 or not body or not body.get("signedTransactionInfo"):
         body = None
     if not body:
         raise ApiError(
@@ -851,13 +1027,18 @@ def _apple_transaction_fields(
     auto_renew: bool | None = None,
 ) -> dict:
     """Map a decoded JWSTransaction to subscription-row fields,
-    checking bundle + product. Caller checks configuration first."""
-    bundle_id = os.environ.get("APPLE_BUNDLE_ID", "").strip()
-    if bundle_id and transaction.get("bundleId") != bundle_id:
+    checking bundle + environment + product. APPLE_BUNDLE_ID must
+    be configured and the transaction's bundleId must equal it —
+    missing/empty never passes. The transaction environment must
+    match BILLING_ENVIRONMENT exactly (Production in production,
+    Sandbox only under explicit sandbox config)."""
+    bundle_id = _require_apple_bundle_id()
+    if transaction.get("bundleId") != bundle_id:
         raise ApiError(
             403, "billing_account_mismatch",
             "transaction belongs to a different bundle id",
         )
+    _require_apple_environment(transaction.get("environment"))
     product_id = transaction.get("productId") or ""
     tier = _require_product(product_id)
     original_id = transaction.get("originalTransactionId")
@@ -912,12 +1093,12 @@ class AppleVerifyIn(BaseModel):
 @router.post("/apple/verify")
 def apple_verify(body: AppleVerifyIn,
                  device_id: str = Depends(get_current_device)):
+    _require_registered(device_id)
+    _require_apple_bundle_id()
     signed = body.jws or body.signed_transaction_info
     if signed:
-        # Client-supplied JWS: full chain verification, and the
-        # bundle id must be configured so it can be checked.
-        if not os.environ.get("APPLE_BUNDLE_ID", "").strip():
-            raise _not_configured("App Store")
+        # Client-supplied JWS: full chain verification; bundle id
+        # and environment are checked in _apple_transaction_fields.
         transaction = _verify_apple_jws(signed)
         fields = _apple_transaction_fields(transaction)
     elif body.transaction_id:
@@ -978,26 +1159,53 @@ class AppleNotificationIn(BaseModel):
 
 @router.post("/apple/notifications")
 def apple_notifications(body: AppleNotificationIn):
-    """App Store Server Notifications V2. The signedPayload chain
-    is verified against APPLE_ROOT_CA_PEM; unconfigured = 503,
-    invalid = 401 — never applied unverified. Unknown original
+    """App Store Server Notifications V2. APPLE_BUNDLE_ID must be
+    configured (503 otherwise); the signedPayload chain is verified
+    against APPLE_ROOT_CA_PEM (invalid = 401) — never applied
+    unverified. data.bundleId AND the inner transaction bundleId
+    must both equal the configured bundle, and data.environment
+    AND the inner transaction environment must both match
+    BILLING_ENVIRONMENT; missing/empty never passes.
+
+    Idempotency/ordering: each applied notification records its
+    notificationUUID + signedDate on the subscription row. A
+    redelivery of the same UUID is acknowledged without
+    re-applying, and a notification whose signedDate is older than
+    the last applied one is stale — an out-of-order EXPIRED can
+    never overwrite a newer DID_RENEW. Unknown original
     transaction ids are acknowledged (the client's verify call
     creates the row and binds the device)."""
+    bundle_id = _require_apple_bundle_id()
     payload = _verify_apple_jws(body.signedPayload)
     notification_type = payload.get("notificationType") or ""
     if notification_type == "TEST":
         return {"ok": True, "ignored": "test_notification"}
     data = payload.get("data") or {}
-    bundle_id = os.environ.get("APPLE_BUNDLE_ID", "").strip()
-    if bundle_id and data.get("bundleId") not in (None, bundle_id):
+    if not isinstance(data, dict) or data.get("bundleId") != bundle_id:
         raise ApiError(
             403, "billing_account_mismatch",
             "notification belongs to a different bundle id",
+        )
+    _require_apple_environment(data.get("environment"))
+    notification_uuid = payload.get("notificationUUID")
+    signed_date = payload.get("signedDate")
+    if not notification_uuid or not isinstance(signed_date, (int, float)):
+        raise ApiError(
+            400, "billing_invalid_notification",
+            "notification lacks notificationUUID / signedDate",
         )
     signed_txn = data.get("signedTransactionInfo")
     if not signed_txn:
         return {"ok": True, "ignored": "no_transaction_info"}
     transaction = _verify_apple_jws(signed_txn)
+    # Inner transaction bundle + environment (also re-checked in
+    # _apple_transaction_fields when applying).
+    if transaction.get("bundleId") != bundle_id:
+        raise ApiError(
+            403, "billing_account_mismatch",
+            "transaction belongs to a different bundle id",
+        )
+    _require_apple_environment(transaction.get("environment"))
     renewal_info = {}
     if data.get("signedRenewalInfo"):
         renewal_info = _verify_apple_jws(data["signedRenewalInfo"])
@@ -1011,6 +1219,15 @@ def apple_notifications(body: AppleNotificationIn):
     if sub is None:
         logger.info("Apple notification for unknown transaction; ignoring")
         return {"ok": True, "ignored": "unknown_transaction"}
+    if sub.get("last_notification_uuid") == str(notification_uuid):
+        return {"ok": True, "ignored": "duplicate_notification"}
+    last_signed_date = sub.get("last_notification_signed_date")
+    if last_signed_date is not None and signed_date < last_signed_date:
+        logger.info(
+            "Apple notification %s is stale (signedDate %s < %s); "
+            "ignoring", notification_type, signed_date, last_signed_date,
+        )
+        return {"ok": True, "ignored": "stale_notification"}
     status, auto_renew = _apple_notification_status(
         notification_type, payload.get("subtype"),
         transaction, renewal_info,
@@ -1034,6 +1251,8 @@ def apple_notifications(body: AppleNotificationIn):
         auto_renew=fields["auto_renew"],
         product_id=fields["product_id"],
         tier=fields["tier"],
+        last_notification_uuid=str(notification_uuid),
+        last_notification_signed_date=int(signed_date),
     )
     return {"ok": True, "status": status}
 
