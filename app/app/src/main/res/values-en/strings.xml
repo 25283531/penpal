@@ -291,6 +291,7 @@
     <string name="sub_terms">Terms of service</string>
     <string name="sub_privacy">Privacy policy</string>
     <string name="sub_register_first">Subscription benefits are tied to your email account. Please register or sign in first.</string>
+    <string name="sub_manage_in_store">You already have a paid subscription. To change your plan, switch between monthly and yearly billing, or cancel, go to subscription management in your app store.</string>
     <string name="me_subscription_entry">Subscription</string>
     <string name="me_subscription_hint">Daily replies; Premium writes to 5 pen pals at once</string>
 

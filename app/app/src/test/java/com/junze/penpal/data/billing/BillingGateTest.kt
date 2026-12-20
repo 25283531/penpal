@@ -61,4 +61,97 @@ class BillingGateTest {
             BillingGate.purchaseActionForEmail("   ")
         )
     }
+
+    // ---- C5: existing paid subscription = tiers/periods mutually
+    // exclusive on the subscription page ----
+
+    @Test
+    fun paidSubscription_disablesEveryOtherTierAndPeriod() {
+        // e.g. current = member monthly; member yearly, premium
+        // monthly and premium yearly are all "other" entries and
+        // must be disabled so a second subscription cannot stack.
+        repeat(3) {
+            assertFalse(
+                BillingGate.isSubscribeButtonEnabled(
+                    hasPaidSubscription = true,
+                    isCurrentProduct = false,
+                    isRegistered = true,
+                    hasPrice = true
+                )
+            )
+        }
+        // Even without a Play price, or if somehow anonymous, a
+        // paid entitlement never re-enables an entry.
+        assertFalse(
+            BillingGate.isSubscribeButtonEnabled(
+                hasPaidSubscription = true,
+                isCurrentProduct = false,
+                isRegistered = true,
+                hasPrice = false
+            )
+        )
+        assertFalse(
+            BillingGate.isSubscribeButtonEnabled(
+                hasPaidSubscription = true,
+                isCurrentProduct = false,
+                isRegistered = false,
+                hasPrice = true
+            )
+        )
+    }
+
+    @Test
+    fun paidSubscription_currentProductStaysDisabled() {
+        assertFalse(
+            BillingGate.isSubscribeButtonEnabled(
+                hasPaidSubscription = true,
+                isCurrentProduct = true,
+                isRegistered = true,
+                hasPrice = true
+            )
+        )
+    }
+
+    @Test
+    fun noPaidSubscription_tiersStaySelectable() {
+        // Registered + real Play price: every tier/period selectable.
+        assertTrue(
+            BillingGate.isSubscribeButtonEnabled(
+                hasPaidSubscription = false,
+                isCurrentProduct = false,
+                isRegistered = true,
+                hasPrice = true
+            )
+        )
+        // Anonymous: tap stays live to guide to registration (A6).
+        assertTrue(
+            BillingGate.isSubscribeButtonEnabled(
+                hasPaidSubscription = false,
+                isCurrentProduct = false,
+                isRegistered = false,
+                hasPrice = false
+            )
+        )
+        // Registered but no Play price: never sell at a guessed price.
+        assertFalse(
+            BillingGate.isSubscribeButtonEnabled(
+                hasPaidSubscription = false,
+                isCurrentProduct = false,
+                isRegistered = true,
+                hasPrice = false
+            )
+        )
+    }
+
+    @Test
+    fun noPaidSubscription_currentProductStaysDisabled() {
+        assertFalse(
+            BillingGate.isSubscribeButtonEnabled(
+                hasPaidSubscription = false,
+                isCurrentProduct = true,
+                isRegistered = true,
+                hasPrice = true
+            )
+        )
+    }
 }
