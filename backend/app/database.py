@@ -7,9 +7,16 @@ pair, so character A can never recall character B's letters.
 
 Tables:
 - devices: device_id + age (NULL for anonymous read-only devices
-  with no known age) + minor_mode + plan (free/member/premium) +
-  emergency_contact (encrypted) + birth_date (encrypted, 18+ gate
-  for new registrations; NULL for anonymous / legacy rows).
+  with no known age) + minor_mode + plan (free/member/premium; a
+  CACHE of the subscription-derived tier, synced only by
+  app/billing.py after store verification — never trusted on its
+  own, see billing.current_tier) + emergency_contact (encrypted) +
+  birth_date (encrypted, 18+ gate for new registrations; NULL for
+  anonymous / legacy rows).
+- subscriptions: store-verified subscriptions (Google Play / App
+  Store), one row per purchase. The purchase token is stored only
+  as a SHA256 hash. This table — not devices.plan — drives
+  entitlement.
 - users: email accounts; birth_date likewise encrypted, NULL for
   legacy accounts (old accounts are never re-gated).
 - characters: seeded P01–P05 from app/characters.py (fixed text).
@@ -291,6 +298,34 @@ CREATE TABLE IF NOT EXISTS scheduler_runs (
     error_counts TEXT NOT NULL DEFAULT '{}',
     error TEXT
 );
+-- Store billing (Google Play / App Store): one row per verified
+-- subscription purchase. purchase_token_hash is SHA256 of the Google
+-- purchase token (the token itself is never stored); Apple rows key
+-- on original_transaction_id instead. status is one of
+-- active/canceled/expired/grace/on_hold/refunded. Entitlement is
+-- derived from this table by app/billing.py.
+CREATE TABLE IF NOT EXISTS subscriptions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    product_id TEXT NOT NULL,
+    tier TEXT NOT NULL,
+    purchase_token_hash TEXT,
+    original_transaction_id TEXT,
+    status TEXT NOT NULL,
+    expires_at TEXT,
+    auto_renew INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_subscriptions_token
+    ON subscriptions (platform, purchase_token_hash)
+    WHERE purchase_token_hash IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_subscriptions_original_txn
+    ON subscriptions (platform, original_transaction_id)
+    WHERE original_transaction_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_subscriptions_device
+    ON subscriptions (device_id);
 """
 
 DEFAULT_SETTINGS: dict[str, str] = {
@@ -307,9 +342,6 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "hunyuan.api_key": "",
     "siliconflow.api_key": "",
     "zhipu.api_key": "",
-    "membership.price_member_cny": "9.9",
-    "membership.price_premium_cny": "19.9",
-    "membership.paywalled": "0",
     "smtp.host": "smtp.qiye.aliyun.com",
     "smtp.port": "465",
     "smtp.ssl": "1",
@@ -1034,12 +1066,186 @@ def bump_token_version(device_id: str) -> int:
     return row["token_version"] if row else 0
 
 
-def set_device_plan(device_id: str, plan: str) -> dict:
+def _sync_device_plan_from_subscription(device_id: str, plan: str) -> dict:
+    """Sync the devices.plan CACHE from the subscription table.
+
+    This is NOT an entitlement-granting path: entitlement is derived
+    from the subscriptions table by billing.current_tier(), and this
+    function only mirrors that result into devices.plan for display /
+    legacy readers. It must only be called from app/billing.py after
+    a store verification (verify endpoint, RTDN, Apple notification);
+    the caller check below enforces that so no other code path can
+    flip a device to a paid plan without a verified purchase.
+    """
+    import inspect
+
+    caller = inspect.currentframe().f_back
+    caller_module = caller.f_globals.get("__name__", "") if caller else ""
+    if caller_module != "app.billing":
+        raise PermissionError(
+            "devices.plan may only be synced by app.billing after "
+            "store verification; entitlement comes from subscriptions"
+        )
     if plan not in ("free", "member", "premium"):
         raise ValueError(f"unknown plan: {plan}")
     with connect() as conn:
         conn.execute("UPDATE devices SET plan = ? WHERE device_id = ?", (plan, device_id))
     return get_device(device_id)
+
+
+# ---- subscriptions (store billing) ----
+
+SUBSCRIPTION_PLATFORMS = ("google", "apple")
+SUBSCRIPTION_TIERS = ("member", "premium")
+SUBSCRIPTION_STATUSES = (
+    "active", "canceled", "expired", "grace", "on_hold", "refunded",
+)
+
+
+def _subscription_row(row) -> dict | None:
+    if row is None:
+        return None
+    d = dict(row)
+    d["auto_renew"] = bool(d["auto_renew"])
+    return d
+
+
+def upsert_subscription(
+    *, device_id: str, platform: str, product_id: str, tier: str,
+    purchase_token_hash: str | None, original_transaction_id: str | None,
+    status: str, expires_at: str | None, auto_renew: bool,
+) -> dict:
+    """Insert or update the subscription row for one store purchase.
+
+    Identity is (platform, purchase_token_hash) for Google and
+    (platform, original_transaction_id) for Apple. A purchase already
+    bound to a DIFFERENT device is refused (ValueError
+    "subscription bound to another device") — a leaked token / txn id
+    must not move entitlement to another account; the anonymous ->
+    email merge moves rows explicitly instead.
+    """
+    if platform not in SUBSCRIPTION_PLATFORMS:
+        raise ValueError(f"unknown platform: {platform}")
+    if tier not in SUBSCRIPTION_TIERS:
+        raise ValueError(f"unknown tier: {tier}")
+    if status not in SUBSCRIPTION_STATUSES:
+        raise ValueError(f"unknown subscription status: {status}")
+    now = _now_iso()
+    with connect() as conn:
+        existing = None
+        if purchase_token_hash:
+            existing = conn.execute(
+                "SELECT * FROM subscriptions"
+                " WHERE platform = ? AND purchase_token_hash = ?",
+                (platform, purchase_token_hash),
+            ).fetchone()
+        if existing is None and original_transaction_id:
+            existing = conn.execute(
+                "SELECT * FROM subscriptions"
+                " WHERE platform = ? AND original_transaction_id = ?",
+                (platform, original_transaction_id),
+            ).fetchone()
+        if existing is not None:
+            if existing["device_id"] != device_id:
+                raise ValueError("subscription bound to another device")
+            conn.execute(
+                "UPDATE subscriptions SET product_id = ?, tier = ?,"
+                " purchase_token_hash = COALESCE(?, purchase_token_hash),"
+                " original_transaction_id ="
+                "   COALESCE(?, original_transaction_id),"
+                " status = ?, expires_at = ?, auto_renew = ?,"
+                " updated_at = ? WHERE id = ?",
+                (product_id, tier, purchase_token_hash,
+                 original_transaction_id, status, expires_at,
+                 1 if auto_renew else 0, now, existing["id"]),
+            )
+            row_id = existing["id"]
+        else:
+            cur = conn.execute(
+                "INSERT INTO subscriptions (device_id, platform,"
+                " product_id, tier, purchase_token_hash,"
+                " original_transaction_id, status, expires_at,"
+                " auto_renew, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (device_id, platform, product_id, tier,
+                 purchase_token_hash, original_transaction_id, status,
+                 expires_at, 1 if auto_renew else 0, now, now),
+            )
+            row_id = cur.lastrowid
+        row = conn.execute(
+            "SELECT * FROM subscriptions WHERE id = ?", (row_id,),
+        ).fetchone()
+    return _subscription_row(row)
+
+
+def get_subscription_by_token_hash(platform: str, purchase_token_hash: str) -> dict | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM subscriptions"
+            " WHERE platform = ? AND purchase_token_hash = ?",
+            (platform, purchase_token_hash),
+        ).fetchone()
+    return _subscription_row(row)
+
+
+def get_subscription_by_original_transaction_id(
+    platform: str, original_transaction_id: str,
+) -> dict | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM subscriptions"
+            " WHERE platform = ? AND original_transaction_id = ?",
+            (platform, original_transaction_id),
+        ).fetchone()
+    return _subscription_row(row)
+
+
+def list_subscriptions(device_id: str) -> list[dict]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM subscriptions WHERE device_id = ?"
+            " ORDER BY updated_at DESC, id DESC",
+            (device_id,),
+        ).fetchall()
+    return [_subscription_row(r) for r in rows]
+
+
+def update_subscription(subscription_id: int, **fields) -> dict | None:
+    """Partial update from a store notification (RTDN / Apple Server
+    Notifications). Only status / expires_at / auto_renew /
+    product_id / tier may change; identity fields never do."""
+    allowed = {"status", "expires_at", "auto_renew", "product_id", "tier"}
+    unknown = set(fields) - allowed
+    if unknown:
+        raise ValueError(f"subscription fields not updatable: {sorted(unknown)}")
+    if "status" in fields and fields["status"] not in SUBSCRIPTION_STATUSES:
+        raise ValueError(f"unknown subscription status: {fields['status']}")
+    if "tier" in fields and fields["tier"] not in SUBSCRIPTION_TIERS:
+        raise ValueError(f"unknown tier: {fields['tier']}")
+    if not fields:
+        with connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM subscriptions WHERE id = ?",
+                (subscription_id,),
+            ).fetchone()
+        return _subscription_row(row)
+    sets = []
+    values = []
+    for key, value in fields.items():
+        sets.append(f"{key} = ?")
+        values.append((1 if value else 0) if key == "auto_renew" else value)
+    sets.append("updated_at = ?")
+    values.append(_now_iso())
+    values.append(subscription_id)
+    with connect() as conn:
+        conn.execute(
+            f"UPDATE subscriptions SET {', '.join(sets)} WHERE id = ?",
+            values,
+        )
+        row = conn.execute(
+            "SELECT * FROM subscriptions WHERE id = ?", (subscription_id,),
+        ).fetchone()
+    return _subscription_row(row)
 
 
 # ---- characters ----
@@ -2277,6 +2483,15 @@ def merge_device_data(source_device_id: str, target_device_id: str,
             (target_device_id, source_device_id),
         )
         conn.execute("DELETE FROM unlocks WHERE device_id = ?", (source_device_id,))
+
+        # Subscriptions: a purchase verified while anonymous follows
+        # the account. Identity columns are globally unique, so a
+        # plain reassign cannot collide.
+        conn.execute(
+            "UPDATE subscriptions SET device_id = ?, updated_at = ?"
+            " WHERE device_id = ?",
+            (target_device_id, now, source_device_id),
+        )
 
         # Referrals: the source's invites now come from the target; a
         # referred device already recorded under the target keeps its row.

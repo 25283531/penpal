@@ -16,8 +16,10 @@ The birth date is encrypted at rest and never returned — APIs only
 ever expose an `is_adult` flag. Anonymous device auth with neither
 age nor birth date creates a read-only browsing device (age NULL);
 the 18+ gate applies at email registration. Already-registered
-accounts are never re-gated. Phase 1 is FREE: everyone is on the
-free tier, no payment is taken; tier checks are enforced anyway.
+accounts are never re-gated. Paid tiers come only from
+store-verified subscriptions (Google Play / App Store, see
+app/billing.py); without one a device is on the free tier. Prices
+live in the stores, never on this server.
 
 Crisis protocol (see crisis.py): a user letter with explicit
 self-harm / suicidal expression is expedited to a same-day reply,
@@ -54,7 +56,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 
-from . import admin, crisis, database, email_auth, evolution, scheduler
+from . import admin, billing, crisis, database, email_auth, evolution, scheduler
 from .auth import get_current_device, issue_token, verify_token
 from .characters import BY_ID, PHOTO_FILES, public_character
 from .content_filter import validate_user_letter
@@ -64,7 +66,7 @@ from .errors import (
     validation_exception_handler,
 )
 from .llm import list_llm_providers
-from .membership import PHASE1_FREE, delivery_stage, expected_reply_at, reply_due_date, tier_for
+from .membership import delivery_stage, expected_reply_at, reply_due_date, tier_for
 from .replies import deliver_crisis_reply, process_due_replies
 
 logger = logging.getLogger(__name__)
@@ -96,6 +98,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.include_router(admin.router)
+app.include_router(billing.router)
 
 
 @app.get("/", include_in_schema=False)
@@ -234,8 +237,14 @@ class ResetPasswordIn(BaseModel):
 # ---------- helpers ----------
 
 def _device_plan(device_id: str) -> tuple[dict, dict]:
+    """Device + its entitled tier. The tier comes from the
+    subscriptions table (billing.current_tier) — devices.plan is
+    only a cache and is never trusted here, so a stale or tampered
+    cache value grants nothing."""
     device = database.get_device(device_id)
-    plan = device["plan"] if device else "free"
+    plan = billing.current_tier(device_id)
+    if device is not None:
+        device = {**device, "plan": plan}
     return device, tier_for(plan)
 
 
@@ -309,7 +318,10 @@ def health():
         "status": "ok",
         "version": app.version,
         "port": 7000,
-        "phase1_free": PHASE1_FREE,
+        "billing": {
+            "google_configured": billing.google_configured(),
+            "apple_configured": billing.apple_configured(),
+        },
         "providers_configured": providers,
         "reply_scheduler": scheduler.scheduler_status(),
     }
@@ -406,7 +418,7 @@ def auth_device(body: DeviceAuthIn):
     return {
         "token": issue_token(device["device_id"]),
         "device_id": device["device_id"],
-        "plan": device["plan"],
+        "plan": billing.current_tier(device["device_id"]),
         "minor_mode": bool(device["minor_mode"]),
         "age": device["age"],
         # What the stored row actually carries (a pre-existing device
@@ -522,14 +534,13 @@ def _validate_display_name(value: object) -> str:
 
 
 def _public_profile(device_id: str) -> dict:
-    device = database.get_device(device_id)
     user = database.get_user_by_device(device_id)
     return {
         "device_id": device_id,
         "email": user["email"] if user else None,
         "display_name": user["display_name"] if user else None,
         "email_verified": bool(user["email_verified"]) if user else False,
-        "plan": device["plan"] if device else "free",
+        "plan": billing.current_tier(device_id),
     }
 
 
@@ -589,7 +600,7 @@ def auth_register(body: RegisterIn):
         "email": email,
         "email_verified": False,
         "display_name": display_name,
-        "plan": device["plan"],
+        "plan": billing.current_tier(device_id),
         "minor_mode": bool(device["minor_mode"]),
         "age": device["age"],
         # The birth date itself is never returned — at most the
@@ -638,14 +649,13 @@ def auth_login_email(body: LoginEmailIn, request: Request):
             raise ApiError(409, "device_already_bound", "该设备已绑定其他邮箱账号")
         migrated = database.merge_device_data(linked, device_id, retire_source=True)
     database.award_point(device_id, "login")
-    device = database.get_device(device_id)
     return {
         "token": issue_token(device_id),
         "device_id": device_id,
         "email": email,
         "email_verified": bool(user["email_verified"]),
         "display_name": user.get("display_name"),
-        "plan": device["plan"] if device else "free",
+        "plan": billing.current_tier(device_id),
         "migrated": migrated,
     }
 
@@ -1144,18 +1154,25 @@ def list_messages(device_id: str = Depends(get_current_device)):
     ]
 
 
-# ---------- membership (phase 1: free, no payment) ----------
+# ---------- membership (store-verified subscription state) ----------
 
 @app.get("/api/v1/membership/status")
 def membership_status(device_id: str = Depends(get_current_device)):
-    device, tier = _device_plan(device_id)
+    """Current entitlement + tier limits. Prices are shown by the
+    store billing UI (Play / App Store) and are never served here;
+    see GET /api/v1/billing/entitlement for the same state."""
+    _device, tier = _device_plan(device_id)
+    ent = billing.entitlement(device_id)
     return {
-        "plan": device["plan"],
-        "phase1_free": PHASE1_FREE,
-        "paywalled": False,
+        "plan": ent["tier"],
+        "tier": ent["tier"],
+        "entitled": ent["entitled"],
+        "subscription_status": ent["status"],
+        "product_id": ent["product_id"],
+        "platform": ent["platform"],
+        "expires_at": ent["expires_at"],
+        "auto_renew": ent["auto_renew"],
         "max_active_characters": tier["max_active_characters"],
         "daily_send_cap": tier["daily_send_cap"],
         "reply_interval_days": tier["reply_interval_days"],
-        "price_member_cny": 9.9,
-        "price_premium_cny": 19.9,
     }

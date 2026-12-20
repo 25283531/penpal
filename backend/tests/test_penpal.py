@@ -84,7 +84,10 @@ def test_health_port_7000():
     body = r.json()
     assert body["status"] == "ok"
     assert body["port"] == 7000
-    assert body["phase1_free"] is True
+    assert "phase1_free" not in body
+    assert body["billing"] == {
+        "google_configured": False, "apple_configured": False,
+    }
     assert body["providers_configured"] == []
 
 
@@ -126,19 +129,26 @@ def test_auth_age_gate():
     assert r.status_code == 401  # auth required
 
 
-def test_membership_status_phase1_free():
+def test_membership_status_no_subscription_is_free():
     tok = _new_device("member-device-001")
     r = client.get("/api/v1/membership/status", headers=_auth(tok))
     assert r.status_code == 200
     body = r.json()
     assert body["plan"] == "free"
-    assert body["phase1_free"] is True
-    assert body["paywalled"] is False
+    assert body["tier"] == "free"
+    assert body["entitled"] is False
+    assert body["subscription_status"] == "none"
+    assert body["product_id"] is None
+    assert body["platform"] is None
+    assert body["expires_at"] is None
+    assert body["auto_renew"] is False
     assert body["max_active_characters"] == 1
     assert body["daily_send_cap"] == 1
     assert body["reply_interval_days"] == 3
-    assert body["price_member_cny"] == 9.9
-    assert body["price_premium_cny"] == 19.9
+    # No fake phase/prices: prices live in the stores only.
+    for gone in ("phase1_free", "paywalled",
+                 "price_member_cny", "price_premium_cny"):
+        assert gone not in body
 
 
 # ---------- characters ----------
@@ -230,7 +240,20 @@ def test_letter_2000_char_limit():
 
 def test_premium_can_send_to_more_characters_same_day():
     tok, device_id = _registered("premium@example.com")
-    database.set_device_plan(device_id, "premium")
+    # Premium comes from a store-verified subscription row, never
+    # from flipping devices.plan (that path no longer exists).
+    assert not hasattr(database, "set_device_plan")
+    from datetime import datetime, timedelta, timezone
+
+    database.upsert_subscription(
+        device_id=device_id, platform="google",
+        product_id="penpal_premium_monthly", tier="premium",
+        purchase_token_hash="0" * 64, original_transaction_id=None,
+        status="active",
+        expires_at=(datetime.now(timezone.utc)
+                    + timedelta(days=30)).isoformat(),
+        auto_renew=True,
+    )
     for cid in ("P01", "P02"):
         r = _send(tok, cid, f"你好，{cid}，我是新笔友。")
         assert r.status_code == 201, r.text
