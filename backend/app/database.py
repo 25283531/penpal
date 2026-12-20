@@ -6,9 +6,10 @@ memory, persona and letter is scoped to one (device_id, character_id)
 pair, so character A can never recall character B's letters.
 
 Tables:
-- devices: device_id + age (age gate) + minor_mode + plan (free/member/
-  premium) + emergency_contact (encrypted) + birth_date (encrypted,
-  18+ gate for new registrations; NULL for legacy rows).
+- devices: device_id + age (NULL for anonymous read-only devices
+  with no known age) + minor_mode + plan (free/member/premium) +
+  emergency_contact (encrypted) + birth_date (encrypted, 18+ gate
+  for new registrations; NULL for anonymous / legacy rows).
 - users: email accounts; birth_date likewise encrypted, NULL for
   legacy accounts (old accounts are never re-gated).
 - characters: seeded P01–P05 from app/characters.py (fixed text).
@@ -821,21 +822,27 @@ def delete_activity(act_id: str) -> bool:
 
 
 # ---- devices (age gate) ----
-# Two paths, by design:
-# - birth_date (new clients): strict YYYY-MM-DD, never a future date,
-#   and the registrant must be 18+ on the day of registration. The
-#   birth date is Fernet-encrypted at rest (same level as
-#   emergency_contact) and is NEVER returned by any read path — callers
-#   only ever see `is_adult` / `has_birth_date`.
-# - age only (legacy clients that cannot send a birth date): the old
-#   behaviour is preserved — under-14s refused, 14–17s flagged
-#   minor_mode=1 — so old apps keep working. The birth-date gate is
-#   the authority for new registrations; the age number alone can
-#   never override it.
+# New registrations have exactly ONE path:
+# - birth_date: strict YYYY-MM-DD, never a future date, and the
+#   registrant must be 18+ on the day of registration. The birth
+#   date is Fernet-encrypted at rest (same level as
+#   emergency_contact) and is NEVER returned by any read path —
+#   callers only ever see `is_adult` / `has_birth_date`.
+# The legacy age-only path (14+ gate, 14-17 minor_mode) is CLOSED
+# for new devices: an `age` number without a birth date is refused
+# outright (birth_date_required), whatever the number says — a
+# self-declared age was never a meaningful gate for minors.
+# The one exception is anonymous read-only browsing
+# (allow_unknown_age=True, POST /auth/device with neither age nor
+# birth_date): a fresh device is created with age NULL so first
+# launch can browse characters. It cannot send letters, earn
+# points, or hold relationships (enforced by _is_registered in
+# main.py); the 18+ gate applies when it registers an email
+# account. minor_mode defaults to 1 for unknown age (protective
+# default; is_adult stays None to signal "unknown").
 # Old rows (birth_date NULL) are never re-gated: login / use of an
 # already-registered account is unaffected by the new gate.
 
-MIN_AGE = 14
 ADULT_AGE = 18
 
 _BIRTH_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -911,12 +918,17 @@ def get_device(device_id: str) -> dict | None:
 
 def get_or_create_device(
     device_id: str, age: int | None = None, emergency_contact: str | None = None,
-    birth_date: str | None = None,
+    birth_date: str | None = None, allow_unknown_age: bool = False,
 ) -> dict:
-    """Create a device row. On first registration either `birth_date`
-    (new clients: 18+ gate, age derived from it) or `age` (legacy
-    clients: old 14+ gate) is required; later calls without either
-    return the existing row untouched — old accounts are never
+    """Create a device row.
+
+    New devices register ONLY via `birth_date` (18+ gate, age
+    derived from it). An `age` number without a birth date is
+    refused for new devices (birth_date_required) — the legacy
+    age-only path is closed. `allow_unknown_age` is ONLY for
+    anonymous read-only browsing (neither age nor birth_date):
+    the row is created with age NULL. Later calls for an existing
+    device return the row untouched — old accounts are never
     re-gated. When both are given, birth_date wins."""
     existing = get_device(device_id)
     if existing:
@@ -933,16 +945,20 @@ def get_or_create_device(
             raise ValueError("age must be an integer between 1 and 120")
         minor_mode = 0
         encrypted_birth_date = encrypt_text(born.isoformat())
+    elif age is not None:
+        # Legacy age-only registration: closed for new devices.
+        raise ValueError(
+            "birth_date is required for new registration; "
+            "age-only registration is no longer accepted"
+        )
+    elif allow_unknown_age:
+        age = None
+        minor_mode = 1  # protective default until 18+ is proven
     else:
-        if age is None:
-            raise ValueError("age is required at registration (age gate)")
-        if not isinstance(age, int) or not 1 <= age <= 120:
-            raise ValueError("age must be an integer between 1 and 120")
-        if age < MIN_AGE:
-            raise ValueError(
-                "users under 14 need a guardian's consent (minor mode is M2); registration refused"
-            )
-        minor_mode = 1 if age < 18 else 0
+        raise ValueError(
+            "birth_date is required for new registration; "
+            "age-only registration is no longer accepted"
+        )
     with connect() as conn:
         conn.execute(
             "INSERT INTO devices (device_id, age, minor_mode, plan, emergency_contact,"

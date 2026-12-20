@@ -8,15 +8,22 @@ per character (turn-taking); daily send cap per user per day (free/
 member 1, premium 5) — reaching the cap blocks further sends that day
 even to a different character.
 
-Anonymous device auth with an age gate. Email registration takes a
-birth date (strict YYYY-MM-DD) and refuses anyone under 18 on the
-day of registration (age_under_18); the birth date is encrypted at
-rest and never returned — APIs only ever expose an `is_adult` flag.
-Legacy clients that only send an `age` number keep the old behaviour
-(under-14s refused, 14–17s get minor_mode=1) so old apps do not
-break; already-registered accounts are never re-gated. Full minor
-mode is M2). Phase 1 is FREE: everyone is on the free tier, no
-payment is taken; tier checks are enforced anyway.
+Email registration takes a birth date (strict YYYY-MM-DD) and
+refuses anyone under 18 on the day of registration (age_under_18);
+a missing birth date is refused outright (birth_date_required) —
+the legacy age-only registration path is closed for new devices.
+The birth date is encrypted at rest and never returned — APIs only
+ever expose an `is_adult` flag. Anonymous device auth with neither
+age nor birth date creates a read-only browsing device (age NULL);
+the 18+ gate applies at email registration. Already-registered
+accounts are never re-gated. Phase 1 is FREE: everyone is on the
+free tier, no payment is taken; tier checks are enforced anyway.
+
+Crisis protocol (see crisis.py): a user letter with explicit
+self-harm / suicidal expression is expedited to a same-day reply,
+the send response carries crisis resources immediately, and the
+reply is a fixed human-reviewed template with regional hotlines —
+never free-form LLM output. Only an aggregate counter is recorded.
 
 Anonymous browsing is READ-ONLY: an anonymous device can look around
 but cannot send letters (403 anonymous_letter_forbidden) and earns no
@@ -47,7 +54,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 
-from . import admin, database, email_auth, evolution, scheduler
+from . import admin, crisis, database, email_auth, evolution, scheduler
 from .auth import get_current_device, issue_token, verify_token
 from .characters import BY_ID, PHOTO_FILES, public_character
 from .content_filter import validate_user_letter
@@ -130,9 +137,12 @@ def character_photo(character_id: str, filename: str):
 
 class DeviceAuthIn(BaseModel):
     device_id: str = Field(..., min_length=1, max_length=128)
+    # `age` is accepted in the schema only so old clients get a
+    # stable birth_date_required error instead of a 422; an age
+    # number alone never registers a new device.
     age: int | None = Field(None, ge=1, le=120)
-    # New clients send birth_date (18+ gate, wins over age); legacy
-    # clients that only send age keep the old 14+ gate.
+    # birth_date (18+ gate, wins over age). Neither age nor
+    # birth_date = anonymous read-only browsing device.
     birth_date: str | None = None
     emergency_contact: str | None = Field(None, max_length=128)
 
@@ -156,9 +166,9 @@ class RegisterIn(BaseModel):
     email: str
     password: str = Field(..., min_length=1, max_length=128)
     age: int | None = Field(None, ge=1, le=120)
-    # Birth date (YYYY-MM-DD, required for new clients): the 18+
-    # gate is computed from it; `age` is kept only so legacy clients
-    # that cannot send a birth date keep working (old 14+ gate).
+    # Birth date (YYYY-MM-DD, REQUIRED): the 18+ gate is computed
+    # from it. `age` alone no longer registers (birth_date_required);
+    # the field stays so old clients get that stable code, not a 422.
     birth_date: str | None = None
     captcha_token: str | None = None
     captcha_text: str | None = None
@@ -310,15 +320,16 @@ def _resolve_registration_age(
 ) -> tuple[int | None, str | None, str]:
     """Resolve the effective age for a new registration.
 
-    Returns (age, birth_date_iso, age_source). When `birth_date` is
-    given it wins: strict YYYY-MM-DD, never a future date, and the
-    registrant must be 18+ on the day of registration (whole years —
-    the birthday must already have passed this year). Failures raise
-    ApiError with stable codes (invalid_birth_date /
-    birth_date_in_future / age_under_18). Legacy clients that only
-    send `age` return age_source="legacy_age" and keep the old
-    behaviour (the 14+ gate lives in get_or_create_device); the
-    response marks them so the old client is observable.
+    Returns (age, birth_date_iso, age_source). `birth_date` is
+    REQUIRED for new registration: strict YYYY-MM-DD, never a
+    future date, and the registrant must be 18+ on the day of
+    registration (whole years — the birthday must already have
+    passed this year). Failures raise ApiError with stable codes
+    (birth_date_required / invalid_birth_date /
+    birth_date_in_future / age_under_18). An `age` number without
+    a birth date is refused (birth_date_required) — the legacy
+    age-only path is closed. Anonymous browsing does NOT go
+    through here (see auth_device).
     """
     if birth_date is not None:
         try:
@@ -344,22 +355,42 @@ def _resolve_registration_age(
                 "出生日期格式不正确，请使用 YYYY-MM-DD",
             )
         return effective_age, born.isoformat(), "birth_date"
-    return age, None, "legacy_age"
+    raise ApiError(
+        400, "birth_date_required",
+        "请填写出生日期，必须年满 18 周岁才能注册",
+    )
 
 
 @app.post("/api/v1/auth/device")
 def auth_device(body: DeviceAuthIn):
     device_id = body.device_id.strip()
-    effective_age, birth_date_iso, _source = _resolve_registration_age(
-        body.birth_date, body.age,
-    )
-    try:
+    existing = database.get_device(device_id)
+    if existing is not None:
+        # Already-registered device: never re-gated, whatever the
+        # client sends now.
+        device = existing
+    elif body.birth_date is None and body.age is None:
+        # Anonymous read-only browsing: no age known, no gate here;
+        # the 18+ gate applies at email registration. This device
+        # cannot send letters / earn points (see _is_registered).
         device = database.get_or_create_device(
-            device_id, age=effective_age, emergency_contact=body.emergency_contact,
-            birth_date=birth_date_iso,
+            device_id, emergency_contact=body.emergency_contact,
+            allow_unknown_age=True,
         )
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+    else:
+        # New device claiming an age: birth_date 18+ or refusal.
+        # Age-only raises birth_date_required in the resolver.
+        effective_age, birth_date_iso, _source = _resolve_registration_age(
+            body.birth_date, body.age,
+        )
+        try:
+            device = database.get_or_create_device(
+                device_id, age=effective_age,
+                emergency_contact=body.emergency_contact,
+                birth_date=birth_date_iso,
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
     # Anonymous browsing earns no points: only email-registered
     # accounts collect login points (see _is_registered).
     if _is_registered(device_id):
@@ -373,7 +404,9 @@ def auth_device(body: DeviceAuthIn):
         # What the stored row actually carries (a pre-existing device
         # keeps its old state — old accounts are never re-gated).
         "is_adult": device.get("is_adult"),
-        "age_source": "birth_date" if device.get("has_birth_date") else "legacy_age",
+        "age_source": ("birth_date" if device.get("has_birth_date")
+                       else "legacy_age" if device.get("age") is not None
+                       else "unknown"),
     }
 
 
@@ -472,8 +505,6 @@ def auth_register(body: RegisterIn):
     effective_age, birth_date_iso, age_source = _resolve_registration_age(
         body.birth_date, body.age,
     )
-    if age_source == "legacy_age":
-        logger.info("register: legacy age-only client (no birth_date)")
     _require_captcha_or_400(body.captcha_token, body.captcha_text)
     if database.get_user_by_email(email):
         raise ApiError(400, "email_already_registered", "该邮箱已注册")
@@ -517,7 +548,9 @@ def auth_register(body: RegisterIn):
         # The birth date itself is never returned — at most the
         # already-adult flag, plus which client path supplied the age.
         "is_adult": device.get("is_adult"),
-        "age_source": "birth_date" if device.get("has_birth_date") else "legacy_age",
+        "age_source": ("birth_date" if device.get("has_birth_date")
+                       else "legacy_age" if device.get("age") is not None
+                       else "unknown"),
         "linked_anonymous_device": linked is not None,
         "migrated": migrated,
     }
@@ -822,14 +855,26 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
             raise ApiError(409, "active_character_limit", str(e)) from e
 
     is_first = database.count_user_letters(device_id, character_id) == 0
-    due = reply_due_date(date.today(), device["plan"], is_first)
+    # Crisis protocol: explicit self-harm / suicidal expression is
+    # expedited to a same-day template reply (see crisis.py /
+    # replies.py) instead of the slow 1-3 day cycle, and the
+    # resources are returned in THIS response so help information
+    # never waits for the reply. Detection itself records nothing;
+    # the aggregate counter is recorded once at reply time.
+    is_crisis = crisis.detect_crisis(body.text)
+    due = date.today() if is_crisis else reply_due_date(
+        date.today(), device["plan"], is_first,
+    )
     letter = database.create_user_letter(
         device_id, character_id, body.text.strip(), due.isoformat(), is_first,
     )
     database.award_point(device_id, "write", ref_id=str(letter["id"]))
     database.mark_referral_successful(device_id)
     evolution.after_interaction(device_id, character_id, event="letter")
-    return _public_letter(letter, device["plan"])
+    result = _public_letter(letter, device["plan"])
+    if is_crisis:
+        result["crisis_resources"] = crisis.crisis_resources()
+    return result
 
 
 def _thread_visible(device_id: str, character_id: str) -> None:

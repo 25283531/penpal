@@ -23,6 +23,10 @@ class Settings:
     PORT: int = int(_env("PORT", "7000"))
     DATA_DIR: Path = Path(_env("DATA_DIR", str(Path(__file__).resolve().parent.parent / "data")))
     DB_PATH: Path = DATA_DIR / "penpal.db"
+    # Deployment region for crisis-resource numbers (see crisis.py).
+    # Non-secret; MUST match where users actually are, and the
+    # numbers for that region must be verified before launch.
+    CRISIS_REGION: str = _env("CRISIS_REGION", "CN")
 
 
 settings = Settings()

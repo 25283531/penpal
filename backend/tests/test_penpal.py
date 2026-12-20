@@ -36,7 +36,7 @@ def _auth(token: str) -> dict:
 
 
 def _new_device(device_id: str, age: int = 30) -> str:
-    r = client.post("/api/v1/auth/device", json={"device_id": device_id, "age": age})
+    r = client.post("/api/v1/auth/device", json={"device_id": device_id, "birth_date": "1990-01-01"})
     assert r.status_code == 200, r.text
     return r.json()["token"]
 
@@ -52,7 +52,7 @@ def _registered(email: str) -> tuple[str, str]:
 
     token, code, _png = email_auth.create_captcha()
     r = client.post("/api/v1/auth/register", json={
-        "email": email, "password": "password123", "age": 30,
+        "email": email, "password": "password123", "birth_date": "1990-01-01",
         "display_name": "阿辉",
         "captcha_token": token, "captcha_text": code,
     })
@@ -100,22 +100,24 @@ def test_llm_providers_four_only_no_doubao():
 # ---------- auth / age gate ----------
 
 def test_auth_age_gate():
-    # age is required at registration
+    # neither age nor birth_date: anonymous read-only browsing device
     r = client.post("/api/v1/auth/device", json={"device_id": "age-missing-001"})
-    assert r.status_code == 400, r.text
-    # under 14 refused
-    r = client.post("/api/v1/auth/device", json={"device_id": "age-13-001", "age": 13})
-    assert r.status_code == 400, r.text
-    assert "14" in r.json()["detail"]
-    # 14-17: minor mode on
-    r = client.post("/api/v1/auth/device", json={"device_id": "age-16-001", "age": 16})
     assert r.status_code == 200, r.text
-    assert r.json()["minor_mode"] is True
-    assert r.json()["plan"] == "free"
-    # adult: minor mode off
-    r = client.post("/api/v1/auth/device", json={"device_id": "age-30-001", "age": 30})
-    assert r.status_code == 200
+    assert r.json()["age"] is None
+    assert r.json()["age_source"] == "unknown"
+    # age-only registration is closed for new devices, any age
+    for device_id, age in (("age-13-001", 13), ("age-16-001", 16),
+                           ("age-30-001", 30)):
+        r = client.post("/api/v1/auth/device",
+                        json={"device_id": device_id, "age": age})
+        assert r.status_code == 400, r.text
+        assert r.json()["code"] == "birth_date_required"
+    # birth_date 18+: adult, minor mode off
+    r = client.post("/api/v1/auth/device", json={
+        "device_id": "age-adult-001", "birth_date": "1990-01-01"})
+    assert r.status_code == 200, r.text
     assert r.json()["minor_mode"] is False
+    assert r.json()["plan"] == "free"
 
     r = client.get("/api/v1/characters")
     assert r.status_code == 401  # auth required
@@ -365,7 +367,7 @@ def test_persona_stages_by_letter_count():
     assert evolution.stage_for(100) == "知己"
 
     device_id = "stage-device-001"
-    database.get_or_create_device(device_id, age=30)
+    database.get_or_create_device(device_id, birth_date="1990-01-01")
     p = database.get_persona(device_id, "P01")
     assert p["relationship_stage"] == "初识" and p["interaction_count"] == 0
     for _ in range(3):
@@ -379,7 +381,7 @@ def test_fading_marks_old_unrecalled_memory_faded():
     from app.crypto import encrypt_text
 
     device_id = "fade-device-001"
-    database.get_or_create_device(device_id, age=30)
+    database.get_or_create_device(device_id, birth_date="1990-01-01")
     old = (date.today() - timedelta(days=70)).isoformat()
     conn = sqlite3.connect(str(database.settings.DB_PATH))
     conn.execute(

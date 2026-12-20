@@ -9,8 +9,8 @@ gate for NEW registrations:
 - future dates and malformed dates refused;
 - birth date encrypted at rest (never plaintext) and never returned
   by any API (at most the `is_adult` flag);
-- legacy age-only clients keep the old behaviour (14+ gate,
-  14-17 minor_mode) and are marked age_source="legacy_age";
+- legacy age-only registration is CLOSED for new devices/accounts
+  (400 birth_date_required, whatever the declared age);
 - already-registered accounts are never re-gated;
 - old databases (no birth_date column) gain the nullable column via
   migration, with legacy rows left NULL.
@@ -184,30 +184,37 @@ def test_birth_date_wins_over_age():
     assert user["age"] == 30
 
 
-# ---------- legacy age-only clients keep working ----------
+# ---------- legacy age-only registration is closed ----------
 
-def test_legacy_age_only_register_still_works():
-    r = _register("bd-legacy30@example.com", age=30)
-    assert r.status_code == 200, r.text
-    body = r.json()
-    assert body["age"] == 30
-    assert body["is_adult"] is True
-    assert body["age_source"] == "legacy_age"
-    assert _raw_birth_date("users", "email", "bd-legacy30@example.com") is None
-    assert _raw_birth_date("devices", "device_id", body["device_id"]) is None
-
-
-def test_legacy_age_only_minor_keeps_old_gate():
-    # 14-17: old behaviour — registered, minor_mode on.
-    r = _register("bd-legacy16@example.com", age=16)
-    assert r.status_code == 200, r.text
-    body = r.json()
-    assert body["minor_mode"] is True
-    assert body["is_adult"] is False
-    assert body["age_source"] == "legacy_age"
-    # Under 14: old gate still refuses.
-    r = _register("bd-legacy13@example.com", age=13)
+def test_age_only_register_refused_for_new_account():
+    # Whatever the declared age, no birth date = no registration.
+    for email, age in (("bd-legacy30@example.com", 30),
+                       ("bd-legacy16@example.com", 16),
+                       ("bd-legacy13@example.com", 13)):
+        r = _register(email, age=age)
+        assert r.status_code == 400, r.text
+        assert r.json()["code"] == "birth_date_required"
+        assert database.get_user_by_email(email) is None
+    # No age and no birth date at all: same refusal.
+    r = _register("bd-noage@example.com")
     assert r.status_code == 400, r.text
+    assert r.json()["code"] == "birth_date_required"
+
+
+def test_age_only_refusal_does_not_burn_captcha():
+    # The gate runs before the single-use captcha is spent, so the
+    # same captcha still works once a birth date is supplied.
+    token, code = _captcha()
+    body = {
+        "email": "bd-captcha@example.com", "password": "password123",
+        "age": 30, "display_name": "阿辉",
+        "captcha_token": token, "captcha_text": code,
+    }
+    r = client.post("/api/v1/auth/register", json=body)
+    assert r.status_code == 400 and r.json()["code"] == "birth_date_required"
+    body["birth_date"] = _years_ago_iso(30)
+    r = client.post("/api/v1/auth/register", json=body)
+    assert r.status_code == 200, r.text
 
 
 def test_device_auth_with_birth_date():
@@ -227,12 +234,54 @@ def test_device_auth_with_birth_date():
     assert raw and raw != born and decrypt_or_keep(raw) == born
 
 
+def test_anonymous_browsing_device_needs_no_age():
+    # Neither age nor birth_date: read-only browsing device.
+    r = client.post("/api/v1/auth/device", json={"device_id": "bd-anon-001"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["age"] is None
+    assert body["is_adult"] is None
+    assert body["age_source"] == "unknown"
+    tok = body["token"]
+    # Browsing works...
+    r = client.get("/api/v1/characters",
+                   headers={"Authorization": f"Bearer {tok}"})
+    assert r.status_code == 200, r.text
+    # ...but sending letters still needs an 18+ email account.
+    r = client.post("/api/v1/letters",
+                    json={"character_id": "P01", "text": "你好。"},
+                    headers={"Authorization": f"Bearer {tok}"})
+    assert r.status_code == 403, r.text
+    assert r.json()["code"] == "anonymous_letter_forbidden"
+
+
 # ---------- old accounts are never re-gated ----------
+
+def _seed_legacy_account(email: str, device_id: str, age: int) -> None:
+    """Insert rows exactly as the old age-only path produced them."""
+    conn = sqlite3.connect(str(settings.DB_PATH))
+    try:
+        conn.execute(
+            "INSERT INTO devices (device_id, age, minor_mode, plan,"
+            " emergency_contact, birth_date, created_at)"
+            " VALUES (?, ?, ?, 'free', NULL, NULL, '2026-01-01')",
+            (device_id, age, 1 if age < 18 else 0),
+        )
+        conn.execute(
+            "INSERT INTO users (email, password_hash, email_verified,"
+            " verified_at, age, birth_date, device_id, display_name,"
+            " created_at) VALUES (?, ?, 0, NULL, ?, NULL, ?, '阿辉',"
+            " '2026-01-01')",
+            (email, email_auth.hash_password("password123"), age, device_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
 
 def test_old_account_unaffected_by_new_gate():
     # Legacy-registered minor (age 16, no birth date) can still log in.
-    reg = _register("bd-old16@example.com", age=16)
-    assert reg.status_code == 200, reg.text
+    _seed_legacy_account("bd-old16@example.com", "email-bd-old16", 16)
     login = client.post("/api/v1/auth/login-email", json={
         "email": "bd-old16@example.com", "password": "password123",
     })
@@ -240,12 +289,15 @@ def test_old_account_unaffected_by_new_gate():
     me = client.get("/api/v1/auth/me",
                     headers={"Authorization": f"Bearer {login.json()['token']}"})
     assert me.status_code == 200, me.text
-    # The old anonymous device also still authenticates as before.
+    # A pre-existing legacy device still authenticates as before,
+    # with or without the old age-only payload.
+    _seed_legacy_account("bd-oldanon@example.com", "bd-old-anon-16", 16)
     r = client.post("/api/v1/auth/device", json={
         "device_id": "bd-old-anon-16", "age": 16,
     })
     assert r.status_code == 200, r.text
     assert r.json()["minor_mode"] is True
+    assert r.json()["age_source"] == "legacy_age"
     r = client.post("/api/v1/auth/device", json={
         "device_id": "bd-old-anon-16",
     })

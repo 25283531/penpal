@@ -33,9 +33,13 @@
 
 ## 未做（后续步骤）
 
-Android App、真实 AI 照片、支付、拉新 UI、P06–P20 全量人物、
-完整未成年人模式（M0 只有注册年龄门：未满 14 岁拒绝注册，
-14–17 岁标记 minor_mode）。
+Android App、真实 AI 照片、支付、拉新 UI、P06–P20 全量人物。
+注册年龄门：新注册必须填出生日期、未满 18 岁拒绝（旧的
+age-only 注册路径已关闭）；匿名设备可只读浏览、不能发信。
+危机协议：来信含明确自杀/自伤表达时，当日以固定模板回信
+转介心理援助热线（不走 LLM 自由生成），发信响应立即带热线
+信息，后台只记聚合计数。热线按部署地区配置（CRISIS_REGION，
+默认 CN：12356、010-82951332；预留 US 988），上线前须核对。
 
 ## 本地运行
 
@@ -86,7 +90,7 @@ python -m pytest tests/ -q   # 22 个测试，全部离线，不调用任何付�
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/v1/health` | 健康检查 + 已配置的供应商 + 端口 7000 |
-| POST | `/api/v1/auth/device` | `{device_id, age, emergency_contact?}` → `{token}`；age 必填，未满 14 岁拒绝 |
+| POST | `/api/v1/auth/device` | `{device_id, birth_date?, emergency_contact?}` → `{token}`；新设备须出生日期且满 18 岁，age-only 拒绝（birth_date_required）；两者都不传 = 匿名只读浏览设备 |
 | POST | `/api/v1/auth/login` | 每日登录 +1 分（每天只计 1 次） |
 | GET | `/api/v1/characters`、`/api/v1/characters/{id}` | P01–P05（公开字段；photo_url 为空，photo_status pending） |
 | POST | `/api/v1/letters` | `{character_id, text}` 寄信（最长 2000 字；轮次制 + 每日上限 + 名额校验） |

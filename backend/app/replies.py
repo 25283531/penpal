@@ -17,7 +17,7 @@ without a real generated reply.
 """
 from datetime import date
 
-from . import database, evolution
+from . import crisis, database, evolution
 from .context import build_reply_context
 from .llm import LLMError, LLMNotConfigured, generate_reply_text
 
@@ -109,6 +109,27 @@ def process_due_replies(device_id: str, day: str | None = None) -> dict:
             result["failed"] += 1
             result["details"].append({"letter_id": letter["id"], "status": "character_not_found",
                                       "code": "character_not_found"})
+            continue
+        # Crisis protocol: explicit self-harm / suicidal expression
+        # NEVER goes through free-form LLM generation. Fixed
+        # human-reviewed template (empathy + regional hotlines),
+        # recorded only as an aggregate counter (no text, no
+        # device). Also covers crisis letters queued before this
+        # protocol shipped. Consolidation is skipped below so the
+        # crisis content is not distilled into persona memory.
+        is_crisis = crisis.detect_crisis(letter["text"])
+        if is_crisis:
+            text = crisis.crisis_reply_text(char["name"])
+            database.record_violation("危机转介")
+            reply = database.create_reply_letter(
+                device_id, letter["character_id"], text,
+            )
+            database.mark_letter_replied(device_id, letter["id"])
+            result["replied"] += 1
+            result["details"].append({
+                "letter_id": letter["id"], "reply_id": reply["id"],
+                "status": "replied", "code": "crisis_referral",
+            })
             continue
         try:
             context = build_reply_context(device_id, letter["character_id"])

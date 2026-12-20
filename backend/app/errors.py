@@ -50,9 +50,11 @@ ERROR_CODES: dict[str, str] = {
     "invalid_date": "date must be YYYY-MM-DD",
     "self_referral": "cannot refer yourself",
     # device auth
-    "age_required": "age is required at registration",
+    "birth_date_required": "new registration requires a birth date (18+ gate); age-only registration is closed",
+    # legacy codes, kept for old clients / old responses; no longer emitted
+    "age_required": "age is required at registration (legacy, no longer emitted)",
     "age_invalid": "age must be an integer between 1 and 120",
-    "underage_refused": "users under 14 are refused registration",
+    "underage_refused": "users under 14 are refused registration (legacy, no longer emitted)",
     "age_under_18": "user is under 18; registration refused",
     "invalid_birth_date": "birth date must be YYYY-MM-DD",
     "birth_date_in_future": "birth date must not be in the future",
@@ -129,6 +131,7 @@ _DETAIL_RULES: list[tuple[str, str]] = [
     ("invalid token", "invalid_token"),
     ("unknown device", "unknown_device"),
     ("missing bearer token", "missing_token"),
+    ("birth_date is required", "birth_date_required"),
     ("age is required", "age_required"),
     ("age must be", "age_invalid"),
     ("users under 14", "underage_refused"),

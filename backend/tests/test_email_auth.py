@@ -64,7 +64,7 @@ def _register(email: str, password: str = "password123", age: int = 30,
                display_name: str = "阿辉"):
     token, code = _captcha()
     r = client.post("/api/v1/auth/register", json={
-        "email": email, "password": password, "age": age,
+        "email": email, "password": password, "birth_date": "1990-01-01",
         "display_name": display_name,
         "captcha_token": token, "captcha_text": code,
     })
@@ -139,14 +139,14 @@ def test_register_login_happy_path():
     # duplicate registration -> 400
     token, code = _captcha()
     r = client.post("/api/v1/auth/register", json={
-        "email": "happy@example.com", "password": "password123", "age": 30,
+        "email": "happy@example.com", "password": "password123", "birth_date": "1990-01-01",
         "display_name": "阿辉",
         "captcha_token": token, "captcha_text": code,
     })
     assert r.status_code == 400
 
-    # old anonymous device login still works
-    r = client.post("/api/v1/auth/device", json={"device_id": "m1-legacy-device", "age": 30})
+    # anonymous read-only device auth still works (no age claimed)
+    r = client.post("/api/v1/auth/device", json={"device_id": "m1-legacy-device"})
     assert r.status_code == 200
     tok = r.json()["token"]
     r = client.post("/api/v1/auth/login", headers=_auth(tok))
@@ -156,14 +156,14 @@ def test_register_login_happy_path():
 def test_register_requires_captcha_age_gate_and_password_length():
     # no captcha -> 400
     r = client.post("/api/v1/auth/register", json={
-        "email": "nocaptcha@example.com", "password": "password123", "age": 30,
+        "email": "nocaptcha@example.com", "password": "password123", "birth_date": "1990-01-01",
         "display_name": "阿辉",
     })
     assert r.status_code == 400, r.text
     # wrong captcha text -> 400
     token, _code = _captcha()
     r = client.post("/api/v1/auth/register", json={
-        "email": "badcaptcha@example.com", "password": "password123", "age": 30,
+        "email": "badcaptcha@example.com", "password": "password123", "birth_date": "1990-01-01",
         "display_name": "阿辉",
         "captcha_token": token, "captcha_text": "ZZZZ",
     })
@@ -171,12 +171,12 @@ def test_register_requires_captcha_age_gate_and_password_length():
     # password too short -> 400
     token, code = _captcha()
     r = client.post("/api/v1/auth/register", json={
-        "email": "shortpw@example.com", "password": "short", "age": 30,
+        "email": "shortpw@example.com", "password": "short", "birth_date": "1990-01-01",
         "display_name": "阿辉",
         "captcha_token": token, "captcha_text": code,
     })
     assert r.status_code == 400
-    # under 14 -> 400 (age gate stays)
+    # age-only (no birth date) -> 400 birth_date_required
     token, code = _captcha()
     r = client.post("/api/v1/auth/register", json={
         "email": "kid13@example.com", "password": "password123", "age": 13,
@@ -187,7 +187,7 @@ def test_register_requires_captcha_age_gate_and_password_length():
     # bad email format -> 400
     token, code = _captcha()
     r = client.post("/api/v1/auth/register", json={
-        "email": "not-an-email", "password": "password123", "age": 30,
+        "email": "not-an-email", "password": "password123", "birth_date": "1990-01-01",
         "display_name": "阿辉",
         "captcha_token": token, "captcha_text": code,
     })
@@ -206,13 +206,13 @@ def test_captcha_endpoint_png_and_single_use():
     _, code = _captcha()  # fresh token/code for the real register below
     # use the endpoint token with a wrong code -> 400 and token consumed
     r = client.post("/api/v1/auth/register", json={
-        "email": "reuse@example.com", "password": "password123", "age": 30,
+        "email": "reuse@example.com", "password": "password123", "birth_date": "1990-01-01",
         "display_name": "阿辉",
         "captcha_token": token, "captcha_text": "ZZZZ",
     })
     assert r.status_code == 400
     r = client.post("/api/v1/auth/register", json={
-        "email": "reuse@example.com", "password": "password123", "age": 30,
+        "email": "reuse@example.com", "password": "password123", "birth_date": "1990-01-01",
         "display_name": "阿辉",
         "captcha_token": token, "captcha_text": code,
     })

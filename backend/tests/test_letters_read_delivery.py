@@ -33,7 +33,7 @@ def _auth(token: str) -> dict:
 
 
 def _new_device(device_id: str, age: int = 30) -> str:
-    r = client.post("/api/v1/auth/device", json={"device_id": device_id, "age": age})
+    r = client.post("/api/v1/auth/device", json={"device_id": device_id, "birth_date": "1990-01-01"})
     assert r.status_code == 200, r.text
     return r.json()["token"]
 
@@ -49,7 +49,7 @@ def _registered(email: str) -> tuple[str, str]:
 
     token, code, _png = email_auth.create_captcha()
     r = client.post("/api/v1/auth/register", json={
-        "email": email, "password": "password123", "age": 30,
+        "email": email, "password": "password123", "birth_date": "1990-01-01",
         "display_name": "阿辉",
         "captcha_token": token, "captcha_text": code,
     })

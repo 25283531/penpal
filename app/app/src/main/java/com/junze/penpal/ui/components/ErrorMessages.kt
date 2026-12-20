@@ -173,7 +173,8 @@ private fun keyForCode(code: String): ErrorKey? = when (code) {
     "not_ai_reply" -> ErrorKey.NOT_AI_REPLY
     "invalid_date" -> ErrorKey.INVALID_DATE
     "self_referral" -> ErrorKey.SELF_REFERRAL
-    "age_required", "age_invalid", "underage_refused" -> ErrorKey.AGE_INVALID
+    "birth_date_required", "age_required", "age_invalid",
+    "underage_refused" -> ErrorKey.AGE_INVALID
     "validation_error" -> ErrorKey.VALIDATION_ERROR
     "bad_request" -> ErrorKey.BAD_REQUEST
     "unauthorized" -> ErrorKey.SESSION_EXPIRED

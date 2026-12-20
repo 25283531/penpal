@@ -49,7 +49,7 @@ def _captcha():
 
 
 def _anon(device_id: str, age: int = 30) -> str:
-    r = client.post("/api/v1/auth/device", json={"device_id": device_id, "age": age})
+    r = client.post("/api/v1/auth/device", json={"device_id": device_id, "birth_date": "1990-01-01"})
     assert r.status_code == 200, r.text
     return r.json()["token"]
 
@@ -58,7 +58,7 @@ def _register(email: str, display_name: str = "阿辉", device_id: str | None = 
               password: str = "password123"):
     token, code = _captcha()
     body: dict = {
-        "email": email, "password": password, "age": 30,
+        "email": email, "password": password, "birth_date": "1990-01-01",
         "display_name": display_name,
         "captcha_token": token, "captcha_text": code,
     }
@@ -72,7 +72,7 @@ def _seed_legacy_anon(device_id: str) -> dict:
     allowed then): one letter + its write point + a login point + an
     active relationship. Seeded at the DB layer because the API no
     longer lets anonymous devices write."""
-    database.get_or_create_device(device_id, age=30)
+    database.get_or_create_device(device_id, birth_date="1990-01-01")
     database.start_relationship(device_id, "P01", max_active=1)
     letter = database.create_user_letter(
         device_id, "P01", "你好，我是老版本的匿名笔友。", date.today().isoformat(), True,
@@ -206,7 +206,7 @@ def test_display_name_required_and_validated():
     # missing -> 422 (required field)
     token, code = _captcha()
     r = client.post("/api/v1/auth/register", json={
-        "email": "noname@example.com", "password": "password123", "age": 30,
+        "email": "noname@example.com", "password": "password123", "birth_date": "1990-01-01",
         "captcha_token": token, "captcha_text": code,
     })
     assert r.status_code == 422, r.text

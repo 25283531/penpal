@@ -58,7 +58,7 @@ def _registered(email: str) -> tuple[str, str]:
 
     token, code, _png = email_auth.create_captcha()
     r = client.post("/api/v1/auth/register", json={
-        "email": email, "password": "password123", "age": 30,
+        "email": email, "password": "password123", "birth_date": "1990-01-01",
         "display_name": "阿辉",
         "captcha_token": token, "captcha_text": code,
     })
@@ -117,7 +117,7 @@ def test_different_identities_hold_different_balances():
     # device (0, anonymous browsing earns no points) vs the registered
     # account (its own balance). The endpoints do not create the split;
     # whichever token the App sends decides the number.
-    r = client.post("/api/v1/auth/device", json={"device_id": "pts-anon-001", "age": 30})
+    r = client.post("/api/v1/auth/device", json={"device_id": "pts-anon-001"})
     assert r.status_code == 200, r.text
     anon_tok = r.json()["token"]
     assert _get_points(anon_tok) == 0
