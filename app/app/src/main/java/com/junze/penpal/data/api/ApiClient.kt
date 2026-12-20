@@ -50,6 +50,6 @@ class ApiClient {
 
     companion object {
         /** Built-in backend address. The app never lets the user change it. */
-        const val DEFAULT_BASE_URL = "https://152.136.230.132:32123"
+        const val DEFAULT_BASE_URL = "https://api.slowfriend.app"
     }
 }

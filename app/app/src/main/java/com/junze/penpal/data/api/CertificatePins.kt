@@ -49,7 +49,7 @@ import okhttp3.OkHttpClient
  */
 object CertificatePins {
 
-    const val HOST = "152.136.230.132"
+    const val HOST = "api.slowfriend.app"
 
     /** ISRG Root X2 SPKI (live chain, 2026-12-03). */
     const val PIN_ISRG_ROOT_X2 = "sha256/diGVwiVYbubAI3RW4hB9xU8e/CH2GnkuvVFZE8zmgzI="

@@ -31,7 +31,7 @@ class UpdateChecker(
 
     companion object {
         const val VERSION_JSON_URL =
-            "https://152.136.230.132:32124/d/friend/version.json"
+            "https://api.slowfriend.app/d/friend/version.json"
 
         private fun defaultClient(): OkHttpClient = CertificatePins.pinnedClientBuilder()
             .connectTimeout(10, TimeUnit.SECONDS)
