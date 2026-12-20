@@ -81,6 +81,14 @@ def _configure_providers(*provider_ids):
     ("你好，我最近搬到了新城市，有点孤单。", "zh-Hans"),
     ("你好，我最近搬到了新城市，有點孤單，這裡還不習慣。", "zh-Hant"),
     ("我最近在学 English，每天背十个单词。", "zh-Hans"),
+    # B2 mixed writing: dominant-language ratio decides. An English
+    # letter quoting a few Chinese characters stays English; a
+    # Chinese letter with English terms stays Chinese.
+    ("Dear Clara, I read about 星空 and telescopes all weekend. "
+     "My grandfather left me his old lens and I finally cleaned it. "
+     "Would you write back about Bristol skies?", "en"),
+    ("我最近在用 telescope 看星星，还买了 star chart，"
+     "周末去郊外观测，感觉整个人都安静下来了。", "zh-Hans"),
     ("", "zh-Hans"),
 ])
 def test_detect_language(text, expected):
@@ -535,3 +543,15 @@ def test_consolidation_prompt_identity_card_and_anti_pollution():
     persona = database.get_persona(device_id, "UK01")
     assert persona["summary_source"] == "llm"
     assert "new beginnings" in persona["summary"]
+
+
+def test_english_length_limit_explicit():
+    """B7: English cap is a measurable 6000 non-space chars
+    (~1200 words); Chinese cap stays 2000."""
+    from app.content_filter import MAX_CHARS, MAX_CHARS_EN
+    assert MAX_CHARS_EN == 6000
+    assert MAX_CHARS == 2000
+    ok, _ = validate_reply("I " + "word " * 1100, language="en")
+    assert ok
+    ok, problems = validate_reply("I " + "word " * 1600, language="en")
+    assert not ok and any("at most 6000" in p for p in problems)

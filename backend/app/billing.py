@@ -1244,6 +1244,15 @@ def apple_notifications(body: AppleNotificationIn):
         fields["auto_renew"] = auto_renew
     if status == "refunded" and not transaction.get("revocationDate"):
         fields["expires_at"] = datetime.now(timezone.utc).isoformat()
+    # Monotonic expiry guard: a late-arriving older event (different
+    # UUID, signedDate not older) must not move expires_at backwards
+    # and cut off a renewed subscription. Refunds/revocations are
+    # exempt — they legitimately end entitlement now.
+    if status not in ("refunded", "revoked"):
+        new_exp = _parse_dt(fields.get("expires_at"))
+        old_exp = _parse_dt(sub.get("expires_at"))
+        if new_exp is not None and old_exp is not None and new_exp < old_exp:
+            fields["expires_at"] = sub["expires_at"]
     _apply_notification_update(
         sub,
         status=fields["status"],
