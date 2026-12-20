@@ -36,6 +36,8 @@
     <string name="characters_empty">暂无笔友信息</string>
     <string name="characters_cached_notice">正在显示已缓存的人物信息</string>
     <string name="character_ai_label">AI 生成 · 虚拟人物</string>
+    <string name="character_ai_persona_badge">AI 知己</string>
+    <string name="character_ai_persona_label">AI 数字知己</string>
     <string name="character_relationship">知己</string>
     <string name="character_write">给 TA 写信</string>
     <string name="character_thread_count">往来信件（%1$d）</string>
@@ -154,9 +156,9 @@
     <string name="account_login_first">请先登录或注册邮箱。</string>
 
     <string name="me_membership">会员</string>
-    <string name="me_membership_free">免费 · 第一阶段全部免费</string>
-    <string name="me_plan_member">会员 · ¥9.9/月</string>
-    <string name="me_plan_premium">高级会员 · ¥19.9/月</string>
+    <string name="me_membership_free">免费版</string>
+    <string name="me_plan_member">会员</string>
+    <string name="me_plan_premium">高级会员</string>
     <string name="me_membership_plan">免费 1 位笔友 · 每天 1 封信 · 首封当天回，之后每 3 天回信</string>
     <string name="me_points">积分</string>
     <string name="me_points_current">当前积分：%1$d</string>
@@ -258,4 +260,66 @@
     <string name="err_conflict">请求冲突，请刷新后重试</string>
     <string name="err_service_unavailable">服务器暂时不可用，请稍后再试</string>
     <string name="err_bad_gateway">服务器响应异常，请稍后再试</string>
+
+    <!-- Subscription (Google Play Billing). Prices are never written
+         here: the page shows Play's formatted price or the
+         sub_price_unavailable placeholder. -->
+    <string name="sub_title">订阅会员</string>
+    <string name="sub_intro">慢信也可以快一点到。订阅后回信每天到达，不再等三天。</string>
+    <string name="sub_current_plan">当前档位</string>
+    <string name="sub_plan_free">免费版</string>
+    <string name="sub_plan_member">会员</string>
+    <string name="sub_plan_premium">高级会员</string>
+    <string name="sub_expires_at">有效期至 %1$s</string>
+    <string name="sub_member_benefits">· 回信每天到达，不再等三天</string>
+    <string name="sub_premium_benefits">· 回信每天到达，不再等三天\n· 可同时与 5 位笔友交往\n· 每天可寄出 5 封信</string>
+    <string name="sub_period_monthly">月付</string>
+    <string name="sub_period_yearly">年付</string>
+    <string name="sub_price_per_month">%1$s / 月</string>
+    <string name="sub_price_per_year">%1$s / 年</string>
+    <string name="sub_price_unavailable">价格暂不可用</string>
+    <string name="sub_subscribe">订阅</string>
+    <string name="sub_current_badge">当前订阅</string>
+    <string name="sub_restore">恢复购买</string>
+    <string name="sub_restoring">正在恢复…</string>
+    <string name="sub_restore_none">没有找到可恢复的订阅</string>
+    <string name="sub_purchase_success">订阅成功，权益已生效</string>
+    <string name="sub_purchase_pending">付款处理中，完成后权益会自动生效</string>
+    <string name="sub_purchase_cancelled">已取消购买</string>
+    <string name="sub_purchase_already_owned">这个 Google 账号已有此订阅，正在为你恢复</string>
+    <string name="sub_purchase_failed">购买未完成，请稍后再试</string>
+    <string name="sub_verify_failed">付款已收到但验证未完成，请检查网络后点「恢复购买」</string>
+    <string name="sub_billing_unavailable">当前设备无法连接 Google Play 订阅服务，价格与购买暂不可用</string>
+    <string name="sub_auto_renew">订阅会自动续费，续费价格以 Google Play 显示为准。可随时在 Google Play 的「订阅」中取消，取消后权益保留到本期结束。</string>
+    <string name="sub_terms">服务条款</string>
+    <string name="sub_privacy">隐私协议</string>
+    <string name="sub_register_first">订阅权益绑定邮箱账号，请先注册或登录</string>
+    <string name="sub_manage_in_store">您已有付费订阅。如需更换档位、切换月付/年付或取消订阅，请前往应用商店的订阅管理中操作。</string>
+    <string name="me_subscription_entry">订阅会员</string>
+    <string name="me_subscription_hint">回信每天到达；高级会员可同时与 5 位笔友交往</string>
+
+    <!-- Memory management (B4): per-pen-pal memories, delete, stop-all. -->
+    <string name="me_memory_entry">记忆管理</string>
+    <string name="me_memory_hint">查看、删除笔友记住的事，或停用记忆</string>
+    <string name="memory_title">记忆管理</string>
+    <string name="memory_intro">笔友会记住信里重要的事，写回信时会用上。你可以逐条删除，也可以停用某位笔友的全部记忆。</string>
+    <string name="memory_pick_character">选择笔友</string>
+    <string name="memory_no_characters">暂时没有可选择的笔友</string>
+    <string name="memory_loading">正在加载记忆…</string>
+    <string name="memory_empty">这位笔友还没有记住任何事</string>
+    <string name="memory_disable_all">停用全部记忆</string>
+    <string name="memory_disable_all_hint">停用后，这位笔友写回信时不会用上已有记忆，也不会再记新的。已有记忆仍保留在这里，可逐条删除。</string>
+    <string name="memory_item_disabled">已停用</string>
+    <string name="memory_item_faded">已淡忘</string>
+    <string name="memory_created_at">%1$s 记下</string>
+    <string name="memory_delete">删除</string>
+    <string name="memory_delete_title">删除这条记忆？</string>
+    <string name="memory_delete_body">删除后这位笔友不会再记得这件事，此操作无法撤销。</string>
+    <string name="memory_deleted">已删除这条记忆</string>
+    <string name="memory_settings_saved">记忆设置已保存</string>
+    <string name="memory_kind_milestone">重要时刻</string>
+    <string name="memory_kind_progress">近况</string>
+    <string name="memory_kind_note">记事</string>
+    <string name="memory_kind_emotion">心情</string>
+    <string name="memory_kind_insight">对你的了解</string>
 </resources>

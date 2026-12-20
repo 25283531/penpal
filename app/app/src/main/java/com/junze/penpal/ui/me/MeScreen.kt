@@ -21,8 +21,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Divider
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -55,12 +53,17 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.junze.penpal.R
 import com.junze.penpal.data.api.ActivityDto
+import com.junze.penpal.data.api.EntitlementDto
 import com.junze.penpal.data.api.MembershipStatusDto
 import com.junze.penpal.data.api.MessageDto
 import com.junze.penpal.data.api.UnlocksDto
 import com.junze.penpal.data.prefs.SettingsStore
 import com.junze.penpal.data.repository.PenpalRepository
 import com.junze.penpal.ui.components.LocaleHelper
+import com.junze.penpal.ui.components.PaperCard
+import com.junze.penpal.ui.components.PaperSectionTitle
+import com.junze.penpal.ui.components.formatDateTimeShanghai
+import com.junze.penpal.ui.theme.PenpalSpacing
 import com.junze.penpal.ui.components.Notice
 import com.junze.penpal.ui.components.isValidDisplayName
 import com.junze.penpal.ui.components.userNotice
@@ -95,6 +98,13 @@ class MeViewModel(
 
     private val _membership = MutableStateFlow<MembershipStatusDto?>(null)
     val membership: StateFlow<MembershipStatusDto?> = _membership
+
+    /** Subscription entitlement from GET /billing/entitlement — the
+     * source of truth for the current tier once Play Billing is live.
+     * Null until loaded / on failure: the card then falls back to the
+     * membership-status plan and never invents a paid tier. */
+    private val _entitlement = MutableStateFlow<EntitlementDto?>(null)
+    val entitlement: StateFlow<EntitlementDto?> = _entitlement
 
     /**
      * Points: the ONE shared balance (Bug 2) — [PenpalRepository.pointsState],
@@ -137,6 +147,7 @@ class MeViewModel(
         viewModelScope.launch {
             repository.getProfile()
             repository.getMembershipStatus().onSuccess { _membership.value = it }
+            repository.getEntitlement().onSuccess { _entitlement.value = it }
             repository.refreshPoints()
             repository.getUnlocks().onSuccess { _unlocks.value = it }
             repository.getMessages()
@@ -186,9 +197,12 @@ fun MeScreen(
     updateViewModel: AppUpdateViewModel,
     onAccountClick: () -> Unit,
     onPrivacyClick: () -> Unit,
+    onSubscriptionClick: () -> Unit = {},
+    onMemoryClick: () -> Unit = {},
     onLanguageChange: (String) -> Unit = {}
 ) {
     val membership by viewModel.membership.collectAsState()
+    val entitlement by viewModel.entitlement.collectAsState()
     val points by viewModel.points.collectAsState()
     val pointsError by viewModel.pointsError.collectAsState()
     val unlocks by viewModel.unlocks.collectAsState()
@@ -237,33 +251,33 @@ fun MeScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(horizontal = PenpalSpacing.page),
+            verticalArrangement = Arrangement.spacedBy(PenpalSpacing.item)
         ) {
             item { Spacer(modifier = Modifier.height(4.dp)) }
 
             // ---- Profile header: avatar initial + virtual-world name
             // (editable, applies immediately) + email + verified chip.
-            // Warm primaryContainer card, postmark-style ring on the avatar.
+            // Paper card; the avatar carries a postmark-style ring.
             item {
-                Card(
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.primaryContainer
-                    )
+                PaperCard(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer
                 ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
+                    Column(modifier = Modifier.padding(PenpalSpacing.card)) {
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(16.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            // Postmark ring: cinnabar outline on paper,
+                            // ink initial — a stamp, not a filled disc.
                             Box(
                                 modifier = Modifier
                                     .size(64.dp)
                                     .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.primary)
+                                    .background(MaterialTheme.colorScheme.surface)
                                     .border(
                                         2.dp,
-                                        MaterialTheme.colorScheme.onPrimaryContainer,
+                                        MaterialTheme.colorScheme.primary,
                                         CircleShape
                                     ),
                                 contentAlignment = Alignment.Center
@@ -272,7 +286,7 @@ fun MeScreen(
                                     text = (displayName ?: accountEmail)
                                         ?.firstOrNull()?.toString() ?: "？",
                                     style = MaterialTheme.typography.headlineMedium,
-                                    color = MaterialTheme.colorScheme.onPrimary
+                                    color = MaterialTheme.colorScheme.primary
                                 )
                             }
                             Column(modifier = Modifier.weight(1f)) {
@@ -352,28 +366,104 @@ fun MeScreen(
                 }
             }
 
-            // ---- Membership ----
+            // ---- Membership / subscription ----
+            // Current tier comes from GET /billing/entitlement when it
+            // loaded, else the membership-status plan. The entry row
+            // opens the subscription page (Play Billing).
             item {
-                Card(
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.primaryContainer
-                    )
+                PaperCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    containerColor = MaterialTheme.colorScheme.primaryContainer
                 ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
+                    Column(modifier = Modifier.padding(PenpalSpacing.card)) {
                         Text(
                             text = stringResource(R.string.me_membership),
                             style = MaterialTheme.typography.titleMedium
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = membershipText(membership),
+                            text = membershipText(entitlement?.plan ?: membership?.plan),
                             style = MaterialTheme.typography.bodyLarge,
                             fontWeight = FontWeight.Medium
                         )
+                        entitlement?.expiresAt?.takeIf { it.isNotBlank() }?.let { expiresAt ->
+                            Text(
+                                text = stringResource(
+                                    R.string.sub_expires_at,
+                                    formatDateTimeShanghai(expiresAt)
+                                ),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                         Text(
                             text = stringResource(R.string.me_membership_plan),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.height(PenpalSpacing.tight))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(onClick = onSubscriptionClick)
+                                .padding(vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = stringResource(R.string.me_subscription_entry),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Text(
+                                    text = stringResource(R.string.me_subscription_hint),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Icon(
+                                Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+
+            // ---- Memory management (B4) ----
+            // What each pen pal remembers: view per pen pal, delete
+            // single memories, or stop all memory use for them.
+            item {
+                PaperCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    containerColor = MaterialTheme.colorScheme.surface
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onMemoryClick)
+                            .padding(PenpalSpacing.card),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.me_memory_entry),
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = stringResource(R.string.me_memory_hint),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Icon(
+                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
@@ -386,12 +476,10 @@ fun MeScreen(
             // from the shared balance Home reads too, so the two pages
             // always agree.
             item {
-                Card(
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surface
-                    )
+                PaperCard(
+                    containerColor = MaterialTheme.colorScheme.surface
                 ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
+                    Column(modifier = Modifier.padding(PenpalSpacing.card)) {
                         Text(
                             text = stringResource(R.string.me_points),
                             style = MaterialTheme.typography.titleMedium
@@ -478,12 +566,10 @@ fun MeScreen(
 
             // ---- Account ----
             item {
-                Card(
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surface
-                    )
+                PaperCard(
+                    containerColor = MaterialTheme.colorScheme.surface
                 ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
+                    Column(modifier = Modifier.padding(PenpalSpacing.card)) {
                         Text(
                             text = stringResource(R.string.account_title),
                             style = MaterialTheme.typography.titleMedium
@@ -563,12 +649,10 @@ fun MeScreen(
             // immediately — the Activity is recreated (not the app) and
             // the choice is persisted, so it survives a force-stop. ----
             item {
-                Card(
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surface
-                    )
+                PaperCard(
+                    containerColor = MaterialTheme.colorScheme.surface
                 ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
+                    Column(modifier = Modifier.padding(PenpalSpacing.card)) {
                         Text(
                             text = stringResource(R.string.me_language_title),
                             style = MaterialTheme.typography.titleMedium
@@ -602,10 +686,7 @@ fun MeScreen(
 
             // ---- Messages & activities (fetch-on-open) ----
             item {
-                Text(
-                    text = stringResource(R.string.messages),
-                    style = MaterialTheme.typography.titleLarge
-                )
+                PaperSectionTitle(text = stringResource(R.string.messages))
             }
             if (messages.isEmpty() && activities.isEmpty()) {
                 item {
@@ -720,7 +801,8 @@ private fun LanguageOption(
 }
 
 @Composable
-private fun membershipText(membership: MembershipStatusDto?): String {    return when (membership?.plan) {
+private fun membershipText(plan: String?): String {
+    return when (plan) {
         "member" -> stringResource(R.string.me_plan_member)
         "premium" -> stringResource(R.string.me_plan_premium)
         else -> stringResource(R.string.me_membership_free)
@@ -729,12 +811,10 @@ private fun membershipText(membership: MembershipStatusDto?): String {    return
 
 @Composable
 private fun MessageRow(title: String, content: String, tag: String) {
-    Card(
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surface
-        )
+    PaperCard(
+        containerColor = MaterialTheme.colorScheme.surface
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
+        Column(modifier = Modifier.padding(PenpalSpacing.card)) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = tag,

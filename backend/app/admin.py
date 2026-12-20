@@ -30,7 +30,9 @@ own; the admin must present the key each time.
 import hashlib
 import hmac
 import logging
+import os
 import secrets
+import sqlite3
 
 from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, Request, Response
@@ -437,7 +439,7 @@ def _validate_settings(values: dict) -> dict[str, str]:
             if val not in PROVIDER_NAMES:
                 raise ApiError(400, "unknown_llm_provider", f"unknown LLM provider: {val}")
             cleaned[key] = val
-        elif key in ("membership.paywalled", "memory.evolution_enabled",
+        elif key in ("memory.evolution_enabled",
                      "memory.reflection_enabled") or key.endswith(".enabled"):
             cleaned[key] = "1" if raw in (True, 1, "1", "true", "on") else "0"
         elif key == "memory.consolidation_interval_days":
@@ -458,14 +460,6 @@ def _validate_settings(values: dict) -> dict[str, str]:
             cleaned[key] = str(n)
         elif key == "smtp.ssl":
             cleaned[key] = "1" if raw in (True, 1, "1", "true", "on") else "0"
-        elif key in ("membership.price_member_cny", "membership.price_premium_cny"):
-            try:
-                n = float(raw)
-            except (TypeError, ValueError):
-                raise ApiError(400, "invalid_price", "price must be a number")
-            if n < 0:
-                raise ApiError(400, "invalid_price", "price must be >= 0")
-            cleaned[key] = str(n)
         else:
             cleaned[key] = str(raw).strip() if raw is not None else ""
     return cleaned
@@ -587,3 +581,235 @@ def admin_delete_activity(act_id: str, request: Request):
     if not database.delete_activity(act_id):
         raise ApiError(404, "activity_not_found", "activity not found")
     return {"ok": True}
+
+
+# ---------- subscription aggregates + store-billing config status ----------
+#
+# PRIVACY: aggregate counts ONLY. No device ids, no emails, no letter
+# content ever leave these endpoints. The subscriptions table is built
+# by the billing workstream; until it exists (or if its shape differs)
+# the aggregate endpoint returns an empty aggregate instead of erroring,
+# so the admin console works before/after that migration lands.
+
+_EMPTY_SUBSCRIPTION_AGGREGATE = {
+    "available": False,
+    "total_subscriptions": 0,
+    "total_devices": 0,
+    "by_tier": [],
+    "by_platform": [],
+    "by_status": [],
+    "by_product": [],
+    "auto_renew": {"on": 0, "off": 0, "unknown": 0},
+    "expiring_7d": 0,
+    "expiring_30d": 0,
+    "expired": 0,
+}
+
+
+def _group_counts(conn, column: str, distinct_devices: bool) -> list[dict]:
+    """COUNT per value of one subscriptions column. `column` is only
+    ever called with literals from this module, never user input."""
+    count_expr = "COUNT(DISTINCT device_id)" if distinct_devices else "COUNT(*)"
+    rows = conn.execute(
+        f"SELECT COALESCE(NULLIF(TRIM(CAST({column} AS TEXT)), ''), '(未标注)')"
+        f" AS name, {count_expr} AS count FROM subscriptions"
+        f" GROUP BY name ORDER BY count DESC, name"
+    ).fetchall()
+    return [{"name": r["name"], "count": r["count"]} for r in rows]
+
+
+def _subscriptions_aggregate() -> dict:
+    try:
+        with database.connect() as conn:
+            table = conn.execute(
+                "SELECT name FROM sqlite_master"
+                " WHERE type = 'table' AND name = 'subscriptions'"
+            ).fetchone()
+            if table is None:
+                return dict(_EMPTY_SUBSCRIPTION_AGGREGATE)
+            columns = {
+                r["name"]
+                for r in conn.execute("PRAGMA table_info(subscriptions)").fetchall()
+            }
+            has_device = "device_id" in columns
+            out = dict(_EMPTY_SUBSCRIPTION_AGGREGATE)
+            out["available"] = True
+            out["total_subscriptions"] = conn.execute(
+                "SELECT COUNT(*) FROM subscriptions"
+            ).fetchone()[0]
+            out["total_devices"] = (
+                conn.execute(
+                    "SELECT COUNT(DISTINCT device_id) FROM subscriptions"
+                ).fetchone()[0]
+                if has_device
+                else out["total_subscriptions"]
+            )
+            for key, column in (
+                ("by_tier", "tier"),
+                ("by_platform", "platform"),
+                ("by_status", "status"),
+                ("by_product", "product_id"),
+            ):
+                if column in columns:
+                    # Tier/platform headline numbers are people (distinct
+                    # devices); status/product are subscription rows.
+                    out[key] = _group_counts(
+                        conn, column,
+                        distinct_devices=has_device and key in ("by_tier", "by_platform"),
+                    )
+            if "auto_renew" in columns:
+                row = conn.execute(
+                    "SELECT"
+                    " SUM(CASE WHEN auto_renew IN (1, '1', 'true', 'TRUE', 'on')"
+                    "      THEN 1 ELSE 0 END) AS on_count,"
+                    " SUM(CASE WHEN auto_renew IN (0, '0', 'false', 'FALSE', 'off')"
+                    "      THEN 1 ELSE 0 END) AS off_count,"
+                    " COUNT(*) AS total FROM subscriptions"
+                ).fetchone()
+                on_count, off_count = row["on_count"] or 0, row["off_count"] or 0
+                out["auto_renew"] = {
+                    "on": on_count,
+                    "off": off_count,
+                    "unknown": (row["total"] or 0) - on_count - off_count,
+                }
+            if "expires_at" in columns:
+                # date() parses ISO timestamps; unparseable/NULL values
+                # simply fall out of every bucket. Already-ended
+                # statuses are excluded from "expiring soon".
+                live = (
+                    " AND (status IS NULL OR LOWER(CAST(status AS TEXT)) NOT IN"
+                    " ('expired', 'canceled', 'cancelled', 'revoked', 'refunded'))"
+                    if "status" in columns else ""
+                )
+                for key, days in (("expiring_7d", 7), ("expiring_30d", 30)):
+                    out[key] = conn.execute(
+                        "SELECT COUNT(*) FROM subscriptions"
+                        " WHERE date(expires_at) IS NOT NULL"
+                        " AND date(expires_at) >= date('now')"
+                        f" AND date(expires_at) <= date('now', '+{days} days')"
+                        + live
+                    ).fetchone()[0]
+                out["expired"] = conn.execute(
+                    "SELECT COUNT(*) FROM subscriptions"
+                    " WHERE date(expires_at) IS NOT NULL"
+                    " AND date(expires_at) < date('now')"
+                ).fetchone()[0]
+            return out
+    except sqlite3.Error:
+        # A half-migrated/odd-shaped table must not take the console
+        # down; report the empty aggregate (available=False).
+        logger.warning("subscriptions aggregate unavailable", exc_info=True)
+        return dict(_EMPTY_SUBSCRIPTION_AGGREGATE)
+
+
+@router.get("/subscriptions")
+def admin_subscriptions(request: Request):
+    """Subscription aggregates only: distinct devices per tier/platform,
+    rows per status/product, auto-renew split, expiring-in-7/30-days
+    and expired counts. Never device ids, emails or letter content.
+    Returns an empty aggregate (available=false) while the
+    subscriptions table does not exist yet."""
+    require_admin(request)
+    return _subscriptions_aggregate()
+
+
+# Env vars the store-billing integration may read. Only presence is
+# reported (configured / not configured) — values are never returned,
+# logged or masked-echoed. Several spellings are probed because the
+# billing workstream owns the final names; whichever it settles on,
+# the console lights up without a code change here. Settings-table
+# keys mentioning the stores are probed the same way.
+_STORE_ENV_VARS = {
+    "google": (
+        "GOOGLE_PLAY_PACKAGE_NAME",
+        "GOOGLE_PLAY_SERVICE_ACCOUNT_JSON",
+        "GOOGLE_PLAY_SERVICE_ACCOUNT_PATH",
+        "GOOGLE_PLAY_CREDENTIALS",
+        "GOOGLE_SERVICE_ACCOUNT_JSON",
+        "PLAY_SERVICE_ACCOUNT_JSON",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_PLAY_RTDN_TOPIC",
+        "GOOGLE_PLAY_PUBSUB_TOPIC",
+    ),
+    "apple": (
+        "APPLE_BUNDLE_ID",
+        "APPLE_ISSUER_ID",
+        "APPLE_KEY_ID",
+        "APPLE_PRIVATE_KEY",
+        "APPLE_IAP_PRIVATE_KEY",
+        "APP_STORE_CONNECT_KEY_ID",
+        "APP_STORE_CONNECT_ISSUER_ID",
+        "APP_STORE_CONNECT_PRIVATE_KEY",
+        "APPLE_SHARED_SECRET",
+        "APP_STORE_SHARED_SECRET",
+        "APPLE_ENVIRONMENT",
+    ),
+}
+_STORE_SETTING_HINTS = {
+    "google": ("google", "play"),
+    "apple": ("apple", "app_store", "appstore"),
+}
+
+
+def _store_config_status() -> dict:
+    settings = database.get_all_settings()
+    out: dict[str, dict] = {}
+    for store, env_names in _STORE_ENV_VARS.items():
+        items = [
+            {"name": name, "source": "env",
+             "configured": bool(os.environ.get(name, "").strip())}
+            for name in env_names
+        ]
+        hints = _STORE_SETTING_HINTS[store]
+        for key in sorted(settings):
+            if any(hint in key.lower() for hint in hints):
+                value = settings.get(key, "")
+                items.append({
+                    "name": key, "source": "settings",
+                    "configured": bool(value and value != database.SETTING_MASK),
+                })
+        out[store] = {
+            "configured": any(item["configured"] for item in items),
+            "items": items,
+        }
+    return out
+
+
+@router.get("/billing-config")
+def admin_billing_config(request: Request):
+    """Store-billing configuration status: for Google Play / Apple,
+    which env vars (or settings keys) are present. Booleans only —
+    secret values are never returned."""
+    require_admin(request)
+    return _store_config_status()
+
+
+class InteractionPersonalityIn(BaseModel):
+    text: str = Field(default="", max_length=500)
+
+
+@router.get("/characters")
+def admin_characters(request: Request):
+    """Character interaction constraints for viewing/editing.
+    Character definitions only — no user data."""
+    require_admin(request)
+    return [
+        {"id": c["id"], "name": c["name"], "occupation": c.get("occupation"),
+         "interaction_personality": c.get("interaction_personality") or ""}
+        for c in database.list_characters()
+    ]
+
+
+@router.put("/characters/{character_id}/interaction-personality")
+def admin_update_interaction_personality(
+        character_id: str, body: InteractionPersonalityIn, request: Request):
+    """Edit a character's long-term interaction constraint. Empty text
+    clears the override and the seed value applies again."""
+    require_admin(request)
+    updated = database.update_character_interaction_personality(
+        character_id, body.text)
+    if updated is None:
+        raise ApiError(404, "not_found", "character not found")
+    return {"id": updated["id"], "name": updated["name"],
+            "interaction_personality":
+                updated.get("interaction_personality") or ""}

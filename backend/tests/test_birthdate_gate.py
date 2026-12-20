@@ -292,7 +292,7 @@ def test_anonymous_browsing_device_needs_no_age():
     assert r.status_code == 200, r.text
     # ...but sending letters still needs an 18+ email account.
     r = client.post("/api/v1/letters",
-                    json={"character_id": "P01", "text": "你好。"},
+                    json={"character_id": "US01", "text": "你好。"},
                     headers={"Authorization": f"Bearer {tok}"})
     assert r.status_code == 403, r.text
     assert r.json()["code"] == "anonymous_letter_forbidden"
@@ -338,7 +338,7 @@ def test_old_account_unaffected_by_new_gate():
     # Legacy account can still send letters (never re-gated).
     sent = client.post(
         "/api/v1/letters",
-        json={"character_id": "P01", "text": "老账号的一封信，聊聊近况。"},
+        json={"character_id": "US01", "text": "老账号的一封信，聊聊近况。"},
         headers={"Authorization": f"Bearer {login.json()['token']}"},
     )
     assert sent.status_code == 201, sent.text

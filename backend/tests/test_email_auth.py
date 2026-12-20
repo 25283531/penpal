@@ -240,7 +240,7 @@ def test_unverified_user_can_send_letter():
     reg = _register("unverified-letter@example.com")
     tok = reg["token"]
     r = client.post("/api/v1/letters",
-                    json={"character_id": "P01", "text": "你好，我是新笔友，还没验证邮箱。"},
+                    json={"character_id": "US01", "text": "你好，我是新笔友，还没验证邮箱。"},
                     headers=_auth(tok))
     assert r.status_code == 201, r.text
     assert r.json()["status"] == "in_transit"

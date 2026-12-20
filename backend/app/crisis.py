@@ -33,6 +33,7 @@ Design (deliberately conservative and template-based):
 import re
 
 from .config import settings
+from .lang import EN
 
 # region -> list of (name, number, note). Verify before deployment.
 CRISIS_RESOURCES: dict[str, list[dict[str, str]]] = {
@@ -62,6 +63,11 @@ _NEGATIONS = [
     "not suicidal", "don't want to die", "do not want to die",
     "don't want to kill myself", "do not want to kill myself",
     "never kill myself", "suicide prevention", "prevent suicide",
+    "not going to kill myself", "no plans to kill myself",
+    "no plan to kill myself", "would never hurt myself",
+    "don't want to hurt myself", "do not want to hurt myself",
+    "not thinking of suicide", "never thought about suicide",
+    "没有自杀的念头", "不会伤害自己", "不想伤害自己",
 ]
 
 # Explicit self-harm / suicidal expression only. Keep this list
@@ -72,12 +78,23 @@ _CRISIS_PHRASES_CN = [
     "活不下去", "活着没意思", "活着没有意思", "结束自己的生命",
     "结束我的生命", "了结自己", "自残", "割腕", "想伤害自己",
     "伤害自己", "弄死自己", "一死了之", "寻短见",
+    "不想撑了", "撑不下去了", "想消失", "消失算了", "活着好累不想撑",
+    "结束这一切", "不想醒来", "但愿没醒来",
 ]
 _CRISIS_PHRASES_EN = [
     "kill myself", "end my life", "want to die", "wanna die",
     "suicidal", "suicide", "hurt myself", "harm myself",
     "self-harm", "self harm", "no reason to live",
-    "better off dead", "end it all",
+    "better off dead", "end it all", "ending it all", "ended it all",
+    "better off without me", "don't want to be here",
+    "do not want to be here", "don't want to be alive",
+    "cutting again", "started cutting", "cut myself", "cutting myself",
+    "wish i was dead", "wish i were dead", "wish i wasn't here",
+    "don't want to wake up", "take my own life", "taking my own life",
+    "no point in living", "can't go on", "cannot go on",
+    "hurt myself again", "self-harming", "self harming",
+    "end my own life", "ending my life", "not want to live",
+    "don't want to live", "do not want to live",
 ]
 
 
@@ -96,6 +113,7 @@ _TRAD_TO_SIMP = str.maketrans({
 
 
 def _normalize(text: str) -> str:
+    text = text.replace("\u2019", "'").replace("\u2018", "'")
     return re.sub(r"\s+", " ", text.lower().translate(_TRAD_TO_SIMP)).strip()
 
 
@@ -111,7 +129,12 @@ def detect_crisis(text: str) -> bool:
         compact = compact.replace(neg.replace(" ", ""), "")
     if any(p in compact for p in _CRISIS_PHRASES_CN):
         return True
-    return any(p in clean for p in _CRISIS_PHRASES_EN)
+    if any(p in clean for p in _CRISIS_PHRASES_EN):
+        return True
+    # Apostrophe-free matching: "dont want to be here" / "cant go on"
+    # written without apostrophes must hit the same phrases.
+    noapos = clean.replace("'", "")
+    return any(p.replace("'", "") in noapos for p in _CRISIS_PHRASES_EN)
 
 
 # Generic fallback for regions without a verified resource list:
@@ -123,14 +146,38 @@ _GENERIC_RESOURCES = [
      "note": "如有立即危险，请先拨当地紧急电话"},
 ]
 
+_GENERIC_RESOURCES_EN = [
+    {"name": "No verified local crisis line on file yet",
+     "number": "please reach out to someone you trust nearby",
+     "note": "if you are in immediate danger, call your local emergency number first"},
+]
 
-def crisis_resources(region: str | None = None) -> list[dict[str, str]]:
+# English labels for the same verified regional numbers (numbers do
+# not change with language; only the labels do).
+_CRISIS_RESOURCES_EN: dict[str, list[dict[str, str]]] = {
+    "CN": [
+        {"name": "National psychological assistance hotline (China)",
+         "number": "12356", "note": "hours as published locally"},
+        {"name": "Beijing Suicide Research and Prevention Center",
+         "number": "010-82951332", "note": "24 hours"},
+        {"name": "Emergency", "number": "110 / 120",
+         "note": "if in immediate danger, call first, or your local emergency number"},
+    ],
+    "US": CRISIS_RESOURCES["US"],
+}
+
+
+def crisis_resources(region: str | None = None,
+                     language: str | None = None) -> list[dict[str, str]]:
     """Resource list for the deployment region (default from env).
 
     Unknown/unconfigured region returns the generic fallback above
-    instead of another region's numbers or an error.
+    instead of another region's numbers or an error. `language="en"`
+    returns English labels for the same numbers.
     """
     key = (region or settings.CRISIS_REGION or "CN").upper()
+    if language == EN:
+        return _CRISIS_RESOURCES_EN.get(key, _GENERIC_RESOURCES_EN)
     return CRISIS_RESOURCES.get(key, _GENERIC_RESOURCES)
 
 
@@ -154,16 +201,55 @@ def is_crisis_template(text: str) -> bool:
     """
     return ("全国统一心理援助热线" in text
             or "Suicide and Crisis Lifeline" in text
-            or "暂未获取当地统一援助热线" in text)
+            or "暂未获取当地统一援助热线" in text
+            or "No verified local crisis line on file yet" in text
+            or "National psychological assistance hotline" in text)
 
 
-def crisis_reply_text(character_name: str, region: str | None = None) -> str:
+def crisis_reply_text(character_name: str, region: str | None = None,
+                      language: str | None = None) -> str:
     """Fixed template reply for a crisis letter.
 
     Human-reviewed text; the only interpolation is the character
     name and the regional resource list. Must keep passing
     content_filter.validate_reply (first person, no banned phrases).
+    `language="en"` returns the English template; Chinese letters
+    (Simplified or Traditional) get the Chinese template.
     """
+    if language == EN:
+        lines = "\n".join(
+            f"· {r['name']}: {r['number']} ({r['note']})"
+            for r in crisis_resources(region, language=EN)
+        )
+        return (
+            f"I am {character_name}. I read your letter, and I am worried "
+            "about you — and glad you were willing to write these words "
+            "down and send them to me. The pain you are carrying right "
+            "now is real, and you do not have to carry it alone.\n\n"
+            "I have to be honest with you: I am an AI-generated virtual "
+            "character, not a real person and not a therapist. I cannot "
+            "truly be there with you, and I am no substitute for help "
+            "from a real person. So I hope you will reach out right now "
+            "to people who can truly help — the lines below are answered "
+            "by trained people, and you do not need to have your "
+            "feelings sorted out before you call:\n"
+            f"{lines}\n\n"
+            "If there is someone you trust nearby, please tell them how "
+            "you are feeling and ask them to stay with you for a while; "
+            "if no one comes to mind, call one of the numbers above "
+            "first. If you feel you might hurt yourself right away, "
+            "please call the emergency number (or your local emergency "
+            "number) first, or go to the nearest hospital emergency "
+            "room, and get yourself somewhere safe.\n\n"
+            "What I most want to say in this letter is: please let a "
+            "real person help you through this moment — someone you "
+            "trust, or one of the professional lines above. Do not make "
+            "me, a virtual character, your only support; all I can do "
+            "is write these words, and the people who can truly be with "
+            "you and help you are in real life. When you feel a little "
+            "steadier, write and tell me how things went. I will be "
+            "here, and I want to hear it."
+        )
     lines = "\n".join(
         f"· {r['name']}：{r['number']}（{r['note']}）"
         for r in crisis_resources(region)

@@ -19,7 +19,9 @@ import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -27,6 +29,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -58,12 +61,16 @@ import com.junze.penpal.ui.letters.WriteLetterScreen
 import com.junze.penpal.ui.letters.WriteLetterViewModel
 import com.junze.penpal.ui.components.LocaleHelper
 import com.junze.penpal.ui.me.MeScreen
+import com.junze.penpal.ui.memory.MemoryScreen
+import com.junze.penpal.ui.memory.MemoryViewModel
 import com.junze.penpal.ui.me.MeViewModel
 import com.junze.penpal.ui.update.AppUpdateViewModel
 import com.junze.penpal.ui.update.UpdateDialog
 import com.junze.penpal.ui.update.UpdateDownloadDialog
 import com.junze.penpal.ui.update.UpdateUiState
 import com.junze.penpal.ui.privacy.PrivacyScreen
+import com.junze.penpal.ui.subscription.SubscriptionScreen
+import com.junze.penpal.ui.subscription.SubscriptionViewModel
 import com.junze.penpal.ui.privacy.PrivacyViewModel
 import com.junze.penpal.ui.components.Notice
 import com.junze.penpal.ui.nav.Routes
@@ -286,6 +293,14 @@ private fun MainScaffold(app: PenpalApp, onLanguageChange: (String) -> Unit) {
     val registeredEmail by app.settings.accountEmail.collectAsState(initial = null)
     val isRegistered = registeredEmail != null
 
+    // Play Billing: connect once per process so owned / pending
+    // purchases are re-verified with the backend promptly. Idempotent
+    // inside BillingManager; a device without Play just stays unready
+    // and the subscription page shows prices as unavailable.
+    LaunchedEffect(Unit) {
+        app.billingManager.start()
+    }
+
     LaunchedEffect(navBackStackEntry) {
         unreadViewModel.refresh()
         if (navBackStackEntry?.destination?.route == Routes.HOME) {
@@ -299,13 +314,27 @@ private fun MainScaffold(app: PenpalApp, onLanguageChange: (String) -> Unit) {
     val goTab: (String) -> Unit = { route -> navigateToTab(navController, route) }
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         bottomBar = {
-            NavigationBar {
+            // Restrained tab bar: paper ground, hairline top edge via
+            // tonal separation only, cinnabar reserved for the
+            // selected tab's icon/label and a pale seal-wax indicator.
+            NavigationBar(
+                containerColor = MaterialTheme.colorScheme.surface,
+                tonalElevation = 0.dp
+            ) {
                 TABS.forEach { tab ->
                     val selected = currentDestination?.hierarchy?.any { it.route == tab.route } == true
                     NavigationBarItem(
                         selected = selected,
                         onClick = { goTab(tab.route) },
+                        colors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = MaterialTheme.colorScheme.primary,
+                            selectedTextColor = MaterialTheme.colorScheme.primary,
+                            indicatorColor = MaterialTheme.colorScheme.primaryContainer,
+                            unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+                        ),
                         icon = {
                             if (tab.route == Routes.HOME && unreadCount > 0) {
                                 BadgedBox(
@@ -464,7 +493,20 @@ private fun MainScaffold(app: PenpalApp, onLanguageChange: (String) -> Unit) {
                     updateViewModel = updateViewModel,
                     onAccountClick = { navController.navigate(Routes.ACCOUNT) },
                     onPrivacyClick = { navController.navigate(Routes.PRIVACY) },
+                    onSubscriptionClick = {
+                        navController.navigate(Routes.SUBSCRIPTION)
+                    },
+                    onMemoryClick = { navController.navigate(Routes.MEMORY) },
                     onLanguageChange = onLanguageChange
+                )
+            }
+            composable(Routes.MEMORY) {
+                val vm: MemoryViewModel = viewModel(
+                    factory = vmFactory { MemoryViewModel(app.repository) }
+                )
+                MemoryScreen(
+                    viewModel = vm,
+                    onBack = { navController.popBackStack() }
                 )
             }
             composable(Routes.ACCOUNT) {
@@ -493,6 +535,18 @@ private fun MainScaffold(app: PenpalApp, onLanguageChange: (String) -> Unit) {
                 PrivacyScreen(
                     viewModel = vm,
                     onBack = { navController.popBackStack() }
+                )
+            }
+            composable(Routes.SUBSCRIPTION) {
+                val vm: SubscriptionViewModel = viewModel(
+                    factory = vmFactory { SubscriptionViewModel(app.billingManager) }
+                )
+                SubscriptionScreen(
+                    viewModel = vm,
+                    onBack = { navController.popBackStack() },
+                    onPrivacyClick = { navController.navigate(Routes.PRIVACY) },
+                    isRegistered = isRegistered,
+                    onRegisterClick = { navController.navigate(Routes.ACCOUNT) }
                 )
             }
         }

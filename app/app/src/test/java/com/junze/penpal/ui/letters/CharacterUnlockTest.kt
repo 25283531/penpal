@@ -1,6 +1,7 @@
 package com.junze.penpal.ui.letters
 
 import com.junze.penpal.data.api.CharacterDto
+import com.junze.penpal.data.api.CharacterPhotoDto
 import com.junze.penpal.data.api.UnlocksDto
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -14,8 +15,9 @@ import org.junit.Test
  * Unlock rules mirror the backend (characters.py UNLOCK_ORDER,
  * database.evaluate_unlocks): entitlement = points unlocks
  * (100 -> 1, 300 -> another 1) + referral unlocks (1 / 10 / 30 /
- * 40 / 50 referrals -> 1..5), so at most P06–P12 can ever be
- * earned; P13–P20 have no unlock path and are always "coming soon".
+ * 40 / 50 referrals -> 1..5), so at most US02–UK03 (the first 7 of
+ * UNLOCK_ORDER) can ever be earned; CA02–HK01 have no unlock path
+ * and are always "coming soon".
  */
 class CharacterUnlockTest {
 
@@ -44,30 +46,30 @@ class CharacterUnlockTest {
     fun nextInLine_referralNearer_showsReferralProgress() {
         // 95 points (5 to 100) vs 0 referrals (1 to the first invite):
         // the invite is nearer, so the copy says so.
-        val hint = unlockHintFor("P06", unlocks(points = 95, referralCount = 0))
+        val hint = unlockHintFor("US02", unlocks(points = 95, referralCount = 0))
         assertEquals(UnlockHint(UnlockHintKind.REFERRALS, 1), hint)
     }
 
     @Test
     fun nextInLine_pointsNearer_showsPointsProgress() {
         // 99 points (1 to 100) vs 5 referrals (5 to 10 invites).
-        val hint = unlockHintFor("P06", unlocks(points = 99, referralCount = 5))
+        val hint = unlockHintFor("US02", unlocks(points = 99, referralCount = 5))
         assertEquals(UnlockHint(UnlockHintKind.POINTS, 1), hint)
     }
 
     @Test
     fun nextInLine_tie_goesToPoints() {
         // 99 points (1 to go) and 0 referrals (1 to go): tie -> points.
-        val hint = unlockHintFor("P06", unlocks(points = 99, referralCount = 0))
+        val hint = unlockHintFor("US02", unlocks(points = 99, referralCount = 0))
         assertEquals(UnlockHint(UnlockHintKind.POINTS, 1), hint)
     }
 
     @Test
     fun nextInLine_pointsPathExhausted_showsReferrals() {
         // 350 points: both points thresholds passed, so only the
-        // referral path can grant the next unlock (P08, entitled = 2).
+        // referral path can grant the next unlock (US04, entitled = 2).
         val hint = unlockHintFor(
-            "P08",
+            "US04",
             unlocks(points = 350, referralCount = 0, pointsUnlocks = 2, referralUnlocks = 0)
         )
         assertEquals(UnlockHint(UnlockHintKind.REFERRALS, 1), hint)
@@ -75,14 +77,14 @@ class CharacterUnlockTest {
 
     @Test
     fun nextInLine_bothPathsExhausted_comingSoon() {
-        // Entitled ids say P06+P07 are granted, but points (350) and
+        // Entitled ids say US02+US03 are granted, but points (350) and
         // referrals (60) are past every threshold: no progress to show.
         val hint = unlockHintFor(
-            "P08",
+            "US04",
             unlocks(
                 points = 350,
                 referralCount = 60,
-                entitledCharacterIds = listOf("P06", "P07")
+                entitledCharacterIds = listOf("US02", "US03")
             )
         )
         assertEquals(UnlockHint(UnlockHintKind.COMING_SOON), hint)
@@ -92,7 +94,7 @@ class CharacterUnlockTest {
     fun nextInLine_serverThresholdsAreRespected() {
         // Custom thresholds from GET /unlocks (not the defaults).
         val hint = unlockHintFor(
-            "P06",
+            "US02",
             unlocks(
                 points = 40,
                 referralCount = 9,
@@ -110,101 +112,138 @@ class CharacterUnlockTest {
 
     @Test
     fun furtherBack_showsQueuePosition() {
-        // One unlock granted (P06): P07 is next, P08 is one behind it.
+        // One unlock granted (US02): US03 is next, US04 is one behind it.
         val u = unlocks(pointsUnlocks = 1, referralUnlocks = 0)
-        assertEquals(UnlockHint(UnlockHintKind.QUEUE, 1), unlockHintFor("P08", u))
-        assertEquals(UnlockHint(UnlockHintKind.QUEUE, 2), unlockHintFor("P09", u))
+        assertEquals(UnlockHint(UnlockHintKind.QUEUE, 1), unlockHintFor("US04", u))
+        assertEquals(UnlockHint(UnlockHintKind.QUEUE, 2), unlockHintFor("US05", u))
     }
 
     @Test
     fun queuePosition_prefersEntitledIdsOverCounts() {
         // Entitled ids are the authority when present: one granted.
-        val u = unlocks(entitledCharacterIds = listOf("P06"))
-        assertEquals(UnlockHint(UnlockHintKind.QUEUE, 1), unlockHintFor("P08", u))
+        val u = unlocks(entitledCharacterIds = listOf("US02"))
+        assertEquals(UnlockHint(UnlockHintKind.QUEUE, 1), unlockHintFor("US04", u))
     }
 
     @Test
-    fun p13ToP20_alwaysComingSoon() {
-        // P13–P20 have no unlock path (max 7 earnable unlocks = P06–P12).
+    fun beyondEarnable_alwaysComingSoon() {
+        // CA02–HK01 have no unlock path (max 7 earnable unlocks = US02–UK03).
         val u = unlocks(points = 0, referralCount = 0)
-        assertEquals(UnlockHint(UnlockHintKind.COMING_SOON), unlockHintFor("P13", u))
-        assertEquals(UnlockHint(UnlockHintKind.COMING_SOON), unlockHintFor("P20", u))
-        // Even with max progress, P13 stays "coming soon".
+        assertEquals(UnlockHint(UnlockHintKind.COMING_SOON), unlockHintFor("CA02", u))
+        assertEquals(UnlockHint(UnlockHintKind.COMING_SOON), unlockHintFor("HK01", u))
+        // Even with max progress, CA02 stays "coming soon".
         val maxed = unlocks(
             points = 999,
             referralCount = 999,
             pointsUnlocks = 2,
             referralUnlocks = 5
         )
-        assertEquals(UnlockHint(UnlockHintKind.COMING_SOON), unlockHintFor("P13", maxed))
+        assertEquals(UnlockHint(UnlockHintKind.COMING_SOON), unlockHintFor("CA02", maxed))
     }
 
     @Test
     fun noUnlocksData_comingSoon() {
         // GET /unlocks failed / never loaded: never invent progress.
-        assertEquals(UnlockHint(UnlockHintKind.COMING_SOON), unlockHintFor("P06", null))
-        assertEquals(UnlockHint(UnlockHintKind.COMING_SOON), unlockHintFor("P12", null))
+        assertEquals(UnlockHint(UnlockHintKind.COMING_SOON), unlockHintFor("US02", null))
+        assertEquals(UnlockHint(UnlockHintKind.COMING_SOON), unlockHintFor("UK03", null))
     }
 
     @Test
     fun unknownId_comingSoon() {
         val u = unlocks()
-        assertEquals(UnlockHint(UnlockHintKind.COMING_SOON), unlockHintFor("P99", u))
-        assertEquals(UnlockHint(UnlockHintKind.COMING_SOON), unlockHintFor("P01", u))
+        assertEquals(UnlockHint(UnlockHintKind.COMING_SOON), unlockHintFor("XX99", u))
+        assertEquals(UnlockHint(UnlockHintKind.COMING_SOON), unlockHintFor("US01", u))
     }
 
-    // ---- sortCharactersForDating: P01–P20 order, locked included ----
+    // ---- sortCharactersForDating: archive order, locked included ----
 
     @Test
-    fun datingOrder_isP01ToP20RegardlessOfLock() {
+    fun datingOrder_isArchiveOrderRegardlessOfLock() {
         val shuffled = listOf(
-            character("P20", unlocked = false),
-            character("P06", unlocked = false),
-            character("P02", unlocked = true),
-            character("P01", unlocked = true),
-            character("P12", unlocked = false)
+            character("HK01", unlocked = false),
+            character("AI01", unlocked = true),
+            character("US02", unlocked = false),
+            character("UK01", unlocked = true),
+            character("US01", unlocked = true),
+            character("UK03", unlocked = false)
         )
         val sorted = sortCharactersForDating(shuffled)
+        // Archive order (not alphabetical: AI01/Ari is last).
         assertEquals(
-            listOf("P01", "P02", "P06", "P12", "P20"),
+            listOf("US01", "US02", "UK01", "UK03", "HK01", "AI01"),
             sorted.map { it.id }
         )
         // Locked characters stay in the list (they are not filtered out).
-        assertEquals(5, sorted.size)
+        assertEquals(6, sorted.size)
     }
 
     @Test
     fun datingOrder_isStableAsCharactersUnlock() {
-        // Unlocking P06 must not reshuffle the list: same ids, same order.
+        // Unlocking US02 must not reshuffle the list: same ids, same order.
         val before = sortCharactersForDating(
-            listOf(character("P06", false), character("P05", true), character("P07", false))
+            listOf(character("US02", false), character("US01", true), character("US03", false))
         ).map { it.id }
         val after = sortCharactersForDating(
-            listOf(character("P06", true), character("P05", true), character("P07", false))
+            listOf(character("US02", true), character("US01", true), character("US03", false))
         ).map { it.id }
         assertEquals(before, after)
-        assertEquals(listOf("P05", "P06", "P07"), after)
+        assertEquals(listOf("US01", "US02", "US03"), after)
+    }
+
+    // ---- Ari (AI01): AI persona badge logic, single photo, no age ----
+
+    @Test
+    fun ari_isAiPersona_humansAreNot() {
+        val ari = CharacterDto(id = "AI01", name = "Ari", age = null, isAiPersona = true)
+        assertTrue(ari.isAiPersonaCharacter)
+        assertFalse(character("US01", unlocked = true).isAiPersonaCharacter)
+    }
+
+    @Test
+    fun ari_photoSlots_singleSlotNotPaddedToThree() {
+        val placeholder = CharacterPhotoDto(photoUrl = null, isPlaceholder = true)
+        val ari = CharacterDto(
+            id = "AI01", name = "Ari", isAiPersona = true,
+            photos = listOf(placeholder, placeholder, placeholder)
+        )
+        assertEquals(1, ari.photoSlots().size)
+        // No photos at all: still exactly one placeholder slot.
+        val ariNoPhotos = CharacterDto(id = "AI01", name = "Ari", isAiPersona = true)
+        assertEquals(1, ariNoPhotos.photoSlots().size)
+        // A human with a single photo also renders just that one.
+        val humanOne = CharacterDto(
+            id = "US01", name = "US01", photos = listOf(placeholder)
+        )
+        assertEquals(1, humanOne.photoSlots().size)
+        // Humans otherwise keep the 3 life-photo slots.
+        assertEquals(3, character("US01", unlocked = true).photoSlots().size)
+    }
+
+    @Test
+    fun ari_genderNone_showsNothing() {
+        assertEquals(null, displayGender("none"))
+        assertEquals(null, displayGender(null))
     }
 
     // ---- canWriteToCharacter: both gates must pass ----
 
     @Test
     fun writeEntry_unlockedAndRegistered_open() {
-        assertTrue(canWriteToCharacter(character("P01", true), isRegistered = true))
+        assertTrue(canWriteToCharacter(character("US01", true), isRegistered = true))
     }
 
     @Test
     fun writeEntry_lockedAndRegistered_shut() {
-        assertFalse(canWriteToCharacter(character("P06", false), isRegistered = true))
+        assertFalse(canWriteToCharacter(character("US02", false), isRegistered = true))
     }
 
     @Test
     fun writeEntry_unlockedButAnonymous_shut() {
-        assertFalse(canWriteToCharacter(character("P01", true), isRegistered = false))
+        assertFalse(canWriteToCharacter(character("US01", true), isRegistered = false))
     }
 
     @Test
     fun writeEntry_lockedAndAnonymous_shut() {
-        assertFalse(canWriteToCharacter(character("P06", false), isRegistered = false))
+        assertFalse(canWriteToCharacter(character("US02", false), isRegistered = false))
     }
 }

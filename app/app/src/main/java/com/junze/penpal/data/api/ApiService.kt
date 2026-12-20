@@ -1,12 +1,15 @@
 package com.junze.penpal.data.api
 
+import com.google.gson.annotations.SerializedName
 import okhttp3.ResponseBody
 import retrofit2.Response
 import retrofit2.http.Body
+import retrofit2.http.DELETE
 import retrofit2.http.GET
 import retrofit2.http.Header
 import retrofit2.http.PATCH
 import retrofit2.http.POST
+import retrofit2.http.PUT
 import retrofit2.http.Path
 import retrofit2.http.Query
 
@@ -216,6 +219,7 @@ data class CharacterPhotoDto(
 data class CharacterDto(
     val id: String,
     val name: String,
+    /** Null for Ari (AI01): an AI has no age — never render 0/null. */
     val age: Int? = null,
     val gender: String? = null,
     val occupation: String? = null,
@@ -226,6 +230,14 @@ data class CharacterDto(
     val topics: List<String>? = null,
     val relationship: String? = null,
     val isAi: Boolean? = null,
+    /**
+     * True only for Ari (AI01), the explicitly-AI confidant — distinct
+     * from the fictional-human cast (is_ai is true for everyone).
+     * Ari has no age (age == null) and gets the AI badge / blue-grey
+     * card border in the UI. Backend: is_ai_persona.
+     */
+    @SerializedName("is_ai_persona")
+    val isAiPersona: Boolean? = null,
     val aiLabel: String? = null,
     val photoUrl: String? = null,
     val photoStatus: String? = null,
@@ -379,6 +391,104 @@ data class UnlocksDto(
     val thresholds: Map<String, List<Int>>? = null
 )
 
+// ---------- Google Play Billing (subscription) ----------
+
+/**
+ * POST /api/v1/billing/google/verify body. The client never grants
+ * anything itself: it forwards the Play purchase token and the
+ * backend verifies it with Google, binds it to the signed-in account
+ * (Authorization header) and answers with the resulting entitlement.
+ * Serialised as purchase_token / product_id by the
+ * LOWER_CASE_WITH_UNDERSCORES policy in ApiClient.
+ */
+data class GoogleVerifyRequest(
+    val purchaseToken: String,
+    val productId: String
+)
+
+/**
+ * Subscription entitlement, returned by POST /billing/google/verify
+ * and GET /billing/entitlement. Every field is nullable except [plan]
+ * so a partial / older backend answer degrades to "free" instead of
+ * crashing the subscription page. [plan]: "free" | "member" |
+ * "premium". [expiresAt] is ISO 8601 when the backend provides it.
+ * No price ever travels in this DTO — prices are shown only from
+ * Play's ProductDetails formatted price.
+ */
+data class EntitlementDto(
+    /** "free" | "member" | "premium" (backend sends tier + plan). */
+    val plan: String = "free",
+    val tier: String? = null,
+    /** True while a paid subscription is in force (active / grace /
+     * canceled-but-not-expired). */
+    val entitled: Boolean? = null,
+    /** active | grace | canceled | on_hold | expired | refunded | none */
+    val status: String? = null,
+    val productId: String? = null,
+    val platform: String? = null,
+    val expiresAt: String? = null,
+    val autoRenew: Boolean? = null,
+    /** Verify response only: Play acknowledgement done server-side. */
+    val acknowledged: Boolean? = null
+) {
+    /** True only when the backend says a paid plan is in force. */
+    val isPaid: Boolean
+        get() = entitled == true && (plan == "member" || plan == "premium")
+}
+
+// ---------- Memory management (B4) ----------
+
+/**
+ * One long-term memory a pen pal holds about the user, as returned
+ * inside GET /api/v1/memories?character_id=... (backend
+ * _public_memory in main.py). [kind]: "milestone" | "progress" |
+ * "note" | "emotion" | "insight". [faded] / [disabled] memories are
+ * included in the list, flagged — the management page shows them
+ * so the user can still delete them. Fields are nullable where the
+ * backend may omit them, so an older answer degrades gracefully.
+ */
+data class MemoryDto(
+    val id: Int,
+    val characterId: String? = null,
+    val kind: String? = null,
+    val text: String = "",
+    val importance: Double? = null,
+    val emotion: String? = null,
+    val recallCount: Int? = null,
+    val faded: Boolean? = null,
+    val disabled: Boolean? = null,
+    val createdAt: String? = null,
+    val updatedAt: String? = null
+)
+
+/** GET /api/v1/memories?character_id=... : the character's memories
+ * plus the stop-all switch ([disabledAll]). */
+data class MemoryListResponse(
+    val characterId: String? = null,
+    val disabledAll: Boolean = false,
+    val memories: List<MemoryDto> = emptyList()
+)
+
+/** DELETE /api/v1/memories/{id} -> {"deleted": true, "id": N}. */
+data class DeleteMemoryResponse(
+    val deleted: Boolean? = null,
+    val id: Int? = null
+)
+
+/** PUT /api/v1/memories/settings body (backend MemorySettingsIn):
+ * stop / resume ALL memory use for one character. Serialised as
+ * character_id / disabled_all by the naming policy in ApiClient. */
+data class MemorySettingsRequest(
+    val characterId: String,
+    val disabledAll: Boolean
+)
+
+/** PUT /api/v1/memories/settings -> {"character_id", "disabled_all"}. */
+data class MemorySettingsResponse(
+    val characterId: String? = null,
+    val disabledAll: Boolean = false
+)
+
 // ---------- Messages / activities (exist in M0, fetch-on-open) ----------
 
 data class MessageDto(
@@ -530,6 +640,49 @@ interface ApiService {
 
     @GET("unlocks")
     suspend fun getUnlocks(@Header("Authorization") token: String): UnlocksDto
+
+    // ---- Google Play Billing ----
+
+    /** Verify a Play purchase token server-side and bind the resulting
+     * entitlement to this account. Must be idempotent on the backend:
+     * the client re-verifies owned purchases on every app start /
+     * restore, so the same token arrives more than once. */
+    @POST("billing/google/verify")
+    suspend fun verifyGooglePurchase(
+        @Header("Authorization") token: String,
+        @Body request: GoogleVerifyRequest
+    ): EntitlementDto
+
+    /** Current subscription entitlement for this account (the source
+     * of truth for the Me page tier and the subscription page). */
+    @GET("billing/entitlement")
+    suspend fun getEntitlement(
+        @Header("Authorization") token: String
+    ): EntitlementDto
+
+    // ---- Memory management (B4) ----
+
+    /** All of this account's memories for one character (including
+     * faded / user-disabled, flagged) + the stop-all switch. */
+    @GET("memories")
+    suspend fun getMemories(
+        @Header("Authorization") token: String,
+        @Query("character_id") characterId: String
+    ): MemoryListResponse
+
+    /** Delete one memory by id (404 when it is not this account's). */
+    @DELETE("memories/{id}")
+    suspend fun deleteMemory(
+        @Header("Authorization") token: String,
+        @Path("id") id: Int
+    ): DeleteMemoryResponse
+
+    /** Stop (or resume) all memory use for one character. */
+    @PUT("memories/settings")
+    suspend fun putMemorySettings(
+        @Header("Authorization") token: String,
+        @Body request: MemorySettingsRequest
+    ): MemorySettingsResponse
 
     // ---- Messages / activities ----
 

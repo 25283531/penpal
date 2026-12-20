@@ -7,12 +7,19 @@ pair, so character A can never recall character B's letters.
 
 Tables:
 - devices: device_id + age (NULL for anonymous read-only devices
-  with no known age) + minor_mode + plan (free/member/premium) +
-  emergency_contact (encrypted) + birth_date (encrypted, 18+ gate
-  for new registrations; NULL for anonymous / legacy rows).
+  with no known age) + minor_mode + plan (free/member/premium; a
+  CACHE of the subscription-derived tier, synced only by
+  app/billing.py after store verification — never trusted on its
+  own, see billing.current_tier) + emergency_contact (encrypted) +
+  birth_date (encrypted, 18+ gate for new registrations; NULL for
+  anonymous / legacy rows).
+- subscriptions: store-verified subscriptions (Google Play / App
+  Store), one row per purchase. The purchase token is stored only
+  as a SHA256 hash. This table — not devices.plan — drives
+  entitlement.
 - users: email accounts; birth_date likewise encrypted, NULL for
   legacy accounts (old accounts are never re-gated).
-- characters: seeded P01–P05 from app/characters.py (fixed text).
+- characters: seeded overseas 21 from app/characters.py (fixed text).
 - relationships: one row per (device, character); status active/ended;
   ended_at + reconnect_until (+30 days). Ended rows stay user-visible
   for 30 days, then user-invisible — but letters/memories are NEVER
@@ -21,8 +28,9 @@ Tables:
   and AI replies (direction=ai, status delivered, ai_generated=1).
   Text is Fernet-encrypted at rest.
 - memories / persona / consolidation_runs: per (device, character),
-  same evolution semantics as future-me (recall +0.05, fading, daily
-  consolidation, at most one insight per run).
+  relevance-selected injection, cited-only importance gain,
+  fading, daily consolidation, at most one insight per run;
+  user-manageable via the memory API (view/edit/delete/stop).
 - point_events / unlocks / referrals: points (+1 write / +1 read /
   +1 login once a day) and unlock counters.
 - settings / admin_sessions / admin_messages / admin_activities:
@@ -37,9 +45,39 @@ import sqlite3
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from .characters import BY_ID, CHARACTERS, UNLOCK_ORDER, placeholder_photos
+from .characters import BY_ID, CHARACTERS, EN_FIELDS, UNLOCK_ORDER, placeholder_photos
+from .lang import EN as LANG_EN, detect_language
 from .config import settings
 from .crypto import decrypt_or_keep, encrypt_text, is_encrypted
+
+CHARACTERS_TABLE_SQL = """CREATE TABLE characters (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    age INTEGER,
+    gender TEXT NOT NULL,
+    occupation TEXT NOT NULL,
+    appearance TEXT NOT NULL,
+    personality TEXT NOT NULL,
+    hobbies TEXT NOT NULL,
+    writing_style TEXT NOT NULL,
+    interaction_personality TEXT,
+    work_content TEXT,
+    visual_color TEXT,
+    region_weights TEXT,
+    is_ai_persona INTEGER NOT NULL DEFAULT 0,
+    topics TEXT NOT NULL,
+    boundaries TEXT NOT NULL,
+    life_history TEXT NOT NULL,
+    photo_prompt TEXT NOT NULL,
+    photo_url TEXT,
+    photo_status TEXT NOT NULL DEFAULT 'pending',
+    city TEXT,
+    motto TEXT,
+    photos TEXT,
+    candid_photos TEXT,
+    relationship TEXT NOT NULL DEFAULT '知己',
+    unlocked_by_default INTEGER NOT NULL DEFAULT 1
+)"""
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS devices (
@@ -58,13 +96,18 @@ CREATE TABLE IF NOT EXISTS devices (
 CREATE TABLE IF NOT EXISTS characters (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
-    age INTEGER NOT NULL,
+    age INTEGER,
     gender TEXT NOT NULL,
     occupation TEXT NOT NULL,
     appearance TEXT NOT NULL,
     personality TEXT NOT NULL,
     hobbies TEXT NOT NULL,
     writing_style TEXT NOT NULL,
+    interaction_personality TEXT,
+    work_content TEXT,
+    visual_color TEXT,
+    region_weights TEXT,
+    is_ai_persona INTEGER NOT NULL DEFAULT 0,
     topics TEXT NOT NULL,
     boundaries TEXT NOT NULL,
     life_history TEXT NOT NULL,
@@ -115,6 +158,9 @@ CREATE TABLE IF NOT EXISTS memories (
     recall_count INTEGER NOT NULL DEFAULT 0,
     last_recalled_at TEXT,
     faded INTEGER NOT NULL DEFAULT 0,
+    -- User-disabled via the memory management API: never injected
+    -- into LLM context (distinct from faded, which is automatic).
+    disabled INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -123,9 +169,21 @@ CREATE TABLE IF NOT EXISTS persona (
     character_id TEXT NOT NULL,
     relationship_stage TEXT NOT NULL DEFAULT '初识',
     summary TEXT NOT NULL DEFAULT '',
+    -- 'llm' | 'rule' | '': a rule-based fallback summary must never
+    -- overwrite an LLM-written one (persona drift guard).
+    summary_source TEXT NOT NULL DEFAULT '',
     traits TEXT NOT NULL DEFAULT '{"warmth": 0.5, "pride": 0.5}',
     interaction_count INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (device_id, character_id)
+);
+CREATE TABLE IF NOT EXISTS memory_settings (
+    device_id TEXT NOT NULL,
+    character_id TEXT NOT NULL,
+    -- User switch: all memories for this character are stopped
+    -- (not injected, no new distillation) until re-enabled.
+    disabled_all INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (device_id, character_id)
 );
@@ -291,6 +349,39 @@ CREATE TABLE IF NOT EXISTS scheduler_runs (
     error_counts TEXT NOT NULL DEFAULT '{}',
     error TEXT
 );
+-- Store billing (Google Play / App Store): one row per verified
+-- subscription purchase. purchase_token_hash is SHA256 of the Google
+-- purchase token (the token itself is never stored); Apple rows key
+-- on original_transaction_id instead. status is one of
+-- active/canceled/expired/grace/on_hold/refunded. Entitlement is
+-- derived from this table by app/billing.py.
+CREATE TABLE IF NOT EXISTS subscriptions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    product_id TEXT NOT NULL,
+    tier TEXT NOT NULL,
+    purchase_token_hash TEXT,
+    original_transaction_id TEXT,
+    status TEXT NOT NULL,
+    expires_at TEXT,
+    auto_renew INTEGER NOT NULL DEFAULT 0,
+    -- Last applied Apple Server Notification (idempotency/ordering):
+    -- redeliveries of the same UUID are dropped and notifications
+    -- with an older signedDate than the last applied one are stale.
+    last_notification_uuid TEXT,
+    last_notification_signed_date INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_subscriptions_token
+    ON subscriptions (platform, purchase_token_hash)
+    WHERE purchase_token_hash IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_subscriptions_original_txn
+    ON subscriptions (platform, original_transaction_id)
+    WHERE original_transaction_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_subscriptions_device
+    ON subscriptions (device_id);
 """
 
 DEFAULT_SETTINGS: dict[str, str] = {
@@ -307,9 +398,6 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "hunyuan.api_key": "",
     "siliconflow.api_key": "",
     "zhipu.api_key": "",
-    "membership.price_member_cny": "9.9",
-    "membership.price_premium_cny": "19.9",
-    "membership.paywalled": "0",
     "smtp.host": "smtp.qiye.aliyun.com",
     "smtp.port": "465",
     "smtp.ssl": "1",
@@ -345,7 +433,9 @@ def init_db() -> None:
     with connect() as conn:
         conn.executescript(SCHEMA)
     _migrate_columns()
+    _migrate_character_age_nullable()
     _migrate_token_versions()
+    _migrate_remove_domestic_characters()
     _seed_characters()
     _migrate_encryption()
     _seed_content()
@@ -363,10 +453,21 @@ def _migrate_columns() -> None:
             ("character_read_at", "TEXT"),
         ],
         "characters": [
+            ("interaction_personality", "TEXT"),
+            ("work_content", "TEXT"),
+            ("visual_color", "TEXT"),
+            ("region_weights", "TEXT"),
+            ("is_ai_persona", "INTEGER NOT NULL DEFAULT 0"),
             ("city", "TEXT"),
             ("motto", "TEXT"),
             ("photos", "TEXT"),
             ("candid_photos", "TEXT"),
+        ],
+        "memories": [
+            ("disabled", "INTEGER NOT NULL DEFAULT 0"),
+        ],
+        "persona": [
+            ("summary_source", "TEXT NOT NULL DEFAULT ''"),
         ],
         "users": [
             ("display_name", "TEXT"),
@@ -376,6 +477,10 @@ def _migrate_columns() -> None:
             ("birth_date", "TEXT"),
             ("token_version", "INTEGER NOT NULL DEFAULT 0"),
         ],
+        "subscriptions": [
+            ("last_notification_uuid", "TEXT"),
+            ("last_notification_signed_date", "INTEGER"),
+        ],
     }
     with connect() as conn:
         for table, cols in additions.items():
@@ -383,6 +488,24 @@ def _migrate_columns() -> None:
             for name, coltype in cols:
                 if name not in existing:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {coltype}")
+
+
+def _migrate_character_age_nullable() -> None:
+    """Old DBs have characters.age INTEGER NOT NULL; Ari (AI01) has no
+    age. Rebuild the table with age nullable, preserving rows."""
+    with connect() as conn:
+        cols = conn.execute("PRAGMA table_info(characters)").fetchall()
+        age_col = next((c for c in cols if c[1] == "age"), None)
+        if not age_col or not age_col[3]:  # missing or already nullable
+            return
+        names = [c[1] for c in cols]
+        conn.execute("ALTER TABLE characters RENAME TO characters_old")
+        conn.execute(CHARACTERS_TABLE_SQL)
+        common = [n for n in names]
+        conn.execute(
+            f"INSERT INTO characters ({','.join(common)})"
+            f" SELECT {','.join(common)} FROM characters_old")
+        conn.execute("DROP TABLE characters_old")
 
 
 def _migrate_token_versions() -> None:
@@ -398,6 +521,62 @@ def _migrate_token_versions() -> None:
     with connect() as conn:
         conn.execute("UPDATE devices SET token_version = token_version + 1")
     set_setting("security.token_version_migrated", "1")
+
+
+DOMESTIC_REMOVAL_MIGRATION = "migration.domestic_characters_removed_v1"
+
+
+def _backup_db_before_migration() -> Path:
+    """Snapshot the SQLite DB (online backup API) before a destructive
+    one-time migration. Returns the backup path."""
+    backup_dir = settings.DATA_DIR / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    dest = backup_dir / f"pre-domestic-removal-{stamp}.db"
+    src = sqlite3.connect(str(settings.DB_PATH))
+    try:
+        dst = sqlite3.connect(str(dest))
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+    finally:
+        src.close()
+    return dest
+
+
+def _migrate_remove_domestic_characters() -> None:
+    """One-time versioned migration (2026-12-20 user decision): delete
+    domestic P01-P20 and dependent per-character data; overseas 21 are
+    the only character set. Runs exactly once (settings marker);
+    backs up the DB first when old rows actually exist; the delete is
+    a single transaction so a failure leaves no half-deleted state.
+    Ordinary startup seeding no longer purges anything."""
+    if get_setting(DOMESTIC_REMOVAL_MIGRATION, "") == "1":
+        return
+    keep = [c["id"] for c in CHARACTERS]
+    marks = ",".join("?" * len(keep))
+    with connect() as conn:
+        old = conn.execute(
+            f"SELECT COUNT(*) FROM characters WHERE id NOT IN ({marks})",
+            keep).fetchone()[0]
+    if old:
+        _backup_db_before_migration()
+        with connect() as conn:
+            for table in ("letters", "memories", "persona",
+                          "relationships", "unlocks"):
+                conn.execute(
+                    f"DELETE FROM {table} WHERE character_id NOT IN ({marks})",
+                    keep)
+            conn.execute(
+                f"DELETE FROM characters WHERE id NOT IN ({marks})", keep)
+            remaining = conn.execute(
+                f"SELECT COUNT(*) FROM characters WHERE id NOT IN ({marks})",
+                keep).fetchone()[0]
+            if remaining:
+                raise RuntimeError(
+                    "domestic character migration verification failed")
+    set_setting(DOMESTIC_REMOVAL_MIGRATION, "1")
 
 
 def _seed_characters() -> None:
@@ -416,15 +595,19 @@ def _seed_characters() -> None:
             conn.execute(
                 "INSERT OR IGNORE INTO characters"
                 " (id, name, age, gender, occupation, appearance, personality,"
-                "  hobbies, writing_style, topics, boundaries, life_history,"
+                "  hobbies, writing_style, interaction_personality, work_content, visual_color, region_weights, topics, boundaries, life_history,"
                 "  photo_prompt, photo_url, photo_status, city, motto, photos,"
-                "  candid_photos, relationship, unlocked_by_default)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "  candid_photos, relationship, unlocked_by_default, is_ai_persona)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     c["id"], c["name"], c["age"], c["gender"], c["occupation"],
                     c["appearance"], c["personality"],
                     json.dumps(c["hobbies"], ensure_ascii=False),
                     c["writing_style"],
+                    c.get("interaction_personality"),
+                    c.get("work_content"),
+                    c.get("visual_color"),
+                    json.dumps(c.get("region_weights") or {}, ensure_ascii=False),
                     json.dumps(c["topics"], ensure_ascii=False),
                     c["boundaries"], c["life_history"], c["photo_prompt"],
                     c["photo_url"], c["photo_status"],
@@ -434,7 +617,22 @@ def _seed_characters() -> None:
                     json.dumps(c.get("candid_photos") or [], ensure_ascii=False),
                     c["relationship"],
                     1 if c["unlocked_by_default"] else 0,
+                    1 if c.get("is_ai_persona") else 0,
                 ),
+            )
+            conn.execute(
+                "UPDATE characters SET work_content = ?, visual_color = ?,"
+                " region_weights = ? WHERE id = ? AND (work_content IS NULL"
+                " OR visual_color IS NULL OR region_weights IS NULL)",
+                (c.get("work_content"), c.get("visual_color"),
+                 json.dumps(c.get("region_weights") or {}, ensure_ascii=False),
+                 c["id"]),
+            )
+            conn.execute(
+                "UPDATE characters SET interaction_personality = ?"
+                " WHERE id = ? AND (interaction_personality IS NULL"
+                " OR interaction_personality = '')",
+                (c.get("interaction_personality"), c["id"]),
             )
             conn.execute(
                 "UPDATE characters SET city = ?, motto = ?, photos = ?,"
@@ -1034,18 +1232,309 @@ def bump_token_version(device_id: str) -> int:
     return row["token_version"] if row else 0
 
 
-def set_device_plan(device_id: str, plan: str) -> dict:
+def _sync_plan_cache_in_txn(conn, device_id: str, plan_resolver) -> str:
+    """Mirror the subscription-derived tier into the devices.plan
+    CACHE, inside the caller's open write transaction.
+
+    The plan is recomputed by plan_resolver from subscription rows
+    read on THIS connection — i.e. the state as of this transaction,
+    including the write that triggered the sync — and written to
+    devices.plan before commit. Subscription write + cache recompute
+    + cache write are therefore atomic against other writers: a
+    concurrent notification/verify cannot interleave between
+    "compute tier" and "write cache" and leave a stale plan behind
+    (the A9 cache race: old thread computes free, new thread writes
+    premium, old thread writes free back).
+
+    This is NOT an entitlement-granting path: entitlement is derived
+    from the subscriptions table by billing.current_tier(), and this
+    only mirrors that result for display / legacy readers. The
+    resolver must be app.billing's own tier derivation, so no other
+    code path can flip a device to a paid plan without a verified
+    purchase.
+    """
+    if getattr(plan_resolver, "__module__", "") != "app.billing":
+        raise PermissionError(
+            "devices.plan may only be synced by app.billing after "
+            "store verification; entitlement comes from subscriptions"
+        )
+    rows = conn.execute(
+        "SELECT * FROM subscriptions WHERE device_id = ?"
+        " ORDER BY updated_at DESC, id DESC",
+        (device_id,),
+    ).fetchall()
+    plan = plan_resolver([_subscription_row(r) for r in rows])
     if plan not in ("free", "member", "premium"):
         raise ValueError(f"unknown plan: {plan}")
+    conn.execute(
+        "UPDATE devices SET plan = ? WHERE device_id = ?",
+        (plan, device_id),
+    )
+    return plan
+
+
+# ---- subscriptions (store billing) ----
+
+SUBSCRIPTION_PLATFORMS = ("google", "apple")
+SUBSCRIPTION_TIERS = ("member", "premium")
+SUBSCRIPTION_STATUSES = (
+    "active", "canceled", "expired", "grace", "on_hold", "refunded",
+)
+
+
+def _subscription_row(row) -> dict | None:
+    if row is None:
+        return None
+    d = dict(row)
+    d["auto_renew"] = bool(d["auto_renew"])
+    return d
+
+
+def upsert_subscription(
+    *, device_id: str, platform: str, product_id: str, tier: str,
+    purchase_token_hash: str | None, original_transaction_id: str | None,
+    status: str, expires_at: str | None, auto_renew: bool,
+    plan_resolver=None,
+) -> dict:
+    """Insert or update the subscription row for one store purchase.
+
+    Identity is (platform, purchase_token_hash) for Google and
+    (platform, original_transaction_id) for Apple. A purchase already
+    bound to a DIFFERENT device is refused (ValueError
+    "subscription bound to another device") — a leaked token / txn id
+    must not move entitlement to another account; the anonymous ->
+    email merge moves rows explicitly instead.
+    """
+    if platform not in SUBSCRIPTION_PLATFORMS:
+        raise ValueError(f"unknown platform: {platform}")
+    if tier not in SUBSCRIPTION_TIERS:
+        raise ValueError(f"unknown tier: {tier}")
+    if status not in SUBSCRIPTION_STATUSES:
+        raise ValueError(f"unknown subscription status: {status}")
+    now = _now_iso()
     with connect() as conn:
-        conn.execute("UPDATE devices SET plan = ? WHERE device_id = ?", (plan, device_id))
-    return get_device(device_id)
+        # BEGIN IMMEDIATE takes the write lock before the
+        # read-then-insert/update below, so two concurrent first
+        # writes of the same purchase (e.g. verify + RTDN racing)
+        # serialise instead of both reading "no row" and colliding
+        # on the UNIQUE identity index. It also means the plan-cache
+        # recompute at the end reads a state no other writer can
+        # change mid-transaction.
+        conn.execute("BEGIN IMMEDIATE")
+        existing = None
+        if purchase_token_hash:
+            existing = conn.execute(
+                "SELECT * FROM subscriptions"
+                " WHERE platform = ? AND purchase_token_hash = ?",
+                (platform, purchase_token_hash),
+            ).fetchone()
+        if existing is None and original_transaction_id:
+            existing = conn.execute(
+                "SELECT * FROM subscriptions"
+                " WHERE platform = ? AND original_transaction_id = ?",
+                (platform, original_transaction_id),
+            ).fetchone()
+        if existing is not None:
+            if existing["device_id"] != device_id:
+                raise ValueError("subscription bound to another device")
+            conn.execute(
+                "UPDATE subscriptions SET product_id = ?, tier = ?,"
+                " purchase_token_hash = COALESCE(?, purchase_token_hash),"
+                " original_transaction_id ="
+                "   COALESCE(?, original_transaction_id),"
+                " status = ?, expires_at = ?, auto_renew = ?,"
+                " updated_at = ? WHERE id = ?",
+                (product_id, tier, purchase_token_hash,
+                 original_transaction_id, status, expires_at,
+                 1 if auto_renew else 0, now, existing["id"]),
+            )
+            row_id = existing["id"]
+        else:
+            cur = conn.execute(
+                "INSERT INTO subscriptions (device_id, platform,"
+                " product_id, tier, purchase_token_hash,"
+                " original_transaction_id, status, expires_at,"
+                " auto_renew, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (device_id, platform, product_id, tier,
+                 purchase_token_hash, original_transaction_id, status,
+                 expires_at, 1 if auto_renew else 0, now, now),
+            )
+            row_id = cur.lastrowid
+        row = conn.execute(
+            "SELECT * FROM subscriptions WHERE id = ?", (row_id,),
+        ).fetchone()
+        if plan_resolver is not None:
+            # Same transaction as the upsert: the devices.plan cache
+            # is recomputed from in-transaction rows, never from a
+            # tier computed outside the write (A9 cache race).
+            _sync_plan_cache_in_txn(conn, device_id, plan_resolver)
+    return _subscription_row(row)
+
+
+def get_subscription_by_token_hash(platform: str, purchase_token_hash: str) -> dict | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM subscriptions"
+            " WHERE platform = ? AND purchase_token_hash = ?",
+            (platform, purchase_token_hash),
+        ).fetchone()
+    return _subscription_row(row)
+
+
+def get_subscription_by_original_transaction_id(
+    platform: str, original_transaction_id: str,
+) -> dict | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM subscriptions"
+            " WHERE platform = ? AND original_transaction_id = ?",
+            (platform, original_transaction_id),
+        ).fetchone()
+    return _subscription_row(row)
+
+
+def list_subscriptions(device_id: str) -> list[dict]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM subscriptions WHERE device_id = ?"
+            " ORDER BY updated_at DESC, id DESC",
+            (device_id,),
+        ).fetchall()
+    return [_subscription_row(r) for r in rows]
+
+
+def _validate_subscription_update(fields: dict) -> None:
+    allowed = {"status", "expires_at", "auto_renew", "product_id", "tier",
+               "last_notification_uuid", "last_notification_signed_date"}
+    unknown = set(fields) - allowed
+    if unknown:
+        raise ValueError(f"subscription fields not updatable: {sorted(unknown)}")
+    if "status" in fields and fields["status"] not in SUBSCRIPTION_STATUSES:
+        raise ValueError(f"unknown subscription status: {fields['status']}")
+    if "tier" in fields and fields["tier"] not in SUBSCRIPTION_TIERS:
+        raise ValueError(f"unknown tier: {fields['tier']}")
+
+
+def update_subscription(subscription_id: int, **fields) -> dict | None:
+    """Partial update from a store notification (RTDN / Apple Server
+    Notifications). Only status / expires_at / auto_renew /
+    product_id / tier and the Apple notification idempotency fields
+    may change; identity fields never do."""
+    _validate_subscription_update(fields)
+    if not fields:
+        with connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM subscriptions WHERE id = ?",
+                (subscription_id,),
+            ).fetchone()
+        return _subscription_row(row)
+    sets = []
+    values = []
+    for key, value in fields.items():
+        sets.append(f"{key} = ?")
+        values.append((1 if value else 0) if key == "auto_renew" else value)
+    sets.append("updated_at = ?")
+    values.append(_now_iso())
+    values.append(subscription_id)
+    with connect() as conn:
+        conn.execute(
+            f"UPDATE subscriptions SET {', '.join(sets)} WHERE id = ?",
+            values,
+        )
+        row = conn.execute(
+            "SELECT * FROM subscriptions WHERE id = ?", (subscription_id,),
+        ).fetchone()
+    return _subscription_row(row)
+
+
+def update_subscription_if_newer_notification(
+    subscription_id: int, signed_date: int, plan_resolver=None,
+    **fields,
+) -> dict | None:
+    """Atomic compare-and-set apply of an Apple Server Notification.
+
+    The ordering check lives in the UPDATE's WHERE clause, not in a
+    Python read-then-judge: the row is updated only when no
+    notification has been applied yet or this one's signedDate is
+    STRICTLY greater than the last applied signedDate. An equal
+    signedDate (same UUID redelivery, or a different UUID signed in
+    the same millisecond) never applies — first writer wins, the
+    rest are stale/duplicate. Two concurrent notifications therefore
+    cannot interleave read/check/write: whichever UPDATE lands second
+    re-evaluates the WHERE against the winner's signedDate, so an
+    older EXPIRED can never overwrite a newer DID_RENEW.
+
+    fields must carry last_notification_uuid and
+    last_notification_signed_date == signed_date, so the UUID record
+    and the state change commit in the same statement/transaction.
+
+    expires_at monotonic guard, also in SQL (the Python-side check it
+    replaces read a possibly-stale row): expires_at never moves
+    backwards, except refunded/revoked which legitimately end
+    entitlement now. expires_at values are UTC ISO-8601 strings, so
+    lexicographic comparison is chronological.
+
+    When plan_resolver is given and the CAS applies, the
+    devices.plan cache is recomputed from in-transaction rows and
+    written in the SAME transaction (see _sync_plan_cache_in_txn);
+    a stale/duplicate notification (rowcount 0) touches neither the
+    subscription nor the cache.
+
+    Returns the updated row, or None when no row matched (stale or
+    duplicate — caller must not change state/entitlement)."""
+    _validate_subscription_update(fields)
+    if fields.get("last_notification_signed_date") != signed_date:
+        raise ValueError(
+            "last_notification_signed_date must equal signed_date")
+    if not fields.get("last_notification_uuid"):
+        raise ValueError("last_notification_uuid is required")
+    sets = []
+    values = []
+    for key, value in fields.items():
+        if key == "expires_at":
+            sets.append(
+                "expires_at = CASE"
+                " WHEN ? IN ('refunded', 'revoked') THEN ?"
+                " WHEN expires_at IS NULL THEN ?"
+                " WHEN ? >= expires_at THEN ?"
+                " ELSE expires_at END")
+            values.extend([fields.get("status"), value, value,
+                           value, value])
+        else:
+            sets.append(f"{key} = ?")
+            values.append(
+                (1 if value else 0) if key == "auto_renew" else value)
+    sets.append("updated_at = ?")
+    values.append(_now_iso())
+    values.extend([subscription_id, signed_date])
+    with connect() as conn:
+        cur = conn.execute(
+            f"UPDATE subscriptions SET {', '.join(sets)}"
+            " WHERE id = ?"
+            " AND (last_notification_signed_date IS NULL"
+            "      OR last_notification_signed_date < ?)",
+            values,
+        )
+        if cur.rowcount == 0:
+            return None
+        row = conn.execute(
+            "SELECT * FROM subscriptions WHERE id = ?", (subscription_id,),
+        ).fetchone()
+        if plan_resolver is not None:
+            _sync_plan_cache_in_txn(
+                conn, row["device_id"], plan_resolver)
+    return _subscription_row(row)
 
 
 # ---- characters ----
 
 def _decode_character(row: dict) -> dict:
     row["hobbies"] = json.loads(row.get("hobbies") or "[]")
+    try:
+        row["region_weights"] = json.loads(row.get("region_weights") or "{}")
+    except (ValueError, TypeError):
+        row["region_weights"] = {}
     row["topics"] = json.loads(row.get("topics") or "[]")
     try:
         photos = json.loads(row.get("photos") or "")
@@ -1060,6 +1549,18 @@ def _decode_character(row: dict) -> dict:
     if not isinstance(candid, list):
         candid = []
     seed = BY_ID.get(row.get("id") or "")
+    # English seed fields live in characters.py (not DB columns): the
+    # seed is their source of truth, attached on every read.
+    for field, value in EN_FIELDS.get(row.get("id") or "", {}).items():
+        row[field] = value
+    if seed and not row.get("interaction_personality"):
+        row["interaction_personality"] = seed.get("interaction_personality")
+    if seed:
+        for field in ("work_content", "visual_color"):
+            if not row.get(field):
+                row[field] = seed.get(field)
+        if not row.get("region_weights"):
+            row["region_weights"] = seed.get("region_weights") or {}
     if seed:
         # Rows seeded before the photos went live still carry
         # placeholders (photo_url NULL / status "pending"): prefer the
@@ -1077,8 +1578,11 @@ def _decode_character(row: dict) -> dict:
     row["photos"] = photos
     row["candid_photos"] = candid
     row["unlocked_by_default"] = bool(row.get("unlocked_by_default"))
+    seed_ai = bool((seed or {}).get("is_ai_persona"))
+    row["is_ai_persona"] = bool(row.get("is_ai_persona")) or seed_ai
     row["is_ai"] = True
-    row["ai_label"] = "AI 生成 · 虚拟人物"
+    row["ai_label"] = ("AI 数字知己" if row.get("id") == "AI01"
+                       else "AI 生成 · 虚拟人物")
     row["relationship"] = row.get("relationship") or "知己"
     return row
 
@@ -1095,6 +1599,19 @@ def get_character(character_id: str) -> dict | None:
             "SELECT * FROM characters WHERE id = ?", (character_id,)
         ).fetchone()
     return _decode_character(dict(row)) if row else None
+
+
+def update_character_interaction_personality(
+        character_id: str, text: str) -> dict | None:
+    """Admin edit of the long-term interaction constraint. Empty text
+    clears the override; _decode_character then falls back to seed."""
+    with connect() as conn:
+        cur = conn.execute(
+            "UPDATE characters SET interaction_personality = ? WHERE id = ?",
+            (text.strip() or None, character_id))
+        if cur.rowcount == 0:
+            return None
+    return get_character(character_id)
 
 
 def character_for_llm(character_id: str, device_id: str) -> dict | None:
@@ -1567,8 +2084,13 @@ MEMORY_KINDS = {
 
 MEMORY_COLUMNS = (
     "id, device_id, character_id, kind, text, importance, emotion, recall_count,"
-    " last_recalled_at, faded, created_at, updated_at"
+    " last_recalled_at, faded, disabled, created_at, updated_at"
 )
+
+# Hard cap per (device, character): beyond this, creating a memory
+# evicts the weakest existing one (faded first, then lowest
+# importance, then oldest) so storage and context cost stay bounded.
+MAX_MEMORIES_PER_CHARACTER = 300
 
 
 def normalize_importance(value) -> float:
@@ -1581,14 +2103,44 @@ def normalize_importance(value) -> float:
     return max(0.1, min(1.0, v))
 
 
-def list_memories(device_id: str, character_id: str, include_faded: bool = False) -> list[dict]:
+def list_memories(device_id: str, character_id: str, include_faded: bool = False,
+                  include_disabled: bool = False, limit: int | None = 300) -> list[dict]:
+    """Memories for one (device, character), strongest first.
+
+    User-disabled memories are excluded unless include_disabled
+    (management API / dedupe). Always LIMITed (default 300) so a
+    long-lived pair cannot make context assembly unbounded.
+    """
     q = f"SELECT {MEMORY_COLUMNS} FROM memories WHERE device_id = ? AND character_id = ?"
     if not include_faded:
         q += " AND faded = 0"
+    if not include_disabled:
+        q += " AND disabled = 0"
     q += " ORDER BY importance DESC, created_at DESC"
+    params: tuple = (device_id, character_id)
+    if limit is not None:
+        q += " LIMIT ?"
+        params = (*params, max(1, int(limit)))
     with connect() as conn:
-        rows = conn.execute(q, (device_id, character_id)).fetchall()
+        rows = conn.execute(q, params).fetchall()
     return _decrypt_rows([dict(r) for r in rows])
+
+
+def count_memories(device_id: str, character_id: str) -> int:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM memories WHERE device_id = ? AND character_id = ?",
+            (device_id, character_id)).fetchone()
+    return row[0]
+
+
+def _evict_weakest_memory(conn, device_id: str, character_id: str) -> None:
+    conn.execute(
+        "DELETE FROM memories WHERE id = ("
+        " SELECT id FROM memories WHERE device_id = ? AND character_id = ?"
+        " ORDER BY faded DESC, disabled DESC, importance ASC, created_at ASC"
+        " LIMIT 1)",
+        (device_id, character_id))
 
 
 def create_memory(
@@ -1599,6 +2151,12 @@ def create_memory(
         raise ValueError(f"unknown memory kind: {kind}")
     now = _now_iso()
     with connect() as conn:
+        count = conn.execute(
+            "SELECT COUNT(*) FROM memories WHERE device_id = ? AND character_id = ?",
+            (device_id, character_id)).fetchone()[0]
+        while count >= MAX_MEMORIES_PER_CHARACTER:
+            _evict_weakest_memory(conn, device_id, character_id)
+            count -= 1
         cur = conn.execute(
             "INSERT INTO memories (device_id, character_id, kind, text, importance,"
             " emotion, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1619,7 +2177,7 @@ def get_memory(row_id: int) -> dict | None:
 
 def update_memory(row_id: int, fields: dict) -> dict | None:
     allowed = {"kind", "text", "importance", "emotion", "recall_count",
-               "last_recalled_at", "faded"}
+               "last_recalled_at", "faded", "disabled"}
     sets = {k: v for k, v in fields.items() if k in allowed}
     if "kind" in sets and sets["kind"] not in MEMORY_KINDS:
         raise ValueError(f"unknown memory kind: {sets['kind']}")
@@ -1636,18 +2194,83 @@ def update_memory(row_id: int, fields: dict) -> dict | None:
     return get_memory(row_id)
 
 
-def touch_memories(device_id: str, character_id: str, memory_ids: list[int]) -> None:
+def touch_memories(device_id: str, character_id: str, memory_ids: list[int],
+                   cited_ids: list[int] | None = None) -> None:
+    """Register that memories were injected into a reply context.
+
+    Injection alone does NOT raise importance (that saturated every
+    injected memory to 1.0 within a few letters). When the caller
+    knows which memories the generated reply actually cited
+    (cited_ids), cited ones gain a small bump capped at 0.95 and
+    injected-but-uncited ones decay slightly, so ranking keeps
+    rotating instead of freezing on the oldest top set.
+    """
     if not memory_ids:
         return
     now = _now_iso()
+    cited = set(cited_ids or [])
     with connect() as conn:
         for mid in memory_ids:
+            if cited_ids is None:
+                bump = ""
+            elif mid in cited:
+                bump = ", importance = MIN(0.95, importance + 0.02)"
+            else:
+                bump = ", importance = MAX(0.1, importance - 0.005)"
             conn.execute(
                 "UPDATE memories SET recall_count = recall_count + 1,"
-                " last_recalled_at = ?, importance = MIN(1.0, importance + 0.05),"
+                f" last_recalled_at = ?{bump},"
                 " updated_at = ? WHERE id = ? AND device_id = ? AND character_id = ?",
                 (now, now, mid, device_id, character_id),
             )
+
+
+# ---- user memory management (scoped to the owning device) ----
+
+def get_memory_for_device(device_id: str, memory_id: int) -> dict | None:
+    """One memory only if it belongs to this device (else None, so
+    the API answers 404 without leaking other users' memory ids)."""
+    with connect() as conn:
+        row = conn.execute(
+            f"SELECT {MEMORY_COLUMNS} FROM memories WHERE id = ? AND device_id = ?",
+            (memory_id, device_id)).fetchone()
+    return _decrypt_row(dict(row)) if row else None
+
+
+def update_memory_for_device(device_id: str, memory_id: int,
+                             fields: dict) -> dict | None:
+    if get_memory_for_device(device_id, memory_id) is None:
+        return None
+    return update_memory(memory_id, fields)
+
+
+def delete_memory_for_device(device_id: str, memory_id: int) -> bool:
+    with connect() as conn:
+        cur = conn.execute(
+            "DELETE FROM memories WHERE id = ? AND device_id = ?",
+            (memory_id, device_id))
+        return cur.rowcount > 0
+
+
+def memory_disabled_all(device_id: str, character_id: str) -> bool:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT disabled_all FROM memory_settings"
+            " WHERE device_id = ? AND character_id = ?",
+            (device_id, character_id)).fetchone()
+    return bool(row and row[0])
+
+
+def set_memory_disabled_all(device_id: str, character_id: str,
+                            disabled: bool) -> bool:
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO memory_settings (device_id, character_id, disabled_all, updated_at)"
+            " VALUES (?, ?, ?, ?)"
+            " ON CONFLICT(device_id, character_id) DO UPDATE SET"
+            " disabled_all = excluded.disabled_all, updated_at = excluded.updated_at",
+            (device_id, character_id, 1 if disabled else 0, _now_iso()))
+    return disabled
 
 
 def delete_memory(row_id: int) -> bool:
@@ -1695,7 +2318,7 @@ def get_persona(device_id: str, character_id: str) -> dict:
     now = _now_iso()
     with connect() as conn:
         row = conn.execute(
-            "SELECT device_id, character_id, relationship_stage, summary, traits,"
+            "SELECT device_id, character_id, relationship_stage, summary, summary_source, traits,"
             " interaction_count, created_at, updated_at FROM persona"
             " WHERE device_id = ? AND character_id = ?",
             (device_id, character_id),
@@ -1708,7 +2331,7 @@ def get_persona(device_id: str, character_id: str) -> dict:
                 (device_id, character_id, json.dumps(DEFAULT_TRAITS, ensure_ascii=False), now, now),
             )
             row = conn.execute(
-                "SELECT device_id, character_id, relationship_stage, summary, traits,"
+                "SELECT device_id, character_id, relationship_stage, summary, summary_source, traits,"
                 " interaction_count, created_at, updated_at FROM persona"
                 " WHERE device_id = ? AND character_id = ?",
                 (device_id, character_id),
@@ -1718,7 +2341,7 @@ def get_persona(device_id: str, character_id: str) -> dict:
 
 def update_persona(device_id: str, character_id: str, fields: dict) -> dict:
     get_persona(device_id, character_id)
-    allowed = {"relationship_stage", "summary", "traits", "interaction_count"}
+    allowed = {"relationship_stage", "summary", "summary_source", "traits", "interaction_count"}
     sets = {k: v for k, v in fields.items() if k in allowed}
     if not sets:
         return get_persona(device_id, character_id)
@@ -1763,7 +2386,7 @@ def set_consolidation_last_run(device_id: str, character_id: str, when: str) -> 
 
 def events_since(device_id: str, character_id: str, since: str | None) -> dict:
     """Recent letters for consolidation (decrypted in memory only,
-    first 120 chars each). Never returned by any API."""
+    excerpted per language). Never returned by any API."""
     since = since or "0000-00-00 00:00:00"
     with connect() as conn:
         letters = [
@@ -1775,7 +2398,10 @@ def events_since(device_id: str, character_id: str, since: str | None) -> dict:
         ]
     letters = _decrypt_rows(letters)
     for r in letters:
-        r["text"] = (r["text"] or "")[:120]
+        # Excerpt long enough to carry facts: English needs ~3x the
+        # characters of Chinese for the same content.
+        cap = 600 if detect_language(r["text"]) == LANG_EN else 300
+        r["text"] = (r["text"] or "")[:cap]
     return {"letters": letters}
 
 
@@ -1901,7 +2527,8 @@ def evaluate_unlocks(device_id: str, grant: bool = True) -> list[str]:
     """Grant unlock rows for newly entitled characters (in UNLOCK_ORDER).
     Entitlement = points unlocks + referral unlocks. Only 7 unlock
     slots exist today (2 points + 5 referral), so entitlement reaches
-    at most P12; P13–P20 stay locked until more unlock paths are added.
+    at most the first 7 of UNLOCK_ORDER; the rest stay locked until
+    more unlock paths are added (or a store subscription grants them).
     The function returns the entitled character ids and grants rows
     for any that are seeded (all 20 are seeded now)."""
     entitled_n = points_unlocks(points_balance(device_id)) + referral_unlocks(referral_count(device_id))
@@ -1927,8 +2554,8 @@ def evaluate_unlocks(device_id: str, grant: bool = True) -> list[str]:
 
 def unlocked_character_ids(device_id: str) -> list[str]:
     """Characters this device may choose: the default-unlocked set
-    (`unlocked_by_default`, P01–P05) + granted unlocks. Locked
-    characters (P06–P20 unless granted) are NEVER in this list just
+    (`unlocked_by_default`, 6 regional reps + Ari) + granted unlocks. Locked
+    characters (UNLOCK_ORDER unless granted) are NEVER in this list just
     because they are seeded — CHARACTERS is the full catalogue, not
     the default pool."""
     ids = [c["id"] for c in CHARACTERS if c.get("unlocked_by_default")]
@@ -2277,6 +2904,15 @@ def merge_device_data(source_device_id: str, target_device_id: str,
             (target_device_id, source_device_id),
         )
         conn.execute("DELETE FROM unlocks WHERE device_id = ?", (source_device_id,))
+
+        # Subscriptions: a purchase verified while anonymous follows
+        # the account. Identity columns are globally unique, so a
+        # plain reassign cannot collide.
+        conn.execute(
+            "UPDATE subscriptions SET device_id = ?, updated_at = ?"
+            " WHERE device_id = ?",
+            (target_device_id, now, source_device_id),
+        )
 
         # Referrals: the source's invites now come from the target; a
         # referred device already recorded under the target keeps its row.

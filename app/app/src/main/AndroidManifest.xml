@@ -14,6 +14,9 @@
          system download provider; no extra permission is requested here —
          the app already asks POST_NOTIFICATIONS at launch for reminders. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- Google Play Billing (subscriptions); also merged by the
+         billing library, declared here so the requirement is visible. -->
+    <uses-permission android:name="com.android.vending.BILLING" />
 
     <application
         android:name=".PenpalApp"

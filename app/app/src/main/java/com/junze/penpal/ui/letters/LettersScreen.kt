@@ -1,6 +1,8 @@
 package com.junze.penpal.ui.letters
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -16,7 +18,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -24,10 +25,10 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -71,6 +72,9 @@ import com.junze.penpal.data.prefs.SettingsStore
 import com.junze.penpal.data.repository.MAX_LETTER_CHARS
 import com.junze.penpal.data.repository.PenpalRepository
 import com.junze.penpal.ui.components.EmptyBox
+import com.junze.penpal.ui.components.PaperCard
+import com.junze.penpal.ui.components.PaperSectionTitle
+import com.junze.penpal.ui.components.PostmarkLabel
 import com.junze.penpal.ui.components.Notice
 import com.junze.penpal.ui.components.SessionExpiredException
 import com.junze.penpal.ui.components.expectedReplyText
@@ -78,6 +82,8 @@ import com.junze.penpal.ui.components.formatDateTimeShanghai
 import com.junze.penpal.ui.components.noticeAndCrisisResources
 import com.junze.penpal.ui.components.userNotice
 import com.junze.penpal.ui.home.letterReadLine
+import com.junze.penpal.ui.theme.LetterBodyStyle
+import com.junze.penpal.ui.theme.PenpalSpacing
 import java.util.Locale
 import retrofit2.HttpException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -191,19 +197,21 @@ class CharactersViewModel(
     }
 }
 
-// ---------- Locked characters (P06–P20) ----------
+// ---------- Locked characters (15 of the 21) ----------
 
 /**
  * Unlock order for locked characters, matching the backend
  * (backend/app/characters.py UNLOCK_ORDER, database.evaluate_unlocks).
  * Entitlement = points unlocks (100 -> 1, 300 -> another 1) +
  * referral unlocks (1 / 10 / 30 / 40 / 50 referrals -> 1..5), so at
- * most 7 characters can ever be earned: P06–P12. P13–P20 have no
- * unlock path yet and are always "coming soon" — never invent one.
+ * most 7 characters can ever be earned: US02–UK03 (the first 7
+ * below). CA02–HK01 have no unlock path yet and are always "coming
+ * soon" — never invent one. The other 6 (US01, UK01, CA01, AU01,
+ * SG01, AI01) are unlocked by default and never appear here.
  */
 val UNLOCK_ORDER = listOf(
-    "P06", "P07", "P08", "P09", "P10", "P11", "P12", "P13",
-    "P14", "P15", "P16", "P17", "P18", "P19", "P20"
+    "US02", "US03", "US04", "US05", "US06", "UK02", "UK03", "CA02",
+    "CA03", "AU02", "AU03", "SG02", "TW01", "TW02", "HK01"
 )
 
 /** How many locked characters an unlock path can ever grant (2 points + 5 referral). */
@@ -224,11 +232,11 @@ data class UnlockHint(val kind: UnlockHintKind, val remaining: Int = 0)
 
 /**
  * The unlock copy for one locked character, from GET /unlocks data.
- * - Next in line (P06–P12, first not yet entitled): progress on the
+ * - Next in line (US02–UK03, first not yet entitled): progress on the
  *   nearer of the two paths that would grant the next unlock — the
  *   smaller remaining count wins, ties go to points.
  * - Further back in the queue: how many pen pals are still ahead.
- * - P13–P20, or no unlocks data at all: static "coming soon".
+ * - CA02–HK01, or no unlocks data at all: static "coming soon".
  * Never called for unlocked characters; an id outside the unlock
  * order also falls back to "coming soon".
  */
@@ -267,14 +275,34 @@ fun unlockHintFor(characterId: String, unlocks: UnlocksDto?): UnlockHint {
 }
 
 /**
- * Dating-page order: P01–P20 by id, unlocked and locked together.
+ * Archive order of the 21 characters, matching the backend seed
+ * (characters.py CHARACTERS). Ids do not sort into this order
+ * alphabetically (AI01 would come first), so the order is explicit;
+ * Ari (AI01) is last. Unknown ids sort after the known cast, by id.
+ */
+val CHARACTER_ARCHIVE_ORDER = listOf(
+    "US01", "US02", "US03", "US04", "US05", "US06",
+    "UK01", "UK02", "UK03", "CA01", "CA02", "CA03",
+    "AU01", "AU02", "AU03", "SG01", "SG02",
+    "TW01", "TW02", "HK01", "AI01"
+)
+
+/**
+ * Dating-page order: archive order, unlocked and locked together.
  * The order never reshuffles as characters unlock, so a person is
- * always found by number; the locked state is shown on the card
- * instead of moving people around. (The backend already returns
- * ORDER BY id; this only guards the cached Room order.)
+ * always found in the same place; the locked state is shown on the
+ * card instead of moving people around. (The backend list endpoint
+ * already returns archive order, or region-weighted order with
+ * ?region=XX; this only guards the cached Room order.)
  */
 fun sortCharactersForDating(characters: List<CharacterDto>): List<CharacterDto> =
-    characters.sortedBy { it.id }
+    characters.sortedWith(
+        compareBy(
+            { CHARACTER_ARCHIVE_ORDER.indexOf(it.id).takeIf { i -> i >= 0 }
+                ?: CHARACTER_ARCHIVE_ORDER.size },
+            { it.id }
+        )
+    )
 
 /** The write entry is open only for an unlocked character AND a
  * registered (email) account — either gate alone keeps it shut. */
@@ -305,7 +333,7 @@ fun CharactersScreen(
     val charactersErrorSessionExpired by viewModel.charactersErrorSessionExpired.collectAsState()
     val unlocks by viewModel.unlocks.collectAsState()
 
-    // All 20 characters in P01–P20 order, locked ones included:
+    // All 21 characters in archive order, locked ones included:
     // locked cards are greyed out with a lock mark + unlock copy, and
     // still open the full detail page (the write entry there is shut).
     val sorted = sortCharactersForDating(characters)
@@ -317,14 +345,14 @@ fun CharactersScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(horizontal = PenpalSpacing.page),
+            verticalArrangement = Arrangement.spacedBy(PenpalSpacing.item)
         ) {
             item { Spacer(modifier = Modifier.height(4.dp)) }
             item {
                 Text(
                     text = stringResource(R.string.characters_intro),
-                    style = MaterialTheme.typography.bodyMedium,
+                    style = MaterialTheme.typography.bodyLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
@@ -347,12 +375,10 @@ fun CharactersScreen(
             val error = charactersError
             if (error != null) {
                 item {
-                    Card(
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.surface
-                        )
+                    PaperCard(
+                        containerColor = MaterialTheme.colorScheme.surface
                     ) {
-                        Column(modifier = Modifier.padding(16.dp)) {
+                        Column(modifier = Modifier.padding(PenpalSpacing.card)) {
                             Text(
                                 text = stringResource(error.resId, *error.args.toTypedArray()),
                                 style = MaterialTheme.typography.bodyLarge
@@ -412,12 +438,39 @@ fun CharactersScreen(
 fun displayGender(gender: String?): String? = when (gender?.trim()?.lowercase()) {
     "male", "男" -> if (Locale.getDefault().language == Locale.ENGLISH.language) "Male" else "男"
     "female", "女" -> if (Locale.getDefault().language == Locale.ENGLISH.language) "Female" else "女"
+    // Ari (the AI persona) has gender "none": show nothing, never "none".
+    "none", "ai", "无", "" -> null
     else -> gender?.takeIf { it.isNotBlank() }
+}
+
+/** Ari (AI01), the explicitly-AI confidant, vs the fictional humans. */
+val CharacterDto.isAiPersonaCharacter: Boolean
+    get() = isAiPersona == true
+
+/** Blue-grey that sets Ari's card apart from the fictional-human cards. */
+val AiPersonaBlueGrey = androidx.compose.ui.graphics.Color(0xFF607D9B)
+
+/** "AI 知己" badge shown on Ari's card and detail page. */
+@Composable
+fun AiPersonaBadge(modifier: Modifier = Modifier) {
+    Text(
+        text = stringResource(R.string.character_ai_persona_badge),
+        style = MaterialTheme.typography.labelSmall,
+        color = AiPersonaBlueGrey,
+        modifier = modifier
+            .clip(RoundedCornerShape(50))
+            .background(AiPersonaBlueGrey.copy(alpha = 0.14f))
+            .border(
+                BorderStroke(1.dp, AiPersonaBlueGrey),
+                RoundedCornerShape(50)
+            )
+            .padding(horizontal = 8.dp, vertical = 2.dp)
+    )
 }
 
 /**
  * The backend returns photo paths RELATIVE to the server root
- * ("/static/photos/P01/avatar.jpg"). Resolve them against the app's
+ * ("/static/photos/US01/avatar.jpg"). Resolve them against the app's
  * fixed base URL for Coil; absolute HTTPS URLs pass through unchanged.
  * Null / blank / unrecognised values stay null — the caller then
  * shows the initial-letter placeholder, never a broken image.
@@ -435,12 +488,22 @@ fun resolvePhotoUrl(url: String?): String? {
 }
 
 /**
- * The 3 life-photo slots for a character. Real photos (is_placeholder
+ * The life-photo slots for a character (3 for the fictional humans,
+ * 1 abstract-avatar slot for Ari). Real photos (is_placeholder
  * false, photo_url set) are shown as images; slots without a real URL
  * stay labelled placeholders — never presented as a real photo.
  */
 fun CharacterDto.photoSlots(): List<CharacterPhotoDto> {
-    val real = (photos ?: emptyList()).take(3)
+    val all = photos ?: emptyList()
+    // Ari has one abstract avatar slot, not 3 life photos; likewise a
+    // payload with a single photo renders as one image — never pad
+    // with empty carousel slots / indicators.
+    if (isAiPersonaCharacter || all.size == 1) {
+        return all.take(1).ifEmpty {
+            listOf(CharacterPhotoDto(photoUrl = null, isPlaceholder = true, label = null))
+        }
+    }
+    val real = all.take(3)
     return real + List(3 - real.size) {
         // Label is null: the UI falls back to stringResource(character_ai_label),
         // so the placeholder text follows the app language.
@@ -457,12 +520,18 @@ fun CharacterDto.photoSlots(): List<CharacterPhotoDto> {
 fun CharacterAvatar(character: CharacterDto, size: androidx.compose.ui.unit.Dp) {
     val url = resolvePhotoUrl(character.photoUrl)
     var loadFailed by remember(url) { mutableStateOf(false) }
+    // Postage-stamp portrait: nearly square, hairline border, like a
+    // photo pasted onto a postcard.
     if (url == null || loadFailed) {
         Box(
             modifier = Modifier
                 .size(size)
-                .clip(CircleShape)
-                .background(MaterialTheme.colorScheme.primaryContainer),
+                .clip(RoundedCornerShape(3.dp))
+                .background(MaterialTheme.colorScheme.primaryContainer)
+                .border(
+                    BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    RoundedCornerShape(3.dp)
+                ),
             contentAlignment = Alignment.Center
         ) {
             Text(
@@ -481,7 +550,11 @@ fun CharacterAvatar(character: CharacterDto, size: androidx.compose.ui.unit.Dp) 
             contentScale = ContentScale.Crop,
             modifier = Modifier
                 .size(size)
-                .clip(CircleShape),
+                .clip(RoundedCornerShape(3.dp))
+                .border(
+                    BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    RoundedCornerShape(3.dp)
+                ),
             onError = { loadFailed = true }
         )
     }
@@ -497,40 +570,61 @@ fun CharacterCard(
     unlockHint: UnlockHint? = null
 ) {
     val locked = unlockHint != null
-    Card(
+    PaperCard(
         modifier = Modifier
             .fillMaxWidth()
             .then(if (locked) Modifier.alpha(0.72f) else Modifier)
+            // Ari's card carries a blue-grey border, distinct from the
+            // fictional-human cards.
+            .then(
+                if (character.isAiPersonaCharacter) {
+                    Modifier.border(
+                        BorderStroke(1.5.dp, AiPersonaBlueGrey),
+                        MaterialTheme.shapes.medium
+                    )
+                } else {
+                    Modifier
+                }
+            )
             .clickable(onClick = onClick),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceVariant
-        )
+        containerColor = MaterialTheme.colorScheme.surfaceVariant
     ) {
         Row(
-            modifier = Modifier.padding(16.dp),
+            modifier = Modifier.padding(PenpalSpacing.card),
             horizontalArrangement = Arrangement.spacedBy(16.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 CharacterAvatar(character = character, size = 64.dp)
                 Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = stringResource(R.string.character_ai_label),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    textAlign = TextAlign.Center
+                PostmarkLabel(
+                    text = stringResource(
+                        if (character.isAiPersonaCharacter) {
+                            R.string.character_ai_persona_label
+                        } else {
+                            R.string.character_ai_label
+                        }
+                    )
                 )
             }
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = character.name,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = if (locked) {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    } else {
-                        MaterialTheme.colorScheme.onSurface
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = character.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = if (locked) {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        }
+                    )
+                    if (character.isAiPersonaCharacter) {
+                        AiPersonaBadge()
                     }
-                )
+                }
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
                     text = listOfNotNull(
@@ -659,17 +753,15 @@ fun CharacterDetailScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(horizontal = PenpalSpacing.page),
+            verticalArrangement = Arrangement.spacedBy(PenpalSpacing.item)
         ) {
             item { Spacer(modifier = Modifier.height(4.dp)) }
             item {
-                Card(
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surface
-                    )
+                PaperCard(
+                    containerColor = MaterialTheme.colorScheme.surface
                 ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
+                    Column(modifier = Modifier.padding(PenpalSpacing.card)) {
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(16.dp),
                             verticalAlignment = Alignment.CenterVertically
@@ -677,18 +769,29 @@ fun CharacterDetailScreen(
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 CharacterAvatar(character = current, size = 96.dp)
                                 Spacer(modifier = Modifier.height(4.dp))
-                                Text(
-                                    text = stringResource(R.string.character_ai_label),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    textAlign = TextAlign.Center
+                                PostmarkLabel(
+                                    text = stringResource(
+                                        if (current.isAiPersonaCharacter) {
+                                            R.string.character_ai_persona_label
+                                        } else {
+                                            R.string.character_ai_label
+                                        }
+                                    )
                                 )
                             }
                             Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = current.name,
-                                    style = MaterialTheme.typography.titleLarge
-                                )
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = current.name,
+                                        style = MaterialTheme.typography.titleLarge
+                                    )
+                                    if (current.isAiPersonaCharacter) {
+                                        AiPersonaBadge()
+                                    }
+                                }
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
                                     text = listOfNotNull(
@@ -702,7 +805,13 @@ fun CharacterDetailScreen(
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
                                     text = "${stringResource(R.string.character_relationship)} · " +
-                                        stringResource(R.string.character_ai_label),
+                                        stringResource(
+                                            if (current.isAiPersonaCharacter) {
+                                                R.string.character_ai_persona_label
+                                            } else {
+                                                R.string.character_ai_label
+                                            }
+                                        ),
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.primary
                                 )
@@ -759,24 +868,19 @@ fun CharacterDetailScreen(
             }
             // ---- 3 life photos (real image when the backend has one, else placeholder) ----
             item {
-                Text(
-                    text = stringResource(R.string.character_life_photos),
-                    style = MaterialTheme.typography.titleLarge
-                )
+                PaperSectionTitle(text = stringResource(R.string.character_life_photos))
             }
             items(current.photoSlots()) { photo ->
                 val photoUrl = resolvePhotoUrl(photo.photoUrl)
                 var photoFailed by remember(photoUrl) { mutableStateOf(false) }
                 val showReal = photoUrl != null && photo.isPlaceholder != true && !photoFailed
-                Card(
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceVariant
-                    )
+                PaperCard(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(16.dp),
+                            .padding(PenpalSpacing.card),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         if (showReal) {
@@ -791,7 +895,7 @@ fun CharacterDetailScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .aspectRatio(3f / 4f)
-                                    .clip(RoundedCornerShape(8.dp)),
+                                    .clip(RoundedCornerShape(3.dp)),
                                 onError = { photoFailed = true }
                             )
                             Spacer(modifier = Modifier.height(8.dp))
@@ -877,9 +981,8 @@ fun CharacterDetailScreen(
                 }
             }
             item {
-                Text(
-                    text = stringResource(R.string.character_thread_count, thread.size),
-                    style = MaterialTheme.typography.titleLarge
+                PaperSectionTitle(
+                    text = stringResource(R.string.character_thread_count, thread.size)
                 )
             }
             if (thread.isEmpty()) {
@@ -900,19 +1003,17 @@ fun CharacterDetailScreen(
 
 @Composable
 fun LetterRow(letter: LetterDto, onClick: () -> Unit) {
-    Card(
+    PaperCard(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick),
-        colors = CardDefaults.cardColors(
-            containerColor = if (letter.direction == "ai") {
+        containerColor = if (letter.direction == "ai") {
                 MaterialTheme.colorScheme.surface
             } else {
                 MaterialTheme.colorScheme.surfaceVariant
             }
-        )
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
+        Column(modifier = Modifier.padding(PenpalSpacing.card)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
@@ -927,17 +1028,13 @@ fun LetterRow(letter: LetterDto, onClick: () -> Unit) {
                     color = MaterialTheme.colorScheme.primary
                 )
                 if (letter.direction == "ai" && letter.aiGenerated == true) {
-                    Text(
-                        text = stringResource(R.string.letter_ai_label),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    PostmarkLabel(text = stringResource(R.string.letter_ai_label))
                 }
             }
             Spacer(modifier = Modifier.height(4.dp))
             Text(
                 text = letter.text.take(120) + if (letter.text.length > 120) "…" else "",
-                style = MaterialTheme.typography.bodyMedium
+                style = MaterialTheme.typography.bodyLarge
             )
             Spacer(modifier = Modifier.height(8.dp))
             letter.deliveryStageText?.takeIf { it.isNotBlank() }?.let { stage ->
@@ -1120,7 +1217,7 @@ fun WriteLetterScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(padding)
-                    .padding(16.dp),
+                    .padding(PenpalSpacing.card),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
@@ -1145,18 +1242,29 @@ fun WriteLetterScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(horizontal = PenpalSpacing.page, vertical = PenpalSpacing.item),
+            verticalArrangement = Arrangement.spacedBy(PenpalSpacing.item)
         ) {
             Text(
                 text = stringResource(R.string.letter_write_intro),
-                style = MaterialTheme.typography.bodyMedium,
+                style = MaterialTheme.typography.bodyLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            // Manuscript paper: fresh-sheet surface, hairline border,
+            // serif letter type with roomy leading — writing and
+            // reading share one sheet (see LetterBodyStyle).
             OutlinedTextField(
                 value = text,
                 onValueChange = { if (it.length <= MAX_LETTER_CHARS) text = it },
                 label = { Text(text = stringResource(R.string.letter_hint)) },
+                textStyle = LetterBodyStyle,
+                shape = MaterialTheme.shapes.medium,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = MaterialTheme.colorScheme.surface,
+                    unfocusedContainerColor = MaterialTheme.colorScheme.surface,
+                    focusedBorderColor = MaterialTheme.colorScheme.primary,
+                    unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant
+                ),
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
@@ -1338,16 +1446,14 @@ fun LetterDetailScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .padding(16.dp)
+                .padding(horizontal = PenpalSpacing.page, vertical = PenpalSpacing.item)
                 .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(PenpalSpacing.item)
         ) {
-            Card(
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surface
-                )
+            PaperCard(
+                containerColor = MaterialTheme.colorScheme.surface
             ) {
-                Column(modifier = Modifier.padding(16.dp)) {
+                Column(modifier = Modifier.padding(PenpalSpacing.card)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween
@@ -1358,19 +1464,29 @@ fun LetterDetailScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         if (current.direction == "ai") {
-                            Text(
-                                text = stringResource(R.string.letter_ai_label),
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.primary,
-                                fontWeight = FontWeight.Medium
-                            )
+                            PostmarkLabel(text = stringResource(R.string.letter_ai_label))
                         }
                     }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = current.text,
-                        style = MaterialTheme.typography.bodyLarge
+                    Spacer(modifier = Modifier.height(PenpalSpacing.item))
+                    HorizontalDivider(
+                        color = MaterialTheme.colorScheme.outlineVariant
                     )
+                    Spacer(modifier = Modifier.height(PenpalSpacing.item))
+                    // Letter-paper typesetting: one Text per paragraph,
+                    // serif with roomy leading and a first-line indent
+                    // (LetterBodyStyle), paragraph gap between blocks.
+                    current.text.split("\n").map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                        .forEachIndexed { index, paragraph ->
+                            if (index > 0) {
+                                Spacer(modifier = Modifier.height(PenpalSpacing.tight))
+                            }
+                            Text(
+                                text = paragraph,
+                                style = LetterBodyStyle,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
                     current.deliveryStageText?.takeIf { it.isNotBlank() }?.let { stage ->
                         Spacer(modifier = Modifier.height(12.dp))
                         Text(

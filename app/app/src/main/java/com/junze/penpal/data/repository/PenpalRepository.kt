@@ -12,10 +12,16 @@ import com.junze.penpal.data.api.DailyLoginResponse
 import com.junze.penpal.data.api.CharacterPhotoDto
 import com.junze.penpal.data.api.DeviceAuthRequest
 import com.junze.penpal.data.api.EmailRequest
+import com.junze.penpal.data.api.EntitlementDto
 import com.junze.penpal.data.api.GenericOkResponse
+import com.junze.penpal.data.api.GoogleVerifyRequest
 import com.junze.penpal.data.api.LetterDto
 import com.junze.penpal.data.api.LoginEmailRequest
 import com.junze.penpal.data.api.MembershipStatusDto
+import com.junze.penpal.data.api.DeleteMemoryResponse
+import com.junze.penpal.data.api.MemoryListResponse
+import com.junze.penpal.data.api.MemorySettingsRequest
+import com.junze.penpal.data.api.MemorySettingsResponse
 import com.junze.penpal.data.api.MessageDto
 import com.junze.penpal.data.api.PointsDto
 import com.junze.penpal.data.api.PrivacyDto
@@ -448,6 +454,48 @@ class PenpalRepository(
 
     suspend fun getUnlocks(): Result<UnlocksDto> =
         withAuth { api, header -> api.getUnlocks(header) }
+
+    // ---------- Google Play Billing ----------
+
+    /** Forward a Play purchase token for server-side verification.
+     * The entitlement in the response — never the local purchase
+     * state — decides what the account may do. */
+    suspend fun verifyGooglePurchase(
+        productId: String,
+        purchaseToken: String
+    ): Result<EntitlementDto> =
+        withAuth { api, header ->
+            api.verifyGooglePurchase(header, GoogleVerifyRequest(purchaseToken, productId))
+        }
+
+    /** Current subscription entitlement (Me page tier + subscription
+     * page). Failure leaves the caller showing the last known /
+     * membership-status tier — never an invented paid tier. */
+    suspend fun getEntitlement(): Result<EntitlementDto> =
+        withAuth { api, header -> api.getEntitlement(header) }
+
+    // ---------- Memory management (B4) ----------
+
+    /** Memories one pen pal holds about the user + stop-all switch
+     * (GET /api/v1/memories?character_id=...). Server truth only:
+     * memories are never cached locally. */
+    suspend fun getMemories(characterId: String): Result<MemoryListResponse> =
+        withAuth { api, header -> api.getMemories(header, characterId) }
+
+    /** Delete one memory (DELETE /api/v1/memories/{id}). */
+    suspend fun deleteMemory(memoryId: Int): Result<DeleteMemoryResponse> =
+        withAuth { api, header -> api.deleteMemory(header, memoryId) }
+
+    /** Stop / resume all memory use for one character
+     * (PUT /api/v1/memories/settings). While stopped, nothing is
+     * injected into replies and no new memories are distilled. */
+    suspend fun setMemoryDisabledAll(
+        characterId: String,
+        disabledAll: Boolean
+    ): Result<MemorySettingsResponse> =
+        withAuth { api, header ->
+            api.putMemorySettings(header, MemorySettingsRequest(characterId, disabledAll))
+        }
 
     suspend fun getMessages(): Result<List<MessageDto>> =
         withAuth { api, header -> api.getMessages(header) }

@@ -1,7 +1,7 @@
 """笔友 (Penpal) backend — FastAPI + SQLite. M0, backend only.
 
 Slow letters with virtual pen pals (知己 confidants, never lovers):
-a user writes a text-only letter (max 2000 chars) to one of P01–P05;
+a user writes a text-only letter (max 2000 chars) to a character;
 the character replies once, on a schedule — first letter same day,
 then free every 3 days / member+premium daily. One outstanding letter
 per character (turn-taking); daily send cap per user per day (free/
@@ -16,8 +16,10 @@ The birth date is encrypted at rest and never returned — APIs only
 ever expose an `is_adult` flag. Anonymous device auth with neither
 age nor birth date creates a read-only browsing device (age NULL);
 the 18+ gate applies at email registration. Already-registered
-accounts are never re-gated. Phase 1 is FREE: everyone is on the
-free tier, no payment is taken; tier checks are enforced anyway.
+accounts are never re-gated. Paid tiers come only from
+store-verified subscriptions (Google Play / App Store, see
+app/billing.py); without one a device is on the free tier. Prices
+live in the stores, never on this server.
 
 Crisis protocol (see crisis.py): a user letter with explicit
 self-harm / suicidal expression is expedited to a same-day reply,
@@ -54,17 +56,18 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 
-from . import admin, crisis, database, email_auth, evolution, scheduler
+from . import admin, billing, crisis, database, email_auth, evolution, scheduler
 from .auth import get_current_device, issue_token, verify_token
-from .characters import BY_ID, PHOTO_FILES, public_character
-from .content_filter import validate_user_letter
+from .characters import BY_ID, CHARACTERS, PHOTO_FILES, public_character
+from .content_filter import contains_banned, validate_user_letter
+from .lang import detect_language
 from .errors import (
     ApiError,
     http_exception_handler,
     validation_exception_handler,
 )
 from .llm import list_llm_providers
-from .membership import PHASE1_FREE, delivery_stage, expected_reply_at, reply_due_date, tier_for
+from .membership import delivery_stage, expected_reply_at, reply_due_date, tier_for
 from .replies import deliver_crisis_reply, process_due_replies
 
 logger = logging.getLogger(__name__)
@@ -96,6 +99,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.include_router(admin.router)
+app.include_router(billing.router)
 
 
 @app.get("/", include_in_schema=False)
@@ -113,7 +117,7 @@ def admin_page():
 
 # Photos live in the image at backend/app/static/photos/<PID>/<file>.jpg
 # — NOT in the /app/data volume (a volume mount would hide/erase them).
-# URLs are relative (/static/photos/P01/avatar.jpg); the app prepends
+# URLs are relative (/static/photos/<id>/avatar.jpg); the app prepends
 # its built-in base URL. Filenames are immutable per release, so a
 # 1-day public cache is safe; unknown ids / filenames 404.
 PHOTOS_DIR = Path(__file__).resolve().parent / "static" / "photos"
@@ -152,6 +156,18 @@ class LetterIn(BaseModel):
     # No max_length here: the 2000-char limit is enforced by
     # validate_user_letter so it returns 400 (not Pydantic's 422).
     text: str = Field(..., min_length=1)
+
+
+class MemoryPatchIn(BaseModel):
+    text: str | None = Field(None, max_length=1000)
+    kind: str | None = None
+    importance: float | None = Field(None, ge=0.0, le=1.0)
+    disabled: bool | None = None
+
+
+class MemorySettingsIn(BaseModel):
+    character_id: str
+    disabled_all: bool
 
 
 class ProcessDueIn(BaseModel):
@@ -234,8 +250,14 @@ class ResetPasswordIn(BaseModel):
 # ---------- helpers ----------
 
 def _device_plan(device_id: str) -> tuple[dict, dict]:
+    """Device + its entitled tier. The tier comes from the
+    subscriptions table (billing.current_tier) — devices.plan is
+    only a cache and is never trusted here, so a stale or tampered
+    cache value grants nothing."""
     device = database.get_device(device_id)
-    plan = device["plan"] if device else "free"
+    plan = billing.current_tier(device_id)
+    if device is not None:
+        device = {**device, "plan": plan}
     return device, tier_for(plan)
 
 
@@ -309,7 +331,10 @@ def health():
         "status": "ok",
         "version": app.version,
         "port": 7000,
-        "phase1_free": PHASE1_FREE,
+        "billing": {
+            "google_configured": billing.google_configured(),
+            "apple_configured": billing.apple_configured(),
+        },
         "providers_configured": providers,
         "reply_scheduler": scheduler.scheduler_status(),
     }
@@ -406,7 +431,7 @@ def auth_device(body: DeviceAuthIn):
     return {
         "token": issue_token(device["device_id"]),
         "device_id": device["device_id"],
-        "plan": device["plan"],
+        "plan": billing.current_tier(device["device_id"]),
         "minor_mode": bool(device["minor_mode"]),
         "age": device["age"],
         # What the stored row actually carries (a pre-existing device
@@ -522,14 +547,13 @@ def _validate_display_name(value: object) -> str:
 
 
 def _public_profile(device_id: str) -> dict:
-    device = database.get_device(device_id)
     user = database.get_user_by_device(device_id)
     return {
         "device_id": device_id,
         "email": user["email"] if user else None,
         "display_name": user["display_name"] if user else None,
         "email_verified": bool(user["email_verified"]) if user else False,
-        "plan": device["plan"] if device else "free",
+        "plan": billing.current_tier(device_id),
     }
 
 
@@ -589,7 +613,7 @@ def auth_register(body: RegisterIn):
         "email": email,
         "email_verified": False,
         "display_name": display_name,
-        "plan": device["plan"],
+        "plan": billing.current_tier(device_id),
         "minor_mode": bool(device["minor_mode"]),
         "age": device["age"],
         # The birth date itself is never returned — at most the
@@ -638,14 +662,13 @@ def auth_login_email(body: LoginEmailIn, request: Request):
             raise ApiError(409, "device_already_bound", "该设备已绑定其他邮箱账号")
         migrated = database.merge_device_data(linked, device_id, retire_source=True)
     database.award_point(device_id, "login")
-    device = database.get_device(device_id)
     return {
         "token": issue_token(device_id),
         "device_id": device_id,
         "email": email,
         "email_verified": bool(user["email_verified"]),
         "display_name": user.get("display_name"),
-        "plan": device["plan"] if device else "free",
+        "plan": billing.current_tier(device_id),
         "migrated": migrated,
     }
 
@@ -849,21 +872,35 @@ def privacy_page():
 # ---------- characters ----------
 
 @app.get("/api/v1/characters")
-def list_characters(device_id: str = Depends(get_current_device)):
+def list_characters(region: str | None = None, lang: str | None = None,
+                    device_id: str = Depends(get_current_device)):
+    """Global roster (21); region only reorders: pinned (weight 2)
+    first, secondary (1) next, dossier order otherwise, Ari (AI01)
+    always last so its AI identity is unmistakable. Nobody hidden."""
     unlocked = set(database.unlocked_character_ids(device_id))
+    chars = database.list_characters()
+    order = {c["id"]: i for i, c in enumerate(CHARACTERS)}
+    def sort_key(c):
+        weight = 0
+        if region:
+            weight = (c.get("region_weights") or {}).get(region.upper(), 0)
+        return (1 if c["id"] == "AI01" else 0, -weight,
+                order.get(c["id"], 999))
+    chars.sort(key=sort_key)
     return [
-        {**public_character(c), "unlocked": c["id"] in unlocked}
-        for c in database.list_characters()
+        {**public_character(c, lang=lang), "unlocked": c["id"] in unlocked}
+        for c in chars
     ]
 
 
 @app.get("/api/v1/characters/{character_id}")
-def get_character(character_id: str, device_id: str = Depends(get_current_device)):
+def get_character(character_id: str, lang: str | None = None,
+                  device_id: str = Depends(get_current_device)):
     char = database.get_character(character_id)
     if not char:
         raise ApiError(404, "character_not_found", "character not found")
     unlocked = character_id in database.unlocked_character_ids(device_id)
-    return {**public_character(char), "unlocked": unlocked}
+    return {**public_character(char, lang=lang), "unlocked": unlocked}
 
 
 # ---------- letters ----------
@@ -876,7 +913,8 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
     # carries crisis_resources so help information reaches the user.
     is_crisis = crisis.detect_crisis(body.text)
     crisis_extra = (
-        {"crisis_resources": crisis.crisis_resources()} if is_crisis else None
+        {"crisis_resources": crisis.crisis_resources(
+            language=detect_language(body.text))} if is_crisis else None
     )
     # Sending needs an email-registered account: anonymous browsing is
     # read-only. Registered-but-unverified accounts CAN send (only
@@ -957,7 +995,8 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
         letter = database.get_letter(device_id, letter["id"]) or letter
     result = _public_letter(letter, device["plan"])
     if is_crisis:
-        result["crisis_resources"] = crisis.crisis_resources()
+        result["crisis_resources"] = crisis.crisis_resources(
+            language=detect_language(body.text))
     return result
 
 
@@ -1038,6 +1077,95 @@ def process_due(body: ProcessDueIn | None = None, device_id: str = Depends(get_c
     except ValueError as e:
         raise ApiError(400, "invalid_date", "date must be YYYY-MM-DD") from e
     return process_due_replies(device_id, day)
+
+
+# ---------- memory management (user's own memories only) ----------
+#
+# Ari promises users they can view / edit / stop memories; these
+# endpoints are that promise. Every operation is scoped to the
+# authenticated device: another device's memory id answers 404,
+# exactly like a nonexistent one.
+
+def _public_memory(m: dict) -> dict:
+    return {
+        "id": m["id"],
+        "character_id": m["character_id"],
+        "kind": m["kind"],
+        "text": m["text"],
+        "importance": m["importance"],
+        "emotion": m.get("emotion"),
+        "recall_count": m.get("recall_count", 0),
+        "faded": bool(m.get("faded")),
+        "disabled": bool(m.get("disabled")),
+        "created_at": m.get("created_at"),
+        "updated_at": m.get("updated_at"),
+    }
+
+
+@app.get("/api/v1/memories")
+def list_memories(character_id: str, limit: int = 300,
+                  device_id: str = Depends(get_current_device)):
+    """All of this device's memories for one character (including
+    faded and user-disabled, flagged), plus the stop-all switch."""
+    if not database.get_character(character_id):
+        raise ApiError(404, "character_not_found", "character not found")
+    memories = database.list_memories(
+        device_id, character_id, include_faded=True,
+        include_disabled=True, limit=max(1, min(300, limit)))
+    return {
+        "character_id": character_id,
+        "disabled_all": database.memory_disabled_all(device_id, character_id),
+        "memories": [_public_memory(m) for m in memories],
+    }
+
+
+@app.patch("/api/v1/memories/{memory_id}")
+def patch_memory(memory_id: int, body: MemoryPatchIn,
+                 device_id: str = Depends(get_current_device)):
+    fields: dict = {}
+    if body.text is not None:
+        text = body.text.strip()
+        if not text:
+            raise ApiError(400, "memory_text_empty", "memory text is empty")
+        # Edited memories re-enter LLM context: keep the same guards
+        # as distilled ones (no crisis content, no banned framing).
+        if crisis.contains_crisis_content(text) or contains_banned(text):
+            raise ApiError(400, "memory_text_rejected",
+                           "memory text contains content that cannot be stored")
+        fields["text"] = text
+    if body.kind is not None:
+        if body.kind not in database.MEMORY_KINDS:
+            raise ApiError(400, "memory_kind_invalid", "unknown memory kind")
+        fields["kind"] = body.kind
+    if body.importance is not None:
+        fields["importance"] = body.importance
+    if body.disabled is not None:
+        fields["disabled"] = 1 if body.disabled else 0
+    updated = database.update_memory_for_device(device_id, memory_id, fields)
+    if updated is None:
+        raise ApiError(404, "memory_not_found", "memory not found")
+    return _public_memory(updated)
+
+
+@app.delete("/api/v1/memories/{memory_id}")
+def delete_memory(memory_id: int,
+                  device_id: str = Depends(get_current_device)):
+    if not database.delete_memory_for_device(device_id, memory_id):
+        raise ApiError(404, "memory_not_found", "memory not found")
+    return {"deleted": True, "id": memory_id}
+
+
+@app.put("/api/v1/memories/settings")
+def put_memory_settings(body: MemorySettingsIn,
+                        device_id: str = Depends(get_current_device)):
+    """Stop (or resume) all memory use for one character: while
+    stopped, nothing is injected into reply context and no new
+    memories are distilled."""
+    character_id = body.character_id.strip()
+    if not database.get_character(character_id):
+        raise ApiError(404, "character_not_found", "character not found")
+    database.set_memory_disabled_all(device_id, character_id, body.disabled_all)
+    return {"character_id": character_id, "disabled_all": body.disabled_all}
 
 
 # ---------- relationships ----------
@@ -1144,18 +1272,25 @@ def list_messages(device_id: str = Depends(get_current_device)):
     ]
 
 
-# ---------- membership (phase 1: free, no payment) ----------
+# ---------- membership (store-verified subscription state) ----------
 
 @app.get("/api/v1/membership/status")
 def membership_status(device_id: str = Depends(get_current_device)):
-    device, tier = _device_plan(device_id)
+    """Current entitlement + tier limits. Prices are shown by the
+    store billing UI (Play / App Store) and are never served here;
+    see GET /api/v1/billing/entitlement for the same state."""
+    _device, tier = _device_plan(device_id)
+    ent = billing.entitlement(device_id)
     return {
-        "plan": device["plan"],
-        "phase1_free": PHASE1_FREE,
-        "paywalled": False,
+        "plan": ent["tier"],
+        "tier": ent["tier"],
+        "entitled": ent["entitled"],
+        "subscription_status": ent["status"],
+        "product_id": ent["product_id"],
+        "platform": ent["platform"],
+        "expires_at": ent["expires_at"],
+        "auto_renew": ent["auto_renew"],
         "max_active_characters": tier["max_active_characters"],
         "daily_send_cap": tier["daily_send_cap"],
         "reply_interval_days": tier["reply_interval_days"],
-        "price_member_cny": 9.9,
-        "price_premium_cny": 19.9,
     }

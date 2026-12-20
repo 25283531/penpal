@@ -84,7 +84,10 @@ def test_health_port_7000():
     body = r.json()
     assert body["status"] == "ok"
     assert body["port"] == 7000
-    assert body["phase1_free"] is True
+    assert "phase1_free" not in body
+    assert body["billing"] == {
+        "google_configured": False, "apple_configured": False,
+    }
     assert body["providers_configured"] == []
 
 
@@ -126,78 +129,85 @@ def test_auth_age_gate():
     assert r.status_code == 401  # auth required
 
 
-def test_membership_status_phase1_free():
+def test_membership_status_no_subscription_is_free():
     tok = _new_device("member-device-001")
     r = client.get("/api/v1/membership/status", headers=_auth(tok))
     assert r.status_code == 200
     body = r.json()
     assert body["plan"] == "free"
-    assert body["phase1_free"] is True
-    assert body["paywalled"] is False
+    assert body["tier"] == "free"
+    assert body["entitled"] is False
+    assert body["subscription_status"] == "none"
+    assert body["product_id"] is None
+    assert body["platform"] is None
+    assert body["expires_at"] is None
+    assert body["auto_renew"] is False
     assert body["max_active_characters"] == 1
     assert body["daily_send_cap"] == 1
     assert body["reply_interval_days"] == 3
-    assert body["price_member_cny"] == 9.9
-    assert body["price_premium_cny"] == 19.9
+    # No fake phase/prices: prices live in the stores only.
+    for gone in ("phase1_free", "paywalled",
+                 "price_member_cny", "price_premium_cny"):
+        assert gone not in body
 
 
 # ---------- characters ----------
 
-def test_characters_seed_all_20_p06_p20_locked_by_default():
+def test_characters_seed_21_intl_default_six_locked_rest():
     tok = _new_device("char-device-001")
     r = client.get("/api/v1/characters", headers=_auth(tok))
     assert r.status_code == 200
     chars = r.json()
-    assert [c["id"] for c in chars] == [f"P{i:02d}" for i in range(1, 21)]
-    p01 = chars[0]
-    assert p01["name"] == "林澈" and p01["age"] == 26
-    assert p01["occupation"] == "助理建筑师"
-    assert p01["relationship"] == "知己"
-    assert p01["is_ai"] is True
-    assert p01["ai_label"] == "AI 生成 · 虚拟人物"
-    # Photo: real asset shipped in the image — avatar URL + ready status.
-    assert p01["photo_url"] == "/static/photos/P01/avatar.jpg"
-    assert p01["photo_status"] == "ready"
-    assert [p["photo_url"] for p in p01["photos"]] == [
-        "/static/photos/P01/life1.jpg",
-        "/static/photos/P01/life2.jpg",
-        "/static/photos/P01/life3.jpg",
+    assert [c["id"] for c in chars] == [
+        "US01", "US02", "US03", "US04", "US05", "US06",
+        "UK01", "UK02", "UK03", "CA01", "CA02", "CA03",
+        "AU01", "AU02", "AU03", "SG01", "SG02",
+        "TW01", "TW02", "HK01", "AI01",
     ]
-    assert all(p["is_placeholder"] is False for p in p01["photos"])
-    assert all(p["label"] == "AI 生成 · 虚拟人物" for p in p01["photos"])
-    assert [p["photo_url"] for p in p01["candid_photos"]] == [
-        "/static/photos/P01/candid1.jpg",
-        "/static/photos/P01/candid2.jpg",
-    ]
-    assert all(p["is_placeholder"] is False for p in p01["candid_photos"])
-    # Default pool is P01–P05 only; P06–P20 are seeded but locked.
-    assert all(c["unlocked"] is True for c in chars[:5])
-    assert all(c["unlocked"] is False for c in chars[5:])
+    us01 = chars[0]
+    assert us01["name"] == BY_ID["US01"]["name"]
+    assert us01["age"] == BY_ID["US01"]["age"]
+    assert us01["occupation"] == BY_ID["US01"]["occupation"]
+    assert us01["relationship"] == "知己"
+    assert us01["is_ai"] is True
+    assert us01["ai_label"] == "AI 生成 · 虚拟人物"
+    # Photos are all pending placeholders for the new cast: no URL,
+    # never claimed ready/generated.
+    assert us01["photo_url"] is None
+    assert us01["photo_status"] == "pending"
+    assert len(us01["photos"]) == 3
+    assert all(p["photo_url"] is None for p in us01["photos"])
+    assert all(p["is_placeholder"] is True for p in us01["photos"])
+    assert all(p["label"] == "AI 生成 · 虚拟人物" for p in us01["photos"])
+    # Default pool is exactly the 6 default-unlocked characters.
+    default_unlocked = {"US01", "UK01", "CA01", "AU01", "SG01", "AI01"}
+    for c in chars:
+        assert c["unlocked"] is (c["id"] in default_unlocked), c["id"]
 
-    # P06 is seeded now (locked by default, not 404).
-    r = client.get("/api/v1/characters/P06", headers=_auth(tok))
+    # US02 (first in UNLOCK_ORDER) is seeded but locked, not 404.
+    r = client.get("/api/v1/characters/US02", headers=_auth(tok))
     assert r.status_code == 200
     assert r.json()["unlocked"] is False
-    assert r.json()["name"] == "何以安"
+    assert r.json()["name"] == BY_ID["US02"]["name"]
 
-    # Life history is verbatim in the DB seed and in the LLM context,
-    # not invented on the fly.
-    db_char = database.get_character("P01")
-    assert db_char["life_history"] == BY_ID["P01"]["life_history"]
-    assert "河南洛阳" in db_char["life_history"]
-    assert "25 岁那年父亲生了一场病" in db_char["life_history"]
+    # Life history is verbatim in the DB seed and in the LLM system
+    # prompt (exactly once; context dedup), not invented on the fly.
+    db_char = database.get_character("US01")
+    assert db_char["life_history"] == BY_ID["US01"]["life_history"]
+    from app import llm
     from app.context import build_reply_context
 
-    ctx = build_reply_context("char-device-001", "P01")
-    assert "河南洛阳" in ctx
-    assert "25 岁那年父亲生了一场病" in ctx
+    prompt = llm.build_system_prompt(db_char, "zh-Hans")
+    assert prompt.count(BY_ID["US01"]["life_history"]) == 1
+    ctx = build_reply_context("char-device-001", "US01")
+    assert BY_ID["US01"]["life_history"] not in ctx
 
 
 # ---------- letters: send, turn-taking, daily cap, 2000-char limit ----------
 
 def test_send_letter_first_letter_same_day():
     tok, _device_id = _registered("send@example.com")
-    r = _send(tok, "P01", "你好，林澈，我最近在想要不要换工作。")
+    r = _send(tok, "US01", "你好，我最近在想要不要换工作。")
     assert r.status_code == 201, r.text
     letter = r.json()
     assert letter["direction"] == "user"
@@ -210,28 +220,41 @@ def test_send_letter_first_letter_same_day():
     r = client.get("/api/v1/points", headers=_auth(tok))
     assert r.json()["points"] == 2
 
-    # turn-taking: a second letter to P01 while one is outstanding -> 409
-    r = _send(tok, "P01", "再写一封。")
+    # turn-taking: a second letter to US01 while one is outstanding -> 409
+    r = _send(tok, "US01", "再写一封。")
     assert r.status_code == 409, r.text
 
     # daily cap: even to a DIFFERENT character, after 1 send today -> 429
-    r = _send(tok, "P02", "你好，沈知遥。")
+    r = _send(tok, "UK01", "你好。")
     assert r.status_code == 429, r.text
 
 
 def test_letter_2000_char_limit():
     tok, _device_id = _registered("limit@example.com")
-    r = _send(tok, "P01", "字" * 2001)
+    r = _send(tok, "US01", "字" * 2001)
     assert r.status_code == 400, r.text
-    r = _send(tok, "P01", "字" * 2000)
+    r = _send(tok, "US01", "字" * 2000)
     assert r.status_code == 201, r.text
     assert len(r.json()["text"]) == 2000
 
 
 def test_premium_can_send_to_more_characters_same_day():
     tok, device_id = _registered("premium@example.com")
-    database.set_device_plan(device_id, "premium")
-    for cid in ("P01", "P02"):
+    # Premium comes from a store-verified subscription row, never
+    # from flipping devices.plan (that path no longer exists).
+    assert not hasattr(database, "set_device_plan")
+    from datetime import datetime, timedelta, timezone
+
+    database.upsert_subscription(
+        device_id=device_id, platform="google",
+        product_id="penpal_premium_monthly", tier="premium",
+        purchase_token_hash="0" * 64, original_transaction_id=None,
+        status="active",
+        expires_at=(datetime.now(timezone.utc)
+                    + timedelta(days=30)).isoformat(),
+        auto_renew=True,
+    )
+    for cid in ("US01", "UK01"):
         r = _send(tok, cid, f"你好，{cid}，我是新笔友。")
         assert r.status_code == 201, r.text
     # free tier would have been capped at 1; premium cap is 5
@@ -242,21 +265,21 @@ def test_premium_can_send_to_more_characters_same_day():
 
 def test_second_character_blocked_while_one_active_free():
     tok, device_id = _registered("slot@example.com")
-    r = _send(tok, "P01", "你好。")
+    r = _send(tok, "US01", "你好。")
     assert r.status_code == 201
     # The daily cap (1) already blocks a second send today; to test the
-    # slot rule itself, end P01 and try P02 tomorrow's cap via DB date
+    # slot rule itself, end US01 and try UK01 tomorrow's cap via DB date
     # manipulation is covered by the cap test — here check the slot
     # error path directly at the database layer:
     with pytest.raises(ValueError):
-        database.start_relationship(device_id, "P02", max_active=1)
+        database.start_relationship(device_id, "UK01", max_active=1)
 
 
 # ---------- reply scheduling: first same day, then free 3 days ----------
 
 def test_reply_schedule_first_same_day_then_free_3_days():
     tok, _device_id = _registered("sched@example.com")
-    r = _send(tok, "P01", "你好，这是我的第一封信。")
+    r = _send(tok, "US01", "你好，这是我的第一封信。")
     first_id = r.json()["id"]
 
     fake_reply = "我是林澈，谢谢你的来信。你说的换工作，我想先陪你把这件事拆开看看。"
@@ -268,7 +291,7 @@ def test_reply_schedule_first_same_day_then_free_3_days():
         assert body["details"][0]["status"] == "replied"
 
     # the reply is stored, labelled AI, and the user letter is replied
-    r = client.get("/api/v1/letters?character_id=P01", headers=_auth(tok))
+    r = client.get("/api/v1/letters?character_id=US01", headers=_auth(tok))
     thread = r.json()
     assert len(thread) == 2
     reply = thread[1]
@@ -287,7 +310,7 @@ def test_reply_schedule_first_same_day_then_free_3_days():
     # second letter: NOT due the same day (free = +3 days).
     # Use a fresh device for the 3-day check to avoid the daily cap:
     tok2, device_id2 = _registered("sched2@example.com")
-    r = _send(tok2, "P01", "第一封。")
+    r = _send(tok2, "US01", "第一封。")
     assert r.status_code == 201
     with patch("app.replies.generate_reply_text", return_value=fake_reply):
         r = client.post("/api/v1/letters/process-due", json={}, headers=_auth(tok2))
@@ -302,7 +325,7 @@ def test_reply_schedule_first_same_day_then_free_3_days():
     )
     conn.commit()
     conn.close()
-    r = _send(tok2, "P01", "第二封，想继续聊。")
+    r = _send(tok2, "US01", "第二封，想继续聊。")
     assert r.status_code == 201, r.text
     assert r.json()["is_first"] is False
     assert r.json()["reply_due_at"] == (date.today() + timedelta(days=3)).isoformat()
@@ -319,7 +342,7 @@ def test_reply_schedule_first_same_day_then_free_3_days():
 
 def test_process_due_without_llm_queues_never_fakes():
     tok, _device_id = _registered("nollm@example.com")
-    r = _send(tok, "P01", "你好，没有 LLM 的时候会怎样？")
+    r = _send(tok, "US01", "你好，没有 LLM 的时候会怎样？")
     assert r.status_code == 201
     r = client.post("/api/v1/letters/process-due", json={}, headers=_auth(tok))
     assert r.status_code == 200, r.text
@@ -328,7 +351,7 @@ def test_process_due_without_llm_queues_never_fakes():
     assert body["llm_unavailable"] is True
     assert body["details"][0]["status"] == "queued_no_llm"
     # letter is still in transit — no fake reply was stored
-    r = client.get("/api/v1/letters?character_id=P01", headers=_auth(tok))
+    r = client.get("/api/v1/letters?character_id=US01", headers=_auth(tok))
     assert len(r.json()) == 1
     assert r.json()[0]["status"] == "in_transit"
 
@@ -348,14 +371,14 @@ def test_member_reply_interval_is_1_day():
 def test_memory_isolation_between_characters():
     device_id = "isolation-device-001"
     _new_device(device_id)
-    database.create_memory(device_id, "P01", "note", "ISOLATION-A-7f1c-只属于林澈的记忆", importance=0.9)
-    database.create_memory(device_id, "P02", "note", "ISOLATION-B-3d8a-只属于沈知遥的记忆", importance=0.9)
+    database.create_memory(device_id, "US01", "note", "ISOLATION-A-7f1c-只属于US01的记忆", importance=0.9)
+    database.create_memory(device_id, "UK01", "note", "ISOLATION-B-3d8a-只属于UK01的记忆", importance=0.9)
     from app.context import build_reply_context
 
-    ctx1 = build_reply_context(device_id, "P01")
+    ctx1 = build_reply_context(device_id, "US01")
     assert "ISOLATION-A-7f1c" in ctx1
     assert "ISOLATION-B-3d8a" not in ctx1
-    ctx2 = build_reply_context(device_id, "P02")
+    ctx2 = build_reply_context(device_id, "UK01")
     assert "ISOLATION-B-3d8a" in ctx2
     assert "ISOLATION-A-7f1c" not in ctx2
 
@@ -375,11 +398,11 @@ def test_persona_stages_by_letter_count():
 
     device_id = "stage-device-001"
     database.get_or_create_device(device_id, birth_date="1990-01-01")
-    p = database.get_persona(device_id, "P01")
+    p = database.get_persona(device_id, "US01")
     assert p["relationship_stage"] == "初识" and p["interaction_count"] == 0
     for _ in range(3):
-        evolution.record_interaction(device_id, "P01", event="letter")
-    p = database.get_persona(device_id, "P01")
+        evolution.record_interaction(device_id, "US01", event="letter")
+    p = database.get_persona(device_id, "US01")
     assert p["interaction_count"] == 3 and p["relationship_stage"] == "熟悉"
 
 
@@ -394,18 +417,18 @@ def test_fading_marks_old_unrecalled_memory_faded():
     conn.execute(
         "INSERT INTO memories (device_id, character_id, kind, text, importance, emotion,"
         " recall_count, last_recalled_at, faded, created_at, updated_at)"
-        " VALUES (?, 'P01', 'note', ?, 0.12, NULL, 0, NULL, 0, ?, ?)",
+        " VALUES (?, 'US01', 'note', ?, 0.12, NULL, 0, NULL, 0, ?, ?)",
         (device_id, encrypt_text("FADE-MARKER-4c1d-旧记忆"),
          old + "T00:00:00+00:00", old + "T00:00:00+00:00"),
     )
     conn.commit()
     conn.close()
-    result = evolution.apply_fading(device_id, "P01")
+    result = evolution.apply_fading(device_id, "US01")
     assert result["faded"] == 1
     assert not any("FADE-MARKER-4c1d" in m["text"]
-                   for m in database.list_memories(device_id, "P01"))
+                   for m in database.list_memories(device_id, "US01"))
     assert any("FADE-MARKER-4c1d" in m["text"]
-               for m in database.list_memories(device_id, "P01", include_faded=True))
+               for m in database.list_memories(device_id, "US01", include_faded=True))
 
 
 # ---------- points / unlocks / referrals ----------
@@ -439,7 +462,7 @@ def test_referral_counter_and_success_on_first_letter():
                     headers=_auth(inviter))
     assert r.status_code == 201, r.text
     assert database.referral_count(inviter_id) == 0  # not yet successful
-    r = _send(referred, "P01", "我是被邀请来的。")
+    r = _send(referred, "US01", "我是被邀请来的。")
     assert r.status_code == 201
     assert database.referral_count(inviter_id) == 1
     with pytest.raises(ValueError):
@@ -449,14 +472,14 @@ def test_referral_counter_and_success_on_first_letter():
 def test_unlocks_entitlement_counts():
     device_id = "unlock-device-001"
     _new_device(device_id)
-    # 100 points -> entitled to P06 (first in UNLOCK_ORDER); P06 is
-    # seeded now, so the unlock row is actually granted.
+    # 100 points -> entitled to US02 (first in UNLOCK_ORDER), so
+    # the unlock row is actually granted.
     for i in range(100):
         database.award_point(device_id, "write", ref_id=f"w{i}")
     assert database.points_balance(device_id) >= 100
     entitled = database.evaluate_unlocks(device_id)
-    assert entitled == ["P06"]
-    assert "P06" in database.unlocked_character_ids(device_id)
+    assert entitled == ["US02"]
+    assert "US02" in database.unlocked_character_ids(device_id)
     r = client.get("/api/v1/unlocks", headers=_auth(_new_device("unlock-device-002")))
     assert r.json()["thresholds"] == {"points": [100, 300], "referrals": [1, 10, 30, 40, 50]}
 
@@ -465,40 +488,40 @@ def test_unlocks_entitlement_counts():
 
 def test_end_reconnect_and_30_day_window():
     tok, device_id = _registered("end@example.com")
-    r = _send(tok, "P01", "你好。")
+    r = _send(tok, "US01", "你好。")
     assert r.status_code == 201
-    r = client.post("/api/v1/relationships/P01/end", headers=_auth(tok))
+    r = client.post("/api/v1/relationships/US01/end", headers=_auth(tok))
     assert r.status_code == 200, r.text
     assert r.json()["status"] == "ended"
     assert r.json()["reconnect_until"] == (date.today() + timedelta(days=30)).isoformat()
     # still listed inside the window
     r = client.get("/api/v1/relationships", headers=_auth(tok))
-    assert any(x["character_id"] == "P01" and x["status"] == "ended" for x in r.json())
+    assert any(x["character_id"] == "US01" and x["status"] == "ended" for x in r.json())
     # reconnect works inside the window, letters intact
-    r = client.post("/api/v1/relationships/P01/reconnect", headers=_auth(tok))
+    r = client.post("/api/v1/relationships/US01/reconnect", headers=_auth(tok))
     assert r.status_code == 200 and r.json()["status"] == "active"
-    r = client.get("/api/v1/letters?character_id=P01", headers=_auth(tok))
+    r = client.get("/api/v1/letters?character_id=US01", headers=_auth(tok))
     assert len(r.json()) == 1
 
     # simulate the window passing: relationship list hides it, thread is 410,
     # but the encrypted server data is RETAINED (soft delete only).
-    database.end_relationship(device_id, "P01")
+    database.end_relationship(device_id, "US01")
     conn = sqlite3.connect(str(database.settings.DB_PATH))
     past = (date.today() - timedelta(days=1)).isoformat()
     conn.execute(
-        "UPDATE relationships SET reconnect_until = ? WHERE device_id = ? AND character_id = 'P01'",
+        "UPDATE relationships SET reconnect_until = ? WHERE device_id = ? AND character_id = 'US01'",
         (past, device_id),
     )
     conn.commit()
     conn.close()
     r = client.get("/api/v1/relationships", headers=_auth(tok))
-    assert not any(x["character_id"] == "P01" for x in r.json())
-    r = client.get("/api/v1/letters?character_id=P01", headers=_auth(tok))
+    assert not any(x["character_id"] == "US01" for x in r.json())
+    r = client.get("/api/v1/letters?character_id=US01", headers=_auth(tok))
     assert r.status_code == 410
-    r = client.post("/api/v1/relationships/P01/reconnect", headers=_auth(tok))
+    r = client.post("/api/v1/relationships/US01/reconnect", headers=_auth(tok))
     assert r.status_code == 410
     # server-side retention: the letter row is still in the DB
-    assert len(database.list_thread(device_id, "P01")) == 1
+    assert len(database.list_thread(device_id, "US01")) == 1
 
 
 # ---------- encryption + admin privacy ----------
@@ -506,7 +529,7 @@ def test_end_reconnect_and_30_day_window():
 def test_encryption_at_rest():
     tok, _device_id = _registered("encrypt@example.com")
     marker = "ENCRYPT-MARKER-5b7e-信件内容"
-    r = _send(tok, "P01", marker)
+    r = _send(tok, "US01", marker)
     assert r.status_code == 201
     conn = sqlite3.connect(str(database.settings.DB_PATH))
     rows = conn.execute("SELECT text FROM letters").fetchall()
@@ -543,7 +566,7 @@ def test_admin_auth_and_never_returns_user_text():
     # user text never leaks through any admin endpoint
     tok = _new_device("privacy-device-001")
     marker = "PRIVACY-LETTER-88bb-信件原文"
-    _send(tok, "P01", marker)
+    _send(tok, "US01", marker)
     for path in ("/api/v1/admin/dashboard", "/api/v1/admin/settings",
                  "/api/v1/admin/messages", "/api/v1/admin/activities"):
         r = c.get(path)

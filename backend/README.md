@@ -3,7 +3,7 @@
 FastAPI + SQLite，单容器部署。给 Android App 用：选人物 → 写长信 →
 按节奏等回信 → 读回信 → 换人/结束关系。
 
-第一阶段免费，不接支付；所有用户均为免费档。默认端口 **7000**。
+会员权益只来自商店验单（Google Play / App Store，见下「商店收费」）；无有效订阅即免费档，价格只在商店后台定、服务端不写价格。默认端口 **7000**。
 
 ## 目录
 
@@ -21,8 +21,8 @@ FastAPI + SQLite，单容器部署。给 Android App 用：选人物 → 写长�
 
 - 首次打开：设置管理员密码（至少 6 位，scrypt 存库），设置后即登录。
 - 之后：密码登录，会话 Cookie 7 天有效；右上角可退出。
-- 栏目：仪表盘（汇总数字）、人物与合规（各人物信件数 + 违规类型统计）、LLM 配置、会员配置、消息推送、活动管理、记忆演变。
-- **所有 Key 都在这里配**：LLM 四家供应商（千问/混元/硅基流动/智谱，不用豆包）、会员价格。密钥存在数据库设置表里，不走环境变量，不进 App。
+- 栏目：仪表盘（汇总数字）、人物与合规（各人物信件数 + 违规类型统计）、LLM 配置、消息推送、活动管理、记忆演变。
+- **LLM Key 在这里配**：四家供应商（千问/混元/硅基流动/智谱，不用豆包）。密钥存在数据库设置表里，不进 App。商店收费凭证走环境变量（见下），不在后台配。
 
 ## 隐私红线（硬性）
 
@@ -78,3 +78,33 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ```bash
 python -m pytest tests/ -q
 ```
+
+## 商店收费（Google Play / App Store）
+
+权益只认 `subscriptions` 表（商店验单后才写行），`devices.plan` 只是
+缓存、由 `app/billing.py` 在验单/通知后同步，任何代码都不能直接改
+计划开通会员。商品 ID（Play Console 与 App Store Connect 两边同名建、
+价格在商店后台定）：`penpal_member_monthly` / `penpal_member_yearly`
+→ member，`penpal_premium_monthly` / `penpal_premium_yearly` → premium。
+
+端点：`POST /api/v1/billing/google/verify`（purchase_token + product_id，
+Play Developer API subscriptionsv2 验单 + acknowledge）、
+`POST /api/v1/billing/google/rtdn`（Pub/Sub push 实时通知）、
+`POST /api/v1/billing/apple/verify`（transaction_id 走 App Store
+Server API，或客户端 signedTransactionInfo JWS 验链）、
+`POST /api/v1/billing/apple/notifications`（Server Notifications V2，
+JWS 证书链验签）、`GET /api/v1/billing/entitlement`（当前
+tier/到期/自动续费/平台）。Google purchase token 只存 SHA256 哈希。
+取消自动续费（canceled）在已付周期内仍保留权益、到期降 free；
+退款/撤销（refunded）立即降 free；宽限期（grace）保留权益。
+
+环境变量（未配置对应商店返回 503 `billing_not_configured`，绝不假装成功）：
+
+- Google：`GOOGLE_PLAY_SERVICE_ACCOUNT_JSON`（服务账号 JSON 原文或文件
+  路径）、`GOOGLE_PLAY_PACKAGE_NAME`；可选 `GOOGLE_PLAY_RTDN_SECRET`
+  （RTDN push 共享密钥，请求带 `X-RTDN-Secret` 头或 `?secret=`，建议必设）。
+- Apple：`APPLE_ISSUER_ID` / `APPLE_KEY_ID` / `APPLE_PRIVATE_KEY`
+  （.p8 PEM）/ `APPLE_BUNDLE_ID`，以及 `APPLE_ROOT_CA_PEM`（Apple Root
+  CA G3 证书 PEM 或路径；客户端 JWS 与 Server Notifications 验链必需，
+  未配置直接 503 不放行）；可选 `APPLE_ENVIRONMENT=production|sandbox`。
+  目前尚无 iOS 工程，Apple 路径为预置、配置齐了才启用。

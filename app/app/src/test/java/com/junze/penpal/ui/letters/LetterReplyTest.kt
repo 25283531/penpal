@@ -17,7 +17,7 @@ class LetterReplyTest {
         id: Int,
         direction: String,
         status: String?,
-        characterId: String = "P01"
+        characterId: String = "US01"
     ) = LetterDto(
         id = id,
         characterId = characterId,
@@ -70,7 +70,7 @@ class LetterReplyTest {
             letter(1, "user", "replied"),
             reply
         )
-        val otherThread = thread + letter(9, "user", "in_transit", characterId = "P02")
+        val otherThread = thread + letter(9, "user", "in_transit", characterId = "UK01")
         assertTrue(canReplyToLetter(reply, otherThread))
     }
 }
