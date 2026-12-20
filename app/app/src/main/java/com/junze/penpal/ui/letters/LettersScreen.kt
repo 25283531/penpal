@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -61,6 +62,7 @@ import com.junze.penpal.R
 import com.junze.penpal.data.api.ApiClient
 import com.junze.penpal.data.api.CharacterDto
 import com.junze.penpal.data.api.CharacterPhotoDto
+import com.junze.penpal.data.api.CrisisResourceDto
 import com.junze.penpal.data.api.LetterDto
 import com.junze.penpal.data.prefs.SettingsStore
 import com.junze.penpal.data.repository.MAX_LETTER_CHARS
@@ -69,6 +71,7 @@ import com.junze.penpal.ui.components.EmptyBox
 import com.junze.penpal.ui.components.Notice
 import com.junze.penpal.ui.components.expectedReplyText
 import com.junze.penpal.ui.components.formatDateTimeShanghai
+import com.junze.penpal.ui.components.noticeAndCrisisResources
 import com.junze.penpal.ui.components.userNotice
 import com.junze.penpal.ui.home.letterReadLine
 import java.util.Locale
@@ -676,6 +679,14 @@ class WriteLetterViewModel(
     private val _sentLetter = MutableStateFlow<LetterDto?>(null)
     val sentLetter: StateFlow<LetterDto?> = _sentLetter
 
+    /** Crisis hotlines to show immediately (send success OR rejection). */
+    private val _crisisResources = MutableStateFlow<List<CrisisResourceDto>?>(null)
+    val crisisResources: StateFlow<List<CrisisResourceDto>?> = _crisisResources
+
+    fun clearCrisisResources() {
+        _crisisResources.value = null
+    }
+
     fun send(characterId: String, text: String) {
         viewModelScope.launch {
             // Defence in depth for the write gate: anonymous accounts
@@ -687,9 +698,18 @@ class WriteLetterViewModel(
             }
             _isSending.value = true
             repository.sendLetter(characterId, text.trim())
-                .onSuccess { _sentLetter.value = it }
+                .onSuccess {
+                    _sentLetter.value = it
+                    if (!it.crisisResources.isNullOrEmpty()) {
+                        _crisisResources.value = it.crisisResources
+                    }
+                }
                 .onFailure {
-                    _notice.value = it.userNotice()
+                    val (notice, resources) = it.noticeAndCrisisResources()
+                    _notice.value = notice
+                    if (!resources.isNullOrEmpty()) {
+                        _crisisResources.value = resources
+                    }
                     // A failed send can mean the server already holds a
                     // letter we have not cached (e.g. the 409
                     // unanswered-letter case): pull the timeline so Home
@@ -721,6 +741,36 @@ fun WriteLetterScreen(
     val isSending by viewModel.isSending.collectAsState()
     val notice by viewModel.notice.collectAsState()
     val sentLetter by viewModel.sentLetter.collectAsState()
+    val crisisResources by viewModel.crisisResources.collectAsState()
+
+    // Crisis hotlines: shown immediately on send success or rejection,
+    // over whichever screen state is underneath.
+    crisisResources?.takeIf { it.isNotEmpty() }?.let { resources ->
+        AlertDialog(
+            onDismissRequest = { viewModel.clearCrisisResources() },
+            title = { Text(text = stringResource(R.string.crisis_dialog_title)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(text = stringResource(R.string.crisis_dialog_body))
+                    resources.forEach { r ->
+                        Text(
+                            text = listOfNotNull(
+                                "${r.name}：${r.number}",
+                                r.note?.takeIf { it.isNotBlank() }
+                                    ?.let { "（$it）" }
+                            ).joinToString(""),
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { viewModel.clearCrisisResources() }) {
+                    Text(text = stringResource(R.string.crisis_dialog_ok))
+                }
+            }
+        )
+    }
 
     val snackbarHostState = remember { SnackbarHostState() }
     val noticeText = notice?.let { stringResource(it.resId, *it.args.toTypedArray()) }

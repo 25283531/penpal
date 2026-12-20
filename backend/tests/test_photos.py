@@ -30,7 +30,7 @@ def _auth(token: str) -> dict:
     return {"Authorization": f"Bearer {token}"}
 
 
-def _new_device(device_id: str, age: int = 30) -> str:
+def _new_device(device_id: str) -> str:
     r = client.post("/api/v1/auth/device", json={"device_id": device_id, "birth_date": "1990-01-01"})
     assert r.status_code == 200, r.text
     return r.json()["token"]

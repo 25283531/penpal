@@ -1,6 +1,8 @@
 package com.junze.penpal.ui.components
 
+import com.google.gson.JsonParser
 import com.junze.penpal.R
+import com.junze.penpal.data.api.CrisisResourceDto
 import java.io.IOException
 import retrofit2.HttpException
 
@@ -70,6 +72,7 @@ enum class ErrorKey {
     INVALID_DATE,
     SELF_REFERRAL,
     AGE_INVALID,
+    AGE_UNDER_18,
     VALIDATION_ERROR,
     BAD_REQUEST,
     FORBIDDEN,
@@ -122,6 +125,7 @@ fun ErrorKey.resId(): Int = when (this) {
     ErrorKey.INVALID_DATE -> R.string.err_invalid_date
     ErrorKey.SELF_REFERRAL -> R.string.err_self_referral
     ErrorKey.AGE_INVALID -> R.string.err_age_invalid
+    ErrorKey.AGE_UNDER_18 -> R.string.err_age_under_18
     ErrorKey.VALIDATION_ERROR -> R.string.err_validation_error
     ErrorKey.BAD_REQUEST -> R.string.err_bad_request
     ErrorKey.FORBIDDEN -> R.string.err_forbidden
@@ -175,6 +179,7 @@ private fun keyForCode(code: String): ErrorKey? = when (code) {
     "self_referral" -> ErrorKey.SELF_REFERRAL
     "birth_date_required", "age_required", "age_invalid",
     "underage_refused" -> ErrorKey.AGE_INVALID
+    "age_under_18", "under_18" -> ErrorKey.AGE_UNDER_18
     "validation_error" -> ErrorKey.VALIDATION_ERROR
     "bad_request" -> ErrorKey.BAD_REQUEST
     "unauthorized" -> ErrorKey.SESSION_EXPIRED
@@ -205,9 +210,15 @@ private val DETAIL_RULES: List<Pair<String, ErrorKey>> = listOf(
     "invalid token" to ErrorKey.SESSION_EXPIRED,
     "unknown device" to ErrorKey.SESSION_EXPIRED,
     "missing bearer token" to ErrorKey.SESSION_EXPIRED,
+    "birth_date is required" to ErrorKey.AGE_INVALID,
     "age is required" to ErrorKey.AGE_INVALID,
     "age must be" to ErrorKey.AGE_INVALID,
-    "users under 14" to ErrorKey.AGE_INVALID,
+    // Under-18 refusal (400 age_under_18): the registration age gate is
+    // 18+, not 14 — the old "users under 14" wording is retired with it.
+    "under 18" to ErrorKey.AGE_UNDER_18,
+    "must be 18" to ErrorKey.AGE_UNDER_18,
+    "未满 18" to ErrorKey.AGE_UNDER_18,
+    "年满 18" to ErrorKey.AGE_UNDER_18,
     "cannot refer yourself" to ErrorKey.SELF_REFERRAL,
     "relationship not found" to ErrorKey.NOT_FOUND,
     "character not found" to ErrorKey.NOT_FOUND,
@@ -349,4 +360,40 @@ fun Throwable.errorMapping(): ErrorMapping {
 fun Throwable.userNotice(): Notice {
     val mapping = errorMapping()
     return Notice(mapping.key.resId(), mapping.args)
+}
+
+/**
+ * Notice + crisis hotlines from ONE read of the error body (OkHttp
+ * bodies are single-use). A rejected crisis letter still carries
+ * `crisis_resources` (backend errors.py extra fields); the write
+ * screen shows them in a dialog even though the send failed.
+ */
+fun Throwable.noticeAndCrisisResources(): Pair<Notice, List<CrisisResourceDto>?> {
+    if (this !is HttpException) return userNotice() to null
+    var bodyCode: String? = null
+    var bodyDetail: String? = null
+    var resources: List<CrisisResourceDto>? = null
+    try {
+        val body = response()?.errorBody()?.string()
+        if (!body.isNullOrBlank()) {
+            bodyCode = extractJsonString(body, "code")
+            bodyDetail = extractJsonString(body, "detail")
+            val arr = JsonParser.parseString(body).asJsonObject
+                .getAsJsonArray("crisis_resources")
+            if (arr != null && arr.size() > 0) {
+                resources = arr.map { el ->
+                    val o = el.asJsonObject
+                    CrisisResourceDto(
+                        name = o.get("name")?.asString ?: "",
+                        number = o.get("number")?.asString ?: "",
+                        note = o.get("note")?.takeIf { !it.isJsonNull }?.asString
+                    )
+                }
+            }
+        }
+    } catch (_: Exception) {
+        // Unparseable body: fall through to the status mapping.
+    }
+    val mapping = errorMappingFor(bodyCode, code(), bodyDetail)
+    return Notice(mapping.key.resId(), mapping.args) to resources
 }

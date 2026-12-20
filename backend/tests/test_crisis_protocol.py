@@ -26,7 +26,8 @@ for k in ("DASHSCOPE_API_KEY", "HUNYUAN_API_KEY", "SILICONFLOW_API_KEY",
           "ZHIPU_API_KEY", "GENERIC_LLM_API_KEY"):
     os.environ.pop(k, None)
 
-from app import crisis, database, email_auth  # noqa: E402
+from app import crisis, database, email_auth, evolution  # noqa: E402
+from app.context import build_reply_context  # noqa: E402
 from app.config import settings  # noqa: E402
 from app.content_filter import validate_reply  # noqa: E402
 from app.main import app  # noqa: E402
@@ -84,6 +85,9 @@ def _crisis_count() -> int:
     "I want to die",
     "I've been feeling suicidal lately",
     "sometimes I think about how to kill myself",
+    "我真的想自殺了",
+    "活著沒意思，我想尋短見",
+    "我不是想自杀，我是真的想死",  # turning sentence still triggers
 ])
 def test_detect_explicit_crisis(text):
     assert crisis.detect_crisis(text) is True
@@ -96,6 +100,11 @@ def test_detect_explicit_crisis(text):
     "今天看了自杀预防的讲座，很受触动",
     "I am not suicidal, just exhausted and sad",
     "聊聊怎么预防自杀这个话题吧",
+    "我不是想自杀，只是好奇",
+    "我不想死，我只是太累了",
+    "我不想傷害自己，我想好好活著",
+    "I don't want to kill myself, I just need rest",
+    "我不會自殺的，你放心",
 ])
 def test_detect_no_false_positive(text):
     assert crisis.detect_crisis(text) is False
@@ -131,14 +140,16 @@ def test_crisis_letter_expedited_with_resources_and_template_reply():
     # ...and the reply is due today, not after the slow cycle.
     assert body["reply_due_at"] == date.today().isoformat()
 
-    # Reply generation must NOT call the LLM for a crisis letter.
+    # Template reply is delivered SYNCHRONOUSLY at send time (no
+    # hourly-scheduler window), and process-due afterwards must not
+    # reply again or double-count.
+    assert body["status"] == "replied"
     with patch("app.replies.generate_reply_text",
                side_effect=AssertionError("LLM must not be called")):
         r = client.post("/api/v1/letters/process-due", json={},
                         headers=_auth(tok))
     assert r.status_code == 200, r.text
-    assert r.json()["replied"] == 1
-    assert r.json()["details"][0]["code"] == "crisis_referral"
+    assert r.json()["replied"] == 0
 
     r = client.get("/api/v1/letters?character_id=P01", headers=_auth(tok))
     replies = [l for l in r.json() if l["direction"] == "ai"]
@@ -171,3 +182,100 @@ def test_sad_letter_uses_normal_llm_path():
     assert gen.called
     assert r.json()["replied"] == 1
     assert "code" not in r.json()["details"][0]
+
+
+# ---------- cross-round isolation (P0) + idempotency + rejection ----------
+
+def test_crisis_content_never_enters_later_llm_context_or_memory():
+    tok, device_id = _registered("crisis3@example.com")
+    before = _crisis_count()
+    r = _send(tok, CRISIS_LETTER)
+    assert r.status_code == 201, r.text
+    assert _crisis_count() == before + 1
+    # Next ordinary letter's reply context must not contain the
+    # crisis original NOR the template reply.
+    ctx = build_reply_context(device_id, "P01")
+    assert "想自杀" not in ctx
+    assert "撑不下去" not in ctx
+    assert "12356" not in ctx
+    # Consolidation prompt must not contain them either.
+    captured = {}
+
+    def fake_chat(system, user, **kw):
+        captured["user"] = user
+        return '{"memories": [], "persona_summary": ""}'
+
+    with patch("app.evolution.chat_complete", side_effect=fake_chat):
+        out = evolution.run_consolidation(device_id, "P01", force=True)
+    assert out["status"] == "done"
+    # Only crisis letters existed -> filtered to no events -> no LLM call,
+    # or if called, prompt is clean either way.
+    if "user" in captured:
+        assert "想自杀" not in captured["user"]
+        assert "12356" not in captured["user"]
+
+
+def test_rejected_crisis_letter_still_carries_resources():
+    # Anonymous (unregistered) device: send refused 403, but the
+    # error body must still carry crisis_resources.
+    r = client.post("/api/v1/auth/device", json={"device_id": "crisis-anon-1"})
+    assert r.status_code == 200, r.text
+    anon_tok = r.json()["token"]
+    r = _send(anon_tok, CRISIS_LETTER)
+    assert r.status_code == 403, r.text
+    numbers = [x["number"] for x in r.json()["crisis_resources"]]
+    assert "12356" in numbers
+    # Registered user hitting the daily cap with a crisis letter.
+    tok, _ = _registered("crisis4@example.com")
+    assert _send(tok, SAD_LETTER).status_code == 201
+    r = _send(tok, CRISIS_LETTER)
+    assert r.status_code in (409, 429), r.text
+    assert "12356" in [x["number"] for x in r.json()["crisis_resources"]]
+
+
+def test_crisis_reply_idempotent_under_repeat_processing():
+    tok, device_id = _registered("crisis5@example.com")
+    before = _crisis_count()
+    assert _send(tok, CRISIS_LETTER).status_code == 201
+    for _ in range(3):
+        r = client.post("/api/v1/letters/process-due",
+                        json={"date": "2999-01-01"}, headers=_auth(tok))
+        assert r.status_code == 200, r.text
+        assert r.json()["replied"] == 0
+    thread = database.list_thread(device_id, "P01")
+    assert len([l for l in thread if l["direction"] == "ai"]) == 1
+    assert _crisis_count() == before + 1
+    # Atomic claim: second claim of the same letter returns None.
+    user_letter = [l for l in thread if l["direction"] == "user"][0]
+    assert database.mark_letter_replied(device_id, user_letter["id"]) is None
+
+
+def test_unknown_crisis_region_raises():
+    with pytest.raises(ValueError):
+        crisis.crisis_resources("XX")
+    assert crisis.crisis_resources("CN")[0]["number"] == "12356"
+    assert "服务时间以当地公布为准" in crisis.crisis_reply_text("林澈")
+    assert "当地紧急电话" in crisis.crisis_reply_text("林澈")
+
+
+def test_anonymous_read_only_permission_matrix():
+    r = client.post("/api/v1/auth/device", json={"device_id": "crisis-anon-2"})
+    anon = _auth(r.json()["token"])
+    assert client.post("/api/v1/letters/1/read", headers=anon).status_code == 403
+    assert client.post("/api/v1/letters/process-due", json={},
+                       headers=anon).status_code == 403
+    assert client.post("/api/v1/relationships/P01/end",
+                       headers=anon).status_code == 403
+    assert client.post("/api/v1/relationships/P01/reconnect",
+                       headers=anon).status_code == 403
+    assert client.post("/api/v1/referrals",
+                       json={"referred_device_id": "someone-else"},
+                       headers=anon).status_code == 403
+    # Registered user passes the same gates (process-due + referral).
+    tok, _ = _registered("crisis6@example.com")
+    assert client.post("/api/v1/letters/process-due", json={},
+                       headers=_auth(tok)).status_code == 200
+    r = client.post("/api/v1/referrals",
+                    json={"referred_device_id": "crisis-anon-2"},
+                    headers=_auth(tok))
+    assert r.status_code == 201, r.text

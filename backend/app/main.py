@@ -65,13 +65,16 @@ from .errors import (
 )
 from .llm import list_llm_providers
 from .membership import PHASE1_FREE, delivery_stage, expected_reply_at, reply_due_date, tier_for
-from .replies import process_due_replies
+from .replies import deliver_crisis_reply, process_due_replies
 
 logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    # Fail loud at startup on an unsupported CRISIS_REGION instead of
+    # silently showing another region's hotlines (see crisis.py).
+    crisis.crisis_resources()
     database.init_db()
     # Reply scheduler (Bug 1 fix): in-process daemon thread, first pass
     # immediately (clears the backlog of already-due letters), then
@@ -446,6 +449,20 @@ def _is_registered(device_id: str) -> bool:
     return database.get_user_by_device(device_id) is not None
 
 
+def _require_registered(device_id: str) -> None:
+    """Gate every side-effecting user API behind registration.
+
+    Anonymous devices are read-only browsing: no sending, reading
+    (points), manual reply processing, relationship changes, or
+    referrals. Same error code as the send-letter gate.
+    """
+    if not _is_registered(device_id):
+        raise ApiError(
+            403, "anonymous_letter_forbidden",
+            "发信需要注册邮箱账号，匿名浏览只能看看",
+        )
+
+
 def _resolve_link_device(device_id: str | None, device_token: str | None) -> str | None:
     """Anonymous device the client asks to migrate, if any. A
     device_token (anonymous bearer token) proves ownership and wins; a
@@ -803,6 +820,14 @@ def get_character(character_id: str, device_id: str = Depends(get_current_device
 
 @app.post("/api/v1/letters", status_code=status.HTTP_201_CREATED)
 def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
+    # Crisis detection runs BEFORE every business-rule rejection:
+    # if this letter is refused (anonymous, unanswered letter, daily
+    # cap, locked character, slot limit), the error response still
+    # carries crisis_resources so help information reaches the user.
+    is_crisis = crisis.detect_crisis(body.text)
+    crisis_extra = (
+        {"crisis_resources": crisis.crisis_resources()} if is_crisis else None
+    )
     # Sending needs an email-registered account: anonymous browsing is
     # read-only. Registered-but-unverified accounts CAN send (only
     # password change / recovery require verification).
@@ -810,6 +835,7 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
         raise ApiError(
             403, "anonymous_letter_forbidden",
             "发信需要注册邮箱账号，匿名浏览只能看看",
+            extra=crisis_extra,
         )
     ok, problems = validate_user_letter(body.text)
     if not ok:
@@ -820,13 +846,13 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
             code = "letter_too_long"
         else:
             code = "invalid_letter"
-        raise ApiError(400, code, detail)
+        raise ApiError(400, code, detail, extra=crisis_extra)
     character_id = body.character_id.strip()
     char = database.get_character(character_id)
     if not char:
-        raise ApiError(404, "character_not_found", "character not found")
+        raise ApiError(404, "character_not_found", "character not found", extra=crisis_extra)
     if character_id not in database.unlocked_character_ids(device_id):
-        raise ApiError(403, "character_locked", "character is locked; unlock it first")
+        raise ApiError(403, "character_locked", "character is locked; unlock it first", extra=crisis_extra)
     device, tier = _device_plan(device_id)
 
     # 1. Turn-taking: one outstanding letter per character (checked
@@ -836,12 +862,14 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
         raise ApiError(
             409, "unanswered_letter",
             "this character has an unanswered letter; wait for the reply before writing again",
+            extra=crisis_extra,
         )
     # 2. Daily send cap (per user per day, not per character).
     if database.count_today_sends(device_id) >= tier["daily_send_cap"]:
         raise ApiError(
             429, "daily_send_limit",
             f"daily send limit reached ({tier['daily_send_cap']} letter(s) per day for the {device['plan']} plan)",
+            extra=crisis_extra,
         )
     # 3. Relationship must be active (auto-start if a slot is free).
     rel = database.get_relationship(device_id, character_id)
@@ -852,16 +880,14 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
             # start_relationship only raises for the slot limit; the
             # handler would infer the same code, but attach it
             # explicitly so the code never depends on message text.
-            raise ApiError(409, "active_character_limit", str(e)) from e
+            raise ApiError(409, "active_character_limit", str(e), extra=crisis_extra) from e
 
     is_first = database.count_user_letters(device_id, character_id) == 0
-    # Crisis protocol: explicit self-harm / suicidal expression is
-    # expedited to a same-day template reply (see crisis.py /
-    # replies.py) instead of the slow 1-3 day cycle, and the
-    # resources are returned in THIS response so help information
-    # never waits for the reply. Detection itself records nothing;
-    # the aggregate counter is recorded once at reply time.
-    is_crisis = crisis.detect_crisis(body.text)
+    # Crisis protocol: explicit self-harm / suicidal expression gets
+    # the fixed template reply SYNCHRONOUSLY below (no waiting for
+    # the hourly scheduler), and the resources are also returned in
+    # THIS response. The aggregate counter is recorded once, inside
+    # deliver_crisis_reply's atomic claim.
     due = date.today() if is_crisis else reply_due_date(
         date.today(), device["plan"], is_first,
     )
@@ -871,6 +897,14 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
     database.award_point(device_id, "write", ref_id=str(letter["id"]))
     database.mark_referral_successful(device_id)
     evolution.after_interaction(device_id, character_id, event="letter")
+    if is_crisis:
+        # Synchronous template reply: the user sees hotlines in the
+        # thread immediately, not up to an hour later when the
+        # scheduler next runs. process_due_replies remains as the
+        # fallback for letters queued before this shipped, and the
+        # atomic claim prevents any double reply / double count.
+        deliver_crisis_reply(device_id, letter, char["name"])
+        letter = database.get_letter(device_id, letter["id"]) or letter
     result = _public_letter(letter, device["plan"])
     if is_crisis:
         result["crisis_resources"] = crisis.crisis_resources()
@@ -923,6 +957,7 @@ def get_letter(letter_id: int, device_id: str = Depends(get_current_device)):
 
 @app.post("/api/v1/letters/{letter_id}/read")
 def read_letter(letter_id: int, device_id: str = Depends(get_current_device)):
+    _require_registered(device_id)
     letter = database.get_letter(device_id, letter_id)
     if not letter:
         raise ApiError(404, "letter_not_found", "letter not found")
@@ -944,6 +979,9 @@ def read_letter(letter_id: int, device_id: str = Depends(get_current_device)):
 
 @app.post("/api/v1/letters/process-due")
 def process_due(body: ProcessDueIn | None = None, device_id: str = Depends(get_current_device)):
+    # User-device endpoint (not admin): anonymous read-only devices
+    # have no letters to process and must not trigger generation.
+    _require_registered(device_id)
     day = (body.date if body else None) or date.today().isoformat()
     try:
         date.fromisoformat(day)
@@ -961,6 +999,7 @@ def list_relationships(device_id: str = Depends(get_current_device)):
 
 @app.post("/api/v1/relationships/{character_id}/end")
 def end_relationship(character_id: str, device_id: str = Depends(get_current_device)):
+    _require_registered(device_id)
     rel = database.end_relationship(device_id, character_id)
     if not rel:
         raise ApiError(404, "relationship_not_found", "relationship not found")
@@ -973,6 +1012,7 @@ def end_relationship(character_id: str, device_id: str = Depends(get_current_dev
 
 @app.post("/api/v1/relationships/{character_id}/reconnect")
 def reconnect_relationship(character_id: str, device_id: str = Depends(get_current_device)):
+    _require_registered(device_id)
     device, tier = _device_plan(device_id)
     try:
         rel = database.reconnect_relationship(
@@ -1015,6 +1055,7 @@ def get_unlocks(device_id: str = Depends(get_current_device)):
 
 @app.post("/api/v1/referrals", status_code=status.HTTP_201_CREATED)
 def record_referral(body: ReferralIn, device_id: str = Depends(get_current_device)):
+    _require_registered(device_id)
     try:
         return database.record_referral(device_id, body.referred_device_id.strip())
     except ValueError as e:

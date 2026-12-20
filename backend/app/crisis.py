@@ -38,11 +38,11 @@ from .config import settings
 CRISIS_RESOURCES: dict[str, list[dict[str, str]]] = {
     "CN": [
         {"name": "全国统一心理援助热线", "number": "12356",
-         "note": "24 小时"},
+         "note": "服务时间以当地公布为准"},
         {"name": "北京心理危机研究与干预中心", "number": "010-82951332",
          "note": "24 小时"},
         {"name": "紧急情况", "number": "110 / 120",
-         "note": "如有立即危险，请先拨打"},
+         "note": "如有立即危险，请先拨打，或拨打当地紧急电话"},
     ],
     # Reserved for overseas deployment; verify local numbers first.
     "US": [
@@ -57,8 +57,10 @@ CRISIS_RESOURCES: dict[str, list[dict[str, str]]] = {
 # discussing prevention does not trigger the protocol.
 _NEGATIONS = [
     "不想自杀", "不会自杀", "没想过自杀", "没有想自杀", "从没想过自杀",
+    "不是想自杀", "我不想死", "我不想伤害自己",
     "自杀预防", "预防自杀", "防止自杀", "珍爱生命", "远离自杀",
     "not suicidal", "don't want to die", "do not want to die",
+    "don't want to kill myself", "do not want to kill myself",
     "never kill myself", "suicide prevention", "prevent suicide",
 ]
 
@@ -79,8 +81,22 @@ _CRISIS_PHRASES_EN = [
 ]
 
 
+# Minimal traditional -> simplified map covering every character the
+# phrase / negation lists above rely on, so traditional-Chinese
+# letters ("我真的想自殺了") match the same lists. Deliberately not a
+# general converter.
+_TRAD_TO_SIMP = str.maketrans({
+    "殺": "杀", "盡": "尽", "輕": "轻", "著": "着", "沒": "没",
+    "結": "结", "殘": "残", "傷": "伤", "尋": "寻", "見": "见",
+    "會": "会", "過": "过", "從": "从", "預": "预", "愛": "爱",
+    "遠": "远", "麼": "么", "麽": "么", "還": "还", "這": "这",
+    "個": "个", "們": "们", "為": "为", "厭": "厌", "絕": "绝",
+    "裡": "里",
+})
+
+
 def _normalize(text: str) -> str:
-    return re.sub(r"\s+", " ", text.lower()).strip()
+    return re.sub(r"\s+", " ", text.lower().translate(_TRAD_TO_SIMP)).strip()
 
 
 def detect_crisis(text: str) -> bool:
@@ -88,7 +104,10 @@ def detect_crisis(text: str) -> bool:
     clean = _normalize(text)
     compact = clean.replace(" ", "")
     for neg in _NEGATIONS:
-        clean = clean.replace(neg, "")
+        # Replace with a space, not "": deleting an English negation
+        # outright could glue the neighbouring words into a phrase
+        # that was never written.
+        clean = clean.replace(neg, " ")
         compact = compact.replace(neg.replace(" ", ""), "")
     if any(p in compact for p in _CRISIS_PHRASES_CN):
         return True
@@ -96,9 +115,29 @@ def detect_crisis(text: str) -> bool:
 
 
 def crisis_resources(region: str | None = None) -> list[dict[str, str]]:
-    """Resource list for the deployment region (default from env)."""
+    """Resource list for the deployment region (default from env).
+
+    Unknown region raises instead of silently falling back to CN:
+    showing another country's hotlines to a person in crisis is
+    worse than a loud configuration error at deploy time. Deployment
+    MUST set CRISIS_REGION explicitly to a supported region.
+    """
     key = (region or settings.CRISIS_REGION or "CN").upper()
-    return CRISIS_RESOURCES.get(key, CRISIS_RESOURCES["CN"])
+    if key not in CRISIS_RESOURCES:
+        raise ValueError(
+            f"unknown CRISIS_REGION {key!r}; supported: "
+            + ", ".join(sorted(CRISIS_RESOURCES))
+        )
+    return CRISIS_RESOURCES[key]
+
+
+def is_crisis_template(text: str) -> bool:
+    """True for our own fixed crisis template reply (AI direction).
+
+    Used to keep the template itself out of later LLM context /
+    memory consolidation, same as the user's crisis letter.
+    """
+    return "全国统一心理援助热线" in text or "Suicide and Crisis Lifeline" in text
 
 
 def crisis_reply_text(character_name: str, region: str | None = None) -> str:
@@ -123,9 +162,10 @@ def crisis_reply_text(character_name: str, region: str | None = None) -> str:
         f"{lines}\n\n"
         "如果你身边有可以信任的人，请把你现在的感受告诉他，请他陪你"
         "待一会儿；如果一时找不到人，就先拨上面的电话。如果你觉得"
-        "自己可能马上会伤害自己，请先拨紧急电话，或者去最近的医院"
-        "急诊，先让自己处在安全的地方。\n\n"
-        "我会在这里继续给你写信。但这一封信最想说的是：请先让真人"
-        "帮你度过这一刻。等你缓过来一点，再慢慢把后来的事写给我，"
-        "我都愿意听。"
+        "自己可能马上会伤害自己，请先拨紧急电话（或当地紧急电话），"
+        "或者去最近的医院急诊，先让自己处在安全的地方。\n\n"
+        "这一封信最想说的是：请先让真人帮你度过这一刻——联系你信任"
+        "的人，或者上面的专业热线。不要把我这个虚拟人物当成唯一的"
+        "支持，我能做的只有写下这些话，真正能陪你、帮你的是现实里"
+        "的人。等你缓过来一点，再慢慢把后来的事写给我，我都愿意听。"
     )

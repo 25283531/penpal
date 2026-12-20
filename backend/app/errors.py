@@ -212,9 +212,13 @@ class ApiError(HTTPException):
     """
 
     def __init__(self, status_code: int, code: str, detail: str,
-                 headers: dict | None = None):
+                 headers: dict | None = None, extra: dict | None = None):
         super().__init__(status_code=status_code, detail=detail, headers=headers)
         self.code = code
+        # Extra top-level fields merged into the error body (e.g.
+        # crisis_resources on a rejected crisis letter, so help
+        # information reaches the user even when the send is refused).
+        self.extra = extra or {}
 
 
 def code_for_exception(exc: HTTPException) -> str:
@@ -233,9 +237,11 @@ async def http_exception_handler(request: Request, exc: HTTPException) -> JSONRe
     """Replace FastAPI's default handler: same ``detail`` + status,
     plus a top-level ``code``. Original headers (e.g. Retry-After)
     are preserved."""
+    content = {"detail": exc.detail, "code": code_for_exception(exc)}
+    content.update(getattr(exc, "extra", None) or {})
     return JSONResponse(
         status_code=exc.status_code,
-        content={"detail": exc.detail, "code": code_for_exception(exc)},
+        content=content,
         headers=getattr(exc, "headers", None),
     )
 

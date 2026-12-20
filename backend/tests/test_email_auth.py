@@ -60,7 +60,7 @@ def _captcha():
     return token, code
 
 
-def _register(email: str, password: str = "password123", age: int = 30,
+def _register(email: str, password: str = "password123",
                display_name: str = "阿辉"):
     token, code = _captcha()
     r = client.post("/api/v1/auth/register", json={

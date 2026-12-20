@@ -83,3 +83,37 @@
 - 热线号码需部署时按地区复核（12356 为全国统一心理援助热线、010-82951332 为北京中心，均按任务给定写入，未独立拨测）。
 - 旧客户端若仍以 age-only 注册会被拒并看到 AGE_INVALID 文案（文案未专门解释需填出生日期），属预期行为，文案可后续优化。
 - 未编译 App、未真机验证、未部署。
+
+---
+
+## 第二轮整改（两家核查意见合并，2026-12-20 晚）
+
+第一家：1 P0 / 3 P1 / 5 P2。第二家追加：App 出生日期注册 P0 等。逐项处理：
+
+### 第一家
+- **P0 危机原文跨轮进 LLM**：已修。`context.build_reply_context`（及 dict 版）过滤用户危机信与 AI 危机模板回信（不留占位）；`evolution.run_consolidation` 过滤 events 中危机信/模板（用全文检测，避开 events_since 120 字截断）。回归测试断言下一轮上下文与 consolidation prompt 均不含危机原文与热线。
+- **P1-1 App 文案 14 岁**：已修。err_age_invalid 中英改为 18+ 出生日期口径；ErrorMessages DETAIL_RULES 补 `birth_date is required`。
+- **P1-2 危机回信时序空窗**：已修。`send_letter` 命中危机同步落库模板回信（`replies.deliver_crisis_reply`），不等小时级 scheduler；process-due 保留兜底。
+- **P1-3 繁体漏检+英文拼词**：已修。`_normalize` 极简繁转简映射覆盖词表/否定词表用字；英文否定剥离改空格替换。补繁体命中、繁体否定不误报、英文否定不误报测试。
+- **P2 referrals 匿名拦截**：已修（并入第二家权限矩阵）。
+- **P2 否定词补充**：已补「不是想自杀」「don't want to kill myself」（及 do not 版）；转折句「我不是想自杀，我是真的想死」仍命中，有测试。
+- **P2 紧急提示**：模板与资源 note 补「或当地紧急电话」。
+- **P2 老账号发信测试**：已补 POST /letters 201。
+- **P2 scheduler 并发锁**：未做独立锁；但第二家幂等整改的原子领取（见下）已消除重复回信/双计竞态，scheduler 本身的并发调度仍属既有架构问题，留待后续批次。
+
+### 第二家
+- **P0 App 出生日期注册**：已修。从主工作区暂存区只读导出 patch 并入本分支（ErrorMessages 手工合并）：AccountScreen 出生日期输入+日期选择、checkBirthDate 本地校验、按钮以 OfAge 为条件（不再 age>=14）、Repository/ViewModel 传 birthDate、RegisterRequest.birthDate 序列化为 birth_date；后端仍独立算年龄。含 BirthDateTest/ErrorMessagesTest 新增用例。**App 单元测试未能运行**：本机无 Java/Android SDK（java: command not found）；已跑 app/check_strings.py 全过。需在有 Android 环境处补跑 testDebugUnitTest 与编译。
+- **P1 危机热线进 App**：已修。LetterDto.crisisResources；WriteLetterViewModel 成功/失败两路都取热线，WriteLetterScreen 立即 AlertDialog 展示（中英文案）。后端危机检测提前到业务规则之前：未注册/已有未回复/超上限/未解锁/名额满/内容不合法被拒时，错误响应经 ApiError.extra 附带 crisis_resources；有后端测试（匿名 403 与每日上限两路）。
+- **P1 匿名只读权限矩阵**：已修。`_require_registered` 统一覆盖 read_letter、process_due（核对为用户设备鉴权、非管理员用途）、end/reconnect_relationship、record_referral；匿名 403 anonymous_letter_forbidden，已注册正常，有矩阵测试。
+- **P1 危机回信幂等**：已修。`mark_letter_replied` 改原子领取（UPDATE 带 status='in_transit' 并查 rowcount），领取成功才建回信与记计数；普通 LLM 回信同样先领取再落库。重复 process-due 测试：只一封回信、计数只记一次、二次领取返回 None。
+- **P1 地区热线**：12356 note 改「服务时间以当地公布为准」；未知 CRISIS_REGION 抛 ValueError 不再静默回退 CN，lifespan 启动时即校验（部署须显式配置 CRISIS_REGION 为 CN/US 之一）；有测试。
+- **P2 否定词**：补「我不想死」「我不想伤害自己」，有测试。
+- **P2 模板运行时校验**：`deliver_crisis_reply` 经 `_crisis_text` 调用 validate_reply，失败记内部错误日志并降级为更简安全模板（同热线、同 AI 身份披露），降级模板再失败则仍发原模板——危机回信永不因校验失败而缺席。
+- **P2 模板结尾**：改为强调现实支持（联系信任的人/专业热线、不把虚拟人物当唯一支持），AI 身份与热线段不变。
+- **P2 测试 helper 清理**：删除 test_account_linking/test_penpal/test_photos/test_letters_read_delivery/test_error_codes/test_email_auth 中无效 age 参数（已核对全部调用方均为默认年龄）。
+- **隐私政策删承诺指控**：第二家已撤销；已核对两项承诺仍在两份副本中，本轮未动隐私文本。
+
+### 本轮测试
+- 后端全量 pytest：**135 passed**（上轮 122，新增 13），2 warnings（既有弃用警告）。
+- App：check_strings.py 全过；单元测试/编译因无 Java/Android SDK 未跑（见上）。
+- 未合 main、未部署、未真机验证。

@@ -23,7 +23,7 @@ SQLite + rule-based decay + at most one LLM call per pair per day.
 import json
 from datetime import date, datetime, timedelta, timezone
 
-from . import database
+from . import crisis, database
 from .content_filter import BANNED_WORDS
 from .llm import LLMError, LLMNotConfigured, chat_complete
 
@@ -296,6 +296,21 @@ def run_consolidation(device_id: str, character_id: str, force: bool = False) ->
     try:
         last_run = database.get_consolidation_last_run(device_id, character_id)
         events = database.events_since(device_id, character_id, last_run)
+        # Crisis isolation across rounds: a crisis letter (and our
+        # template reply) must never be distilled into persona
+        # memory by a LATER consolidation. events_since truncates to
+        # 120 chars, so detect on the full text from list_thread.
+        full_text = {lt["id"]: lt["text"]
+                     for lt in database.list_thread(device_id, character_id)}
+        events["letters"] = [
+            lt for lt in events["letters"]
+            if not (
+                (lt["direction"] == "user"
+                 and crisis.detect_crisis(full_text.get(lt["id"], lt["text"])))
+                or (lt["direction"] != "user"
+                    and crisis.is_crisis_template(full_text.get(lt["id"], lt["text"])))
+            )
+        ]
         deduped = _dedupe_memories(device_id, character_id)
         fade = apply_fading(device_id, character_id)
         has_events = bool(events["letters"])

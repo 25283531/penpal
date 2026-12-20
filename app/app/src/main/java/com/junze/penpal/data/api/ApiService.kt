@@ -68,7 +68,12 @@ data class CaptchaResult(
 data class RegisterRequest(
     val email: String,
     val password: String,
-    val age: Int,
+    /**
+     * Date of birth, YYYY-MM-DD (required). The backend refuses under-18s
+     * with 400 + code `age_under_18`. Serialised as `birth_date` by the
+     * LOWER_CASE_WITH_UNDERSCORES policy in ApiClient.
+     */
+    val birthDate: String,
     val captchaToken: String,
     val captchaText: String,
     /** Virtual-world name (required): 1-20 chars, Chinese / letters / digits. */
@@ -231,6 +236,13 @@ data class CharacterDto(
 
 // ---------- Letters (exists in M0) ----------
 
+/** One crisis hotline entry (backend crisis_resources). */
+data class CrisisResourceDto(
+    val name: String,
+    val number: String,
+    val note: String? = null
+)
+
 data class LetterDto(
     val id: Int,
     val characterId: String,
@@ -255,7 +267,10 @@ data class LetterDto(
     /** 在途阶段英文枚举，如 "delivered" / "on_the_way" / "replying"。 */
     val deliveryStage: String? = null,
     /** 诗意中文状态，后端原样返回，客户端不编进度。 */
-    val deliveryStageText: String? = null
+    val deliveryStageText: String? = null,
+    /** Present only on the send response for a crisis letter: hotlines
+     * to show immediately in a dialog. Never persisted locally. */
+    val crisisResources: List<CrisisResourceDto>? = null
 )
 
 data class SendLetterRequest(

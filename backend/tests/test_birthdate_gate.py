@@ -289,6 +289,13 @@ def test_old_account_unaffected_by_new_gate():
     me = client.get("/api/v1/auth/me",
                     headers={"Authorization": f"Bearer {login.json()['token']}"})
     assert me.status_code == 200, me.text
+    # Legacy account can still send letters (never re-gated).
+    sent = client.post(
+        "/api/v1/letters",
+        json={"character_id": "P01", "text": "老账号的一封信，聊聊近况。"},
+        headers={"Authorization": f"Bearer {login.json()['token']}"},
+    )
+    assert sent.status_code == 201, sent.text
     # A pre-existing legacy device still authenticates as before,
     # with or without the old age-only payload.
     _seed_legacy_account("bd-oldanon@example.com", "bd-old-anon-16", 16)

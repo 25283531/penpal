@@ -1403,17 +1403,29 @@ def _character_read_at(created_at: str | None, replied_at: str) -> str | None:
 
 
 def mark_letter_replied(device_id: str, letter_id: int) -> dict | None:
+    """Atomically claim a user letter for replying.
+
+    The UPDATE only fires while status is still 'in_transit', so
+    concurrent processors (manual process-due vs scheduler, or the
+    synchronous crisis reply vs both) cannot each produce a reply:
+    exactly one caller gets the letter back, the rest get None and
+    must not create a reply or record counters. Callers claim
+    BEFORE creating the reply letter.
+    """
     letter = get_letter(device_id, letter_id)
     if not letter:
         return None
     replied_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     char_read_at = _character_read_at(letter.get("created_at"), replied_at)
     with connect() as conn:
-        conn.execute(
+        cur = conn.execute(
             "UPDATE letters SET status = 'replied', replied_at = ?,"
-            " character_read_at = ? WHERE id = ? AND device_id = ?",
+            " character_read_at = ? WHERE id = ? AND device_id = ?"
+            " AND status = 'in_transit'",
             (replied_at, char_read_at, letter_id, device_id),
         )
+        if cur.rowcount == 0:
+            return None
     return get_letter(device_id, letter_id)
 
 
