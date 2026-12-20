@@ -323,7 +323,11 @@
         <label>内容</label><textarea id="new-msg-body"></textarea>
         <br><button class="btn" id="new-msg-btn">创建消息</button>
 
-        <h3><span class="no">二</span>活动管理</h3>
+        <h3><span class="no">二</span>人物交流行为特征（长期约束）</h3>
+        <p class="muted">每位人物回信时长期遵守的交流方式，注入回信上下文。清空保存即恢复种子定稿。</p>
+        <div id="characters-list"></div>
+
+        <h3><span class="no">三</span>活动管理</h3>
         <div id="activities-list"></div>
         <label>标题</label><input type="text" id="new-act-title">
         <label>内容</label><textarea id="new-act-body"></textarea>
@@ -542,6 +546,23 @@ async function loadOps() {
   ).join("") || `<p class="muted">暂无活动</p>`;
 }
 
+async function loadCharacters() {
+  const chars = await api("/api/v1/admin/characters");
+  $("characters-list").innerHTML = chars.map(c =>
+    `<div class="item"><b>${esc(c.id)} · ${esc(c.name)}</b> <span class="muted">${esc(c.occupation || "")}</span>` +
+    `<textarea id="ip-${esc(c.id)}" rows="2" maxlength="500">${esc(c.interaction_personality)}</textarea>` +
+    `<br><button class="btn" data-ip-save="${esc(c.id)}">保存</button></div>`
+  ).join("") || `<p class="muted">暂无人物</p>`;
+  document.querySelectorAll("[data-ip-save]").forEach(b => b.addEventListener("click", async () => {
+    const id = b.getAttribute("data-ip-save");
+    try {
+      await api(`/api/v1/admin/characters/${id}/interaction-personality`,
+        { method: "PUT", body: JSON.stringify({ text: $("ip-" + id).value }) });
+      toast("已保存 " + id);
+    } catch (e) { toast("保存失败：" + e.message); }
+  }));
+}
+
 async function loadKeyStatus() {
   const ks = await api("/api/v1/admin/key-status");
   cards($("key-status"), [
@@ -558,6 +579,7 @@ async function loadAll() {
   await loadSubscriptions();
   await loadStoreConfig();
   await loadOps();
+  await loadCharacters();
   await loadKeyStatus();
   await loadLetters();
   await loadAudit();

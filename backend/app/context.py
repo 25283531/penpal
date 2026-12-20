@@ -36,6 +36,14 @@ def build_reply_context(device_id: str, character_id: str) -> str:
         f"写信风格：{char['writing_style']}"
     )
     parts.append(f"【人生经历（定稿）】{char['life_history']}")
+    # Long-term interaction constraint: how this character behaves in
+    # every letter, not just a profile blurb. Admin-editable; seed
+    # value is the fallback (see database._decode_character).
+    interaction = (char.get("interaction_personality") or "").strip()
+    if interaction:
+        parts.append(
+            f"【交流行为特征（长期约束）】{interaction}"
+            "每一封回信都按这个方式与对方交流，不要因为话题变化就换一种人格。")
 
     # How to address the user: registered users chose a virtual-world
     # name — use it naturally, not every sentence. Anonymous users have
@@ -109,8 +117,10 @@ def build_reply_context_dict(device_id: str, character_id: str) -> dict:
     summary = persona["summary"]
     if crisis.contains_crisis_content(summary):
         summary = ""
+    char = database.get_character(character_id) or {}
     return {
         "character_id": character_id,
+        "interaction_personality": char.get("interaction_personality"),
         "persona": {
             "stage": persona["relationship_stage"],
             "summary": summary,

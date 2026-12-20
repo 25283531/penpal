@@ -782,3 +782,34 @@ def admin_billing_config(request: Request):
     secret values are never returned."""
     require_admin(request)
     return _store_config_status()
+
+
+class InteractionPersonalityIn(BaseModel):
+    text: str = Field(default="", max_length=500)
+
+
+@router.get("/characters")
+def admin_characters(request: Request):
+    """Character interaction constraints for viewing/editing.
+    Character definitions only — no user data."""
+    require_admin(request)
+    return [
+        {"id": c["id"], "name": c["name"], "occupation": c.get("occupation"),
+         "interaction_personality": c.get("interaction_personality") or ""}
+        for c in database.list_characters()
+    ]
+
+
+@router.put("/characters/{character_id}/interaction-personality")
+def admin_update_interaction_personality(
+        character_id: str, body: InteractionPersonalityIn, request: Request):
+    """Edit a character's long-term interaction constraint. Empty text
+    clears the override and the seed value applies again."""
+    require_admin(request)
+    updated = database.update_character_interaction_personality(
+        character_id, body.text)
+    if updated is None:
+        raise ApiError(404, "not_found", "character not found")
+    return {"id": updated["id"], "name": updated["name"],
+            "interaction_personality":
+                updated.get("interaction_personality") or ""}

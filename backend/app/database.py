@@ -72,6 +72,7 @@ CREATE TABLE IF NOT EXISTS characters (
     personality TEXT NOT NULL,
     hobbies TEXT NOT NULL,
     writing_style TEXT NOT NULL,
+    interaction_personality TEXT,
     topics TEXT NOT NULL,
     boundaries TEXT NOT NULL,
     life_history TEXT NOT NULL,
@@ -395,6 +396,7 @@ def _migrate_columns() -> None:
             ("character_read_at", "TEXT"),
         ],
         "characters": [
+            ("interaction_personality", "TEXT"),
             ("city", "TEXT"),
             ("motto", "TEXT"),
             ("photos", "TEXT"),
@@ -448,15 +450,16 @@ def _seed_characters() -> None:
             conn.execute(
                 "INSERT OR IGNORE INTO characters"
                 " (id, name, age, gender, occupation, appearance, personality,"
-                "  hobbies, writing_style, topics, boundaries, life_history,"
+                "  hobbies, writing_style, interaction_personality, topics, boundaries, life_history,"
                 "  photo_prompt, photo_url, photo_status, city, motto, photos,"
                 "  candid_photos, relationship, unlocked_by_default)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     c["id"], c["name"], c["age"], c["gender"], c["occupation"],
                     c["appearance"], c["personality"],
                     json.dumps(c["hobbies"], ensure_ascii=False),
                     c["writing_style"],
+                    c.get("interaction_personality"),
                     json.dumps(c["topics"], ensure_ascii=False),
                     c["boundaries"], c["life_history"], c["photo_prompt"],
                     c["photo_url"], c["photo_status"],
@@ -467,6 +470,12 @@ def _seed_characters() -> None:
                     c["relationship"],
                     1 if c["unlocked_by_default"] else 0,
                 ),
+            )
+            conn.execute(
+                "UPDATE characters SET interaction_personality = ?"
+                " WHERE id = ? AND (interaction_personality IS NULL"
+                " OR interaction_personality = '')",
+                (c.get("interaction_personality"), c["id"]),
             )
             conn.execute(
                 "UPDATE characters SET city = ?, motto = ?, photos = ?,"
@@ -1266,6 +1275,8 @@ def _decode_character(row: dict) -> dict:
     if not isinstance(candid, list):
         candid = []
     seed = BY_ID.get(row.get("id") or "")
+    if seed and not row.get("interaction_personality"):
+        row["interaction_personality"] = seed.get("interaction_personality")
     if seed:
         # Rows seeded before the photos went live still carry
         # placeholders (photo_url NULL / status "pending"): prefer the
@@ -1301,6 +1312,19 @@ def get_character(character_id: str) -> dict | None:
             "SELECT * FROM characters WHERE id = ?", (character_id,)
         ).fetchone()
     return _decode_character(dict(row)) if row else None
+
+
+def update_character_interaction_personality(
+        character_id: str, text: str) -> dict | None:
+    """Admin edit of the long-term interaction constraint. Empty text
+    clears the override; _decode_character then falls back to seed."""
+    with connect() as conn:
+        cur = conn.execute(
+            "UPDATE characters SET interaction_personality = ? WHERE id = ?",
+            (text.strip() or None, character_id))
+        if cur.rowcount == 0:
+            return None
+    return get_character(character_id)
 
 
 def character_for_llm(character_id: str, device_id: str) -> dict | None:
