@@ -236,7 +236,11 @@ def _apply_llm_consolidation(device_id: str, character_id: str, data: dict) -> d
         if not isinstance(item, dict):
             continue
         text = str(item.get("text") or "").strip()
-        if not text or len(text) > 200 or _banned(text):
+        if (not text or len(text) > 200 or _banned(text)
+                or crisis.contains_crisis_content(text)):
+            # Output-side guard: never persist crisis content the
+            # model generated on its own (defense in depth; input
+            # filtering already keeps crisis letters out).
             continue
         kind = str(item.get("kind") or "note")
         if kind not in database.MEMORY_KINDS:
@@ -263,7 +267,8 @@ def _apply_llm_consolidation(device_id: str, character_id: str, data: dict) -> d
         added += 1
     persona_updated = False
     summary = str(data.get("persona_summary") or "").strip()
-    if summary and len(summary) <= 200 and not _banned(summary):
+    if (summary and len(summary) <= 200 and not _banned(summary)
+            and not crisis.contains_crisis_content(summary)):
         database.update_persona(device_id, character_id, {"summary": summary})
         persona_updated = True
     return {"added": added, "insight": insight_written, "persona_updated": persona_updated}

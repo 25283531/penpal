@@ -403,3 +403,22 @@ def test_anonymous_unlocks_get_writes_nothing():
     finally:
         conn.close()
     assert n == 0
+
+
+def test_consolidation_output_crisis_content_not_persisted():
+    """Defense in depth: crisis content the LLM generates on its own
+    during consolidation must not be written to memories/summary."""
+    tok, device_id = _registered("crisis10@example.com")
+    database.update_persona(device_id, "P01", {"summary": "我是林澈。"})
+    out = evolution._apply_llm_consolidation(device_id, "P01", {
+        "memories": [
+            {"kind": "note", "text": "他说想自杀，活着没意思"},
+            {"kind": "note", "text": "他喜欢在阳台种薄荷"},
+        ],
+        "persona_summary": "我是林澈。他想自杀，我很担心。",
+    })
+    assert out["added"] == 1 and out["persona_updated"] is False
+    texts = [m["text"] for m in database.list_memories(device_id, "P01")]
+    assert texts == ["他喜欢在阳台种薄荷"]
+    persona = database.get_persona(device_id, "P01")
+    assert "自杀" not in (persona.get("summary") or "")
