@@ -379,6 +379,51 @@ data class UnlocksDto(
     val thresholds: Map<String, List<Int>>? = null
 )
 
+// ---------- Google Play Billing (subscription) ----------
+
+/**
+ * POST /api/v1/billing/google/verify body. The client never grants
+ * anything itself: it forwards the Play purchase token and the
+ * backend verifies it with Google, binds it to the signed-in account
+ * (Authorization header) and answers with the resulting entitlement.
+ * Serialised as purchase_token / product_id by the
+ * LOWER_CASE_WITH_UNDERSCORES policy in ApiClient.
+ */
+data class GoogleVerifyRequest(
+    val purchaseToken: String,
+    val productId: String
+)
+
+/**
+ * Subscription entitlement, returned by POST /billing/google/verify
+ * and GET /billing/entitlement. Every field is nullable except [plan]
+ * so a partial / older backend answer degrades to "free" instead of
+ * crashing the subscription page. [plan]: "free" | "member" |
+ * "premium". [expiresAt] is ISO 8601 when the backend provides it.
+ * No price ever travels in this DTO — prices are shown only from
+ * Play's ProductDetails formatted price.
+ */
+data class EntitlementDto(
+    /** "free" | "member" | "premium" (backend sends tier + plan). */
+    val plan: String = "free",
+    val tier: String? = null,
+    /** True while a paid subscription is in force (active / grace /
+     * canceled-but-not-expired). */
+    val entitled: Boolean? = null,
+    /** active | grace | canceled | on_hold | expired | refunded | none */
+    val status: String? = null,
+    val productId: String? = null,
+    val platform: String? = null,
+    val expiresAt: String? = null,
+    val autoRenew: Boolean? = null,
+    /** Verify response only: Play acknowledgement done server-side. */
+    val acknowledged: Boolean? = null
+) {
+    /** True only when the backend says a paid plan is in force. */
+    val isPaid: Boolean
+        get() = entitled == true && (plan == "member" || plan == "premium")
+}
+
 // ---------- Messages / activities (exist in M0, fetch-on-open) ----------
 
 data class MessageDto(
@@ -530,6 +575,25 @@ interface ApiService {
 
     @GET("unlocks")
     suspend fun getUnlocks(@Header("Authorization") token: String): UnlocksDto
+
+    // ---- Google Play Billing ----
+
+    /** Verify a Play purchase token server-side and bind the resulting
+     * entitlement to this account. Must be idempotent on the backend:
+     * the client re-verifies owned purchases on every app start /
+     * restore, so the same token arrives more than once. */
+    @POST("billing/google/verify")
+    suspend fun verifyGooglePurchase(
+        @Header("Authorization") token: String,
+        @Body request: GoogleVerifyRequest
+    ): EntitlementDto
+
+    /** Current subscription entitlement for this account (the source
+     * of truth for the Me page tier and the subscription page). */
+    @GET("billing/entitlement")
+    suspend fun getEntitlement(
+        @Header("Authorization") token: String
+    ): EntitlementDto
 
     // ---- Messages / activities ----
 

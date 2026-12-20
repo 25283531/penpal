@@ -127,6 +127,10 @@ dependencies {
     // Image loading (character photos served by the backend, Coil + OkHttp)
     implementation(libs.coil.compose)
 
+    // Google Play Billing (subscriptions). The library also merges the
+    // com.android.vending.BILLING permission into the manifest.
+    implementation(libs.billing.ktx)
+
     // Local unit tests (ErrorMessagesTest: backend error -> localised key)
     testImplementation(libs.junit)
     // Navigation tests (GoTabTest): TestNavHostController + Robolectric

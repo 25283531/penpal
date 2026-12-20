@@ -154,9 +154,9 @@
     <string name="account_login_first">请先登录或注册邮箱。</string>
 
     <string name="me_membership">会员</string>
-    <string name="me_membership_free">免费 · 第一阶段全部免费</string>
-    <string name="me_plan_member">会员 · ¥9.9/月</string>
-    <string name="me_plan_premium">高级会员 · ¥19.9/月</string>
+    <string name="me_membership_free">免费版</string>
+    <string name="me_plan_member">会员</string>
+    <string name="me_plan_premium">高级会员</string>
     <string name="me_membership_plan">免费 1 位笔友 · 每天 1 封信 · 首封当天回，之后每 3 天回信</string>
     <string name="me_points">积分</string>
     <string name="me_points_current">当前积分：%1$d</string>
@@ -258,4 +258,40 @@
     <string name="err_conflict">请求冲突，请刷新后重试</string>
     <string name="err_service_unavailable">服务器暂时不可用，请稍后再试</string>
     <string name="err_bad_gateway">服务器响应异常，请稍后再试</string>
+
+    <!-- Subscription (Google Play Billing). Prices are never written
+         here: the page shows Play's formatted price or the
+         sub_price_unavailable placeholder. -->
+    <string name="sub_title">订阅会员</string>
+    <string name="sub_intro">慢信也可以快一点到。订阅后回信每天到达，不再等三天。</string>
+    <string name="sub_current_plan">当前档位</string>
+    <string name="sub_plan_free">免费版</string>
+    <string name="sub_plan_member">会员</string>
+    <string name="sub_plan_premium">高级会员</string>
+    <string name="sub_expires_at">有效期至 %1$s</string>
+    <string name="sub_member_benefits">· 回信每天到达，不再等三天</string>
+    <string name="sub_premium_benefits">· 回信每天到达，不再等三天\n· 可同时与 5 位笔友交往\n· 每天可寄出 5 封信</string>
+    <string name="sub_period_monthly">月付</string>
+    <string name="sub_period_yearly">年付</string>
+    <string name="sub_price_per_month">%1$s / 月</string>
+    <string name="sub_price_per_year">%1$s / 年</string>
+    <string name="sub_price_unavailable">价格暂不可用</string>
+    <string name="sub_subscribe">订阅</string>
+    <string name="sub_current_badge">当前订阅</string>
+    <string name="sub_restore">恢复购买</string>
+    <string name="sub_restoring">正在恢复…</string>
+    <string name="sub_restore_none">没有找到可恢复的订阅</string>
+    <string name="sub_purchase_success">订阅成功，权益已生效</string>
+    <string name="sub_purchase_pending">付款处理中，完成后权益会自动生效</string>
+    <string name="sub_purchase_cancelled">已取消购买</string>
+    <string name="sub_purchase_already_owned">这个 Google 账号已有此订阅，正在为你恢复</string>
+    <string name="sub_purchase_failed">购买未完成，请稍后再试</string>
+    <string name="sub_verify_failed">付款已收到但验证未完成，请检查网络后点「恢复购买」</string>
+    <string name="sub_billing_unavailable">当前设备无法连接 Google Play 订阅服务，价格与购买暂不可用</string>
+    <string name="sub_auto_renew">订阅会自动续费，续费价格以 Google Play 显示为准。可随时在 Google Play 的「订阅」中取消，取消后权益保留到本期结束。</string>
+    <string name="sub_terms">服务条款</string>
+    <string name="sub_privacy">隐私协议</string>
+    <string name="sub_register_first">订阅权益绑定邮箱账号，请先注册或登录</string>
+    <string name="me_subscription_entry">订阅会员</string>
+    <string name="me_subscription_hint">回信每天到达；高级会员可同时与 5 位笔友交往</string>
 </resources>

@@ -154,9 +154,9 @@
     <string name="account_login_first">Please sign in or register with an email first.</string>
 
     <string name="me_membership">Membership</string>
-    <string name="me_membership_free">Free · Everything is free in phase 1</string>
-    <string name="me_plan_member">Member · ¥9.9/month</string>
-    <string name="me_plan_premium">Premium · ¥19.9/month</string>
+    <string name="me_membership_free">Free</string>
+    <string name="me_plan_member">Member</string>
+    <string name="me_plan_premium">Premium</string>
     <string name="me_membership_plan">Free: 1 pen pal · 1 letter a day · first reply same day, then every 3 days</string>
     <string name="me_points">Points</string>
     <string name="me_points_current">Current points: %1$d</string>
@@ -255,4 +255,40 @@
     <string name="err_conflict">That request conflicted with the current state. Please refresh and try again.</string>
     <string name="err_service_unavailable">The server is temporarily unavailable. Please try again later.</string>
     <string name="err_bad_gateway">The server returned an unexpected response. Please try again later.</string>
+
+    <!-- Subscription (Google Play Billing). Prices are never written
+         here: the page shows Play's formatted price or the
+         sub_price_unavailable placeholder. -->
+    <string name="sub_title">Subscription</string>
+    <string name="sub_intro">Slow letters, a little faster. Subscribe and replies arrive daily instead of every three days.</string>
+    <string name="sub_current_plan">Current plan</string>
+    <string name="sub_plan_free">Free</string>
+    <string name="sub_plan_member">Member</string>
+    <string name="sub_plan_premium">Premium</string>
+    <string name="sub_expires_at">Valid until %1$s</string>
+    <string name="sub_member_benefits">· Replies arrive daily, no more three-day wait</string>
+    <string name="sub_premium_benefits">· Replies arrive daily, no more three-day wait\n· Write to 5 pen pals at the same time\n· Send up to 5 letters a day</string>
+    <string name="sub_period_monthly">Monthly</string>
+    <string name="sub_period_yearly">Yearly</string>
+    <string name="sub_price_per_month">%1$s / month</string>
+    <string name="sub_price_per_year">%1$s / year</string>
+    <string name="sub_price_unavailable">Price unavailable</string>
+    <string name="sub_subscribe">Subscribe</string>
+    <string name="sub_current_badge">Current plan</string>
+    <string name="sub_restore">Restore purchase</string>
+    <string name="sub_restoring">Restoring…</string>
+    <string name="sub_restore_none">No subscription found to restore</string>
+    <string name="sub_purchase_success">Subscribed — your benefits are active</string>
+    <string name="sub_purchase_pending">Payment is processing; benefits activate once it completes</string>
+    <string name="sub_purchase_cancelled">Purchase cancelled</string>
+    <string name="sub_purchase_already_owned">This Google account already has this subscription; restoring it for you</string>
+    <string name="sub_purchase_failed">Purchase didn\'t go through. Please try again later.</string>
+    <string name="sub_verify_failed">Payment received but verification didn\'t finish. Check your connection, then tap Restore purchase.</string>
+    <string name="sub_billing_unavailable">Google Play subscriptions aren\'t available on this device right now, so prices and purchase are unavailable</string>
+    <string name="sub_auto_renew">Subscriptions renew automatically at the price shown by Google Play. Cancel anytime under Subscriptions in Google Play; benefits stay until the end of the current period.</string>
+    <string name="sub_terms">Terms of service</string>
+    <string name="sub_privacy">Privacy policy</string>
+    <string name="sub_register_first">Subscription benefits are tied to your email account. Please register or sign in first.</string>
+    <string name="me_subscription_entry">Subscription</string>
+    <string name="me_subscription_hint">Daily replies; Premium writes to 5 pen pals at once</string>
 </resources>

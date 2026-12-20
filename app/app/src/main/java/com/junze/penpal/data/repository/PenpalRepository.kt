@@ -12,7 +12,9 @@ import com.junze.penpal.data.api.DailyLoginResponse
 import com.junze.penpal.data.api.CharacterPhotoDto
 import com.junze.penpal.data.api.DeviceAuthRequest
 import com.junze.penpal.data.api.EmailRequest
+import com.junze.penpal.data.api.EntitlementDto
 import com.junze.penpal.data.api.GenericOkResponse
+import com.junze.penpal.data.api.GoogleVerifyRequest
 import com.junze.penpal.data.api.LetterDto
 import com.junze.penpal.data.api.LoginEmailRequest
 import com.junze.penpal.data.api.MembershipStatusDto
@@ -448,6 +450,25 @@ class PenpalRepository(
 
     suspend fun getUnlocks(): Result<UnlocksDto> =
         withAuth { api, header -> api.getUnlocks(header) }
+
+    // ---------- Google Play Billing ----------
+
+    /** Forward a Play purchase token for server-side verification.
+     * The entitlement in the response — never the local purchase
+     * state — decides what the account may do. */
+    suspend fun verifyGooglePurchase(
+        productId: String,
+        purchaseToken: String
+    ): Result<EntitlementDto> =
+        withAuth { api, header ->
+            api.verifyGooglePurchase(header, GoogleVerifyRequest(purchaseToken, productId))
+        }
+
+    /** Current subscription entitlement (Me page tier + subscription
+     * page). Failure leaves the caller showing the last known /
+     * membership-status tier — never an invented paid tier. */
+    suspend fun getEntitlement(): Result<EntitlementDto> =
+        withAuth { api, header -> api.getEntitlement(header) }
 
     suspend fun getMessages(): Result<List<MessageDto>> =
         withAuth { api, header -> api.getMessages(header) }

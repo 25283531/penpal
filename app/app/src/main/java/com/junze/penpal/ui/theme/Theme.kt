@@ -1,7 +1,9 @@
 package com.junze.penpal.ui.theme
 
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
@@ -10,83 +12,167 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextIndent
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-// Warm cream + orange palette, matching the app icon.
-val CreamBg = Color(0xFFFFF7E8)
-val CreamSurface = Color(0xFFFFFDF6)
-val CreamCard = Color(0xFFFFFBF0)
-val OrangePrimary = Color(0xFFE8833A)
-val OrangeLight = Color(0xFFF6A96B)
-val OrangeDark = Color(0xFFC96A1E)
-val AmberDark = Color(0xFF8A5A2B)
-val TextDark = Color(0xFF3D2C1E)
-val TextMuted = Color(0xFF8C7A66)
-val DividerColor = Color(0xFFF0DFC8)
-val SuccessGreen = Color(0xFF5A9A5A)
+/**
+ * Editorial / letter-paper design language.
+ *
+ * Warm-white paper ground, ink text, and a single cinnabar (postmark
+ * red) accent used sparingly — for the AI postmark label, the selected
+ * tab, primary actions and small rules. Serif type carries headlines
+ * and letter bodies; sans stays for UI metadata (dates, counts,
+ * buttons) so the two voices read like print vs. handwriting margins.
+ * Corners are nearly square, like cut paper / an envelope, and spacing
+ * is generous ([PenpalSpacing]) rather than dense.
+ */
+
+// ---- Paper & ink (light) ----
+val PaperBg = Color(0xFFFAF6EC)          // warm-white letter paper
+val PaperSurface = Color(0xFFFFFDF7)     // a fresh sheet on the desk
+val PaperCard = Color(0xFFF5EFE0)        // slightly aged card / envelope
+val Ink = Color(0xFF2B2620)              // body ink
+val InkMuted = Color(0xFF7A6F5F)         // pencil-grey metadata
+val Cinnabar = Color(0xFFB23A2A)         // 朱砂 / postmark red accent
+val CinnabarSoft = Color(0xFFF3DED4)     // pale seal-wax wash
+val RuleLine = Color(0xFFE0D3B8)         // ruled-line / hairline border
+val FadedIndigo = Color(0xFF4A5A6A)      // secondary: faded fountain-pen blue
+val SuccessGreen = Color(0xFF5A7A4A)
 
 private val LightColors = lightColorScheme(
-    primary = OrangePrimary,
-    onPrimary = Color.White,
-    primaryContainer = Color(0xFFFFE3C7),
-    onPrimaryContainer = AmberDark,
-    secondary = AmberDark,
-    onSecondary = Color.White,
-    background = CreamBg,
-    onBackground = TextDark,
-    surface = CreamSurface,
-    onSurface = TextDark,
-    surfaceVariant = CreamCard,
-    onSurfaceVariant = TextMuted,
-    outline = DividerColor,
-    error = Color(0xFFB3261E)
+    primary = Cinnabar,
+    onPrimary = Color(0xFFFFF8F0),
+    primaryContainer = CinnabarSoft,
+    onPrimaryContainer = Color(0xFF6E2115),
+    secondary = FadedIndigo,
+    onSecondary = Color(0xFFFFF8F0),
+    secondaryContainer = Color(0xFFE4E7E4),
+    onSecondaryContainer = Color(0xFF2E3B47),
+    tertiary = InkMuted,
+    onTertiary = Color(0xFFFFF8F0),
+    background = PaperBg,
+    onBackground = Ink,
+    surface = PaperSurface,
+    onSurface = Ink,
+    surfaceVariant = PaperCard,
+    onSurfaceVariant = InkMuted,
+    outline = RuleLine,
+    outlineVariant = RuleLine,
+    error = Color(0xFF9E2B1E),
+    onError = Color(0xFFFFF8F0)
 )
 
-// The app is designed light-only (cream); dark theme reuses the same warm
-// scheme so cards always look the same.
+// Dark mode is the same desk at night: deep ink-brown paper, warm
+// off-white ink, cinnabar lifted so the postmark still reads.
 private val DarkColors = darkColorScheme(
-    primary = OrangePrimary,
-    onPrimary = Color.White,
-    primaryContainer = Color(0xFF5A3410),
-    onPrimaryContainer = Color(0xFFFFE3C7),
-    secondary = OrangeLight,
-    onSecondary = TextDark,
-    background = Color(0xFF2A1F14),
-    onBackground = Color(0xFFFFF3DF),
-    surface = Color(0xFF332619),
-    onSurface = Color(0xFFFFF3DF),
-    surfaceVariant = Color(0xFF3D2E1D),
-    onSurfaceVariant = Color(0xFFD8C4A8),
-    outline = Color(0xFF6B543A),
-    error = Color(0xFFFFB4AB)
+    primary = Color(0xFFE08A76),
+    onPrimary = Color(0xFF3A140C),
+    primaryContainer = Color(0xFF5C2A1E),
+    onPrimaryContainer = Color(0xFFF3DED4),
+    secondary = Color(0xFFA9BCCB),
+    onSecondary = Color(0xFF1E2A35),
+    secondaryContainer = Color(0xFF33424F),
+    onSecondaryContainer = Color(0xFFE4E7E4),
+    tertiary = Color(0xFFC9BBA3),
+    onTertiary = Color(0xFF33291B),
+    background = Color(0xFF1E1B16),
+    onBackground = Color(0xFFF0E7D5),
+    surface = Color(0xFF29241D),
+    onSurface = Color(0xFFF0E7D5),
+    surfaceVariant = Color(0xFF332C22),
+    onSurfaceVariant = Color(0xFFC9BBA3),
+    outline = Color(0xFF55483A),
+    outlineVariant = Color(0xFF55483A),
+    error = Color(0xFFFFB4A3),
+    onError = Color(0xFF3A140C)
+)
+
+/** Generous, print-like spacing tokens shared by every screen. */
+object PenpalSpacing {
+    /** Horizontal page margin. */
+    val page = 24.dp
+
+    /** Gap between major sections. */
+    val section = 28.dp
+
+    /** Padding inside a paper card / envelope. */
+    val card = 20.dp
+
+    /** Gap between list items. */
+    val item = 16.dp
+
+    /** Tight gap inside a block (title -> body). */
+    val tight = 8.dp
+}
+
+/**
+ * Letter body: serif, roomy leading, first-line indent. Used for the
+ * read-letter page (per paragraph) and the write-letter editor, so
+ * writing and reading share one sheet of paper.
+ */
+val LetterBodyStyle = TextStyle(
+    fontFamily = FontFamily.Serif,
+    fontWeight = FontWeight.Normal,
+    fontSize = 16.sp,
+    lineHeight = 30.sp,
+    letterSpacing = 0.4.sp,
+    textIndent = TextIndent(firstLine = 32.sp)
 )
 
 private val AppTypography = Typography(
+    displaySmall = TextStyle(
+        fontFamily = FontFamily.Serif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 28.sp,
+        lineHeight = 36.sp
+    ),
     headlineMedium = TextStyle(
-        fontFamily = FontFamily.Default,
-        fontWeight = FontWeight.Bold,
-        fontSize = 22.sp,
+        fontFamily = FontFamily.Serif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 23.sp,
+        lineHeight = 32.sp
+    ),
+    headlineSmall = TextStyle(
+        fontFamily = FontFamily.Serif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 20.sp,
         lineHeight = 28.sp
     ),
     titleLarge = TextStyle(
-        fontFamily = FontFamily.Default,
-        fontWeight = FontWeight.Bold,
-        fontSize = 18.sp,
-        lineHeight = 24.sp
+        fontFamily = FontFamily.Serif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 19.sp,
+        lineHeight = 26.sp
     ),
     titleMedium = TextStyle(
-        fontFamily = FontFamily.Default,
-        fontWeight = FontWeight.Bold,
+        fontFamily = FontFamily.Serif,
+        fontWeight = FontWeight.SemiBold,
         fontSize = 16.sp,
-        lineHeight = 22.sp
+        lineHeight = 23.sp
     ),
-    bodyLarge = TextStyle(
-        fontFamily = FontFamily.Default,
-        fontWeight = FontWeight.Normal,
+    titleSmall = TextStyle(
+        fontFamily = FontFamily.Serif,
+        fontWeight = FontWeight.Medium,
         fontSize = 14.sp,
-        lineHeight = 22.sp
+        lineHeight = 20.sp
+    ),
+    // bodyLarge is the letter voice (serif); bodyMedium/Small stay sans
+    // for metadata so dates and counts never compete with the letter.
+    bodyLarge = TextStyle(
+        fontFamily = FontFamily.Serif,
+        fontWeight = FontWeight.Normal,
+        fontSize = 15.sp,
+        lineHeight = 26.sp,
+        letterSpacing = 0.3.sp
     ),
     bodyMedium = TextStyle(
+        fontFamily = FontFamily.Default,
+        fontWeight = FontWeight.Normal,
+        fontSize = 13.sp,
+        lineHeight = 20.sp
+    ),
+    bodySmall = TextStyle(
         fontFamily = FontFamily.Default,
         fontWeight = FontWeight.Normal,
         fontSize = 12.sp,
@@ -95,9 +181,33 @@ private val AppTypography = Typography(
     labelLarge = TextStyle(
         fontFamily = FontFamily.Default,
         fontWeight = FontWeight.Medium,
+        fontSize = 13.sp,
+        lineHeight = 18.sp,
+        letterSpacing = 0.6.sp
+    ),
+    labelMedium = TextStyle(
+        fontFamily = FontFamily.Default,
+        fontWeight = FontWeight.Medium,
         fontSize = 12.sp,
-        lineHeight = 16.sp
+        lineHeight = 16.sp,
+        letterSpacing = 0.8.sp
+    ),
+    labelSmall = TextStyle(
+        fontFamily = FontFamily.Default,
+        fontWeight = FontWeight.Medium,
+        fontSize = 11.sp,
+        lineHeight = 15.sp,
+        letterSpacing = 1.sp
     )
+)
+
+// Cut-paper corners: barely rounded, never bubbly.
+private val PaperShapes = Shapes(
+    extraSmall = RoundedCornerShape(2.dp),
+    small = RoundedCornerShape(3.dp),
+    medium = RoundedCornerShape(4.dp),
+    large = RoundedCornerShape(6.dp),
+    extraLarge = RoundedCornerShape(8.dp)
 )
 
 @Composable
@@ -106,6 +216,7 @@ fun PenpalTheme(content: @Composable () -> Unit) {
     MaterialTheme(
         colorScheme = colors,
         typography = AppTypography,
+        shapes = PaperShapes,
         content = content
     )
 }

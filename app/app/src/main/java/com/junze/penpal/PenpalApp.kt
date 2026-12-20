@@ -4,6 +4,7 @@ import android.app.Application
 import coil.ImageLoader
 import coil.ImageLoaderFactory
 import com.junze.penpal.data.api.ApiClient
+import com.junze.penpal.data.billing.BillingManager
 import com.junze.penpal.data.api.CertificatePins
 import com.junze.penpal.data.local.AppDatabase
 import com.junze.penpal.data.prefs.SettingsStore
@@ -32,6 +33,12 @@ class PenpalApp : Application(), ImageLoaderFactory {
     lateinit var repository: PenpalRepository
         private set
 
+    /** Google Play Billing client wrapper (process lifetime). Created
+     * here, connected from MainActivity so owned / pending purchases
+     * are re-verified promptly on launch. */
+    lateinit var billingManager: BillingManager
+        private set
+
     /** Coil image loading (character photos) over the pinned client. */
     override fun newImageLoader(): ImageLoader = ImageLoader.Builder(this)
         .okHttpClient { CertificatePins.pinnedClientBuilder().build() }
@@ -57,6 +64,7 @@ class PenpalApp : Application(), ImageLoaderFactory {
             settings = settings,
             db = AppDatabase.get(this)
         )
+        billingManager = BillingManager(this, repository, settings)
 
         // Daily local reminders at 8:00 and 20:00.
         ReminderWorker.schedule(this)

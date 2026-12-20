@@ -13,10 +13,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -44,11 +43,13 @@ import com.junze.penpal.data.api.LetterDto
 import com.junze.penpal.data.prefs.SettingsStore
 import com.junze.penpal.data.repository.PenpalRepository
 import com.junze.penpal.ui.components.EmptyBox
+import com.junze.penpal.ui.components.PaperCard
 import com.junze.penpal.ui.components.Notice
 import com.junze.penpal.ui.components.SessionExpiredException
 import com.junze.penpal.ui.components.expectedReplyText
 import com.junze.penpal.ui.components.formatDateTimeShanghai
 import com.junze.penpal.ui.components.userNotice
+import com.junze.penpal.ui.theme.PenpalSpacing
 import retrofit2.HttpException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -264,27 +265,35 @@ fun HomeScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(horizontal = PenpalSpacing.page),
+            verticalArrangement = Arrangement.spacedBy(PenpalSpacing.item)
         ) {
             item {
-                Text(
-                    text = stringResource(R.string.home_subtitle),
-                    style = MaterialTheme.typography.headlineMedium,
-                    modifier = Modifier.padding(top = 8.dp, bottom = 4.dp)
-                )
+                // Masthead: serif epigraph over a hairline rule,
+                // like the head of a printed letter collection.
+                Column {
+                    Text(
+                        text = stringResource(R.string.home_subtitle),
+                        style = MaterialTheme.typography.headlineMedium,
+                        modifier = Modifier.padding(
+                            top = PenpalSpacing.item,
+                            bottom = PenpalSpacing.item
+                        )
+                    )
+                    HorizontalDivider(
+                        color = MaterialTheme.colorScheme.outlineVariant
+                    )
+                }
             }
             if (showVerifyBanner) {
                 item {
-                    Card(
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.primaryContainer
-                        )
+                    PaperCard(
+                        containerColor = MaterialTheme.colorScheme.primaryContainer
                     ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(16.dp),
+                                .padding(PenpalSpacing.card),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -326,16 +335,22 @@ fun HomeScreen(
             // ---- Letter timeline (no "认识笔友" section here any more:
             // characters live on the "征友信息" tab) ----
             item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = stringResource(R.string.home_my_letters),
-                        style = MaterialTheme.typography.titleLarge
+                Column {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = stringResource(R.string.home_my_letters),
+                            style = MaterialTheme.typography.titleLarge
+                        )
+                        if (isRefreshing) CircularProgressIndicator()
+                    }
+                    Spacer(modifier = Modifier.height(PenpalSpacing.tight))
+                    HorizontalDivider(
+                        color = MaterialTheme.colorScheme.outlineVariant
                     )
-                    if (isRefreshing) CircularProgressIndicator()
                 }
             }
             // Empty timeline: show the error card when the refresh failed
@@ -345,12 +360,10 @@ fun HomeScreen(
                 val error = lettersError
                 if (error != null) {
                     item {
-                        Card(
-                            colors = CardDefaults.cardColors(
-                                containerColor = MaterialTheme.colorScheme.surface
-                            )
+                        PaperCard(
+                            containerColor = MaterialTheme.colorScheme.surface
                         ) {
-                            Column(modifier = Modifier.padding(16.dp)) {
+                            Column(modifier = Modifier.padding(PenpalSpacing.card)) {
                                 Text(
                                     text = stringResource(error.resId, *error.args.toTypedArray()),
                                     style = MaterialTheme.typography.bodyLarge
@@ -388,15 +401,13 @@ fun HomeScreen(
             items(letters, key = { it.id }) { letter ->
                 val recipient = characterNames[letter.characterId]
                     ?: stringResource(R.string.home_friend_fallback)
-                Card(
+                PaperCard(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable { onLetterClick(letter.id) },
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surface
-                    )
+                    containerColor = MaterialTheme.colorScheme.surface
                 ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
+                    Column(modifier = Modifier.padding(PenpalSpacing.card)) {
                         Text(
                             text = if (letter.direction == "ai") {
                                 stringResource(R.string.home_letter_received, recipient)
@@ -410,7 +421,7 @@ fun HomeScreen(
                         Text(
                             text = letter.text.take(100) +
                                 if (letter.text.length > 100) "…" else "",
-                            style = MaterialTheme.typography.bodyMedium
+                            style = MaterialTheme.typography.bodyLarge
                         )
                         Spacer(modifier = Modifier.height(8.dp))
                         // Poetic in-transit status, exactly as the backend

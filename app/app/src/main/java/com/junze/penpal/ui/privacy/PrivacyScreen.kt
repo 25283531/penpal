@@ -23,6 +23,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.junze.penpal.R
 import com.junze.penpal.data.repository.PenpalRepository
+import com.junze.penpal.ui.theme.PenpalSpacing
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -85,9 +86,9 @@ fun PrivacyScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .padding(horizontal = 16.dp)
+                .padding(horizontal = PenpalSpacing.page)
         ) {
-            item { Spacer(modifier = Modifier.height(8.dp)) }
+            item { Spacer(modifier = Modifier.height(PenpalSpacing.item)) }
             item {
                 Text(
                     text = text,
@@ -95,7 +96,7 @@ fun PrivacyScreen(
                     color = MaterialTheme.colorScheme.onSurface
                 )
             }
-            item { Spacer(modifier = Modifier.height(24.dp)) }
+            item { Spacer(modifier = Modifier.height(PenpalSpacing.section)) }
         }
     }
 }

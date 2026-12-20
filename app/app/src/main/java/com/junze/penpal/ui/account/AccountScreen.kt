@@ -17,6 +17,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -50,6 +51,7 @@ import com.junze.penpal.data.repository.PenpalRepository
 import com.junze.penpal.ui.components.Notice
 import com.junze.penpal.ui.components.isValidDisplayName
 import com.junze.penpal.ui.components.userNotice
+import com.junze.penpal.ui.theme.PenpalSpacing
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -349,8 +351,8 @@ fun AccountScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(horizontal = PenpalSpacing.page),
+            verticalArrangement = Arrangement.spacedBy(PenpalSpacing.item)
         ) {
             item { Spacer(modifier = Modifier.height(4.dp)) }
 
@@ -370,6 +372,11 @@ fun AccountScreen(
                             Text(text = stringResource(R.string.account_forgot))
                         }
                     }
+                }
+                item {
+                    HorizontalDivider(
+                        color = MaterialTheme.colorScheme.outlineVariant
+                    )
                 }
                 item {
                     OutlinedTextField(

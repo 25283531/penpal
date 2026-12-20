@@ -1,6 +1,8 @@
 package com.junze.penpal.ui.letters
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -16,7 +18,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -24,10 +25,10 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -71,6 +72,9 @@ import com.junze.penpal.data.prefs.SettingsStore
 import com.junze.penpal.data.repository.MAX_LETTER_CHARS
 import com.junze.penpal.data.repository.PenpalRepository
 import com.junze.penpal.ui.components.EmptyBox
+import com.junze.penpal.ui.components.PaperCard
+import com.junze.penpal.ui.components.PaperSectionTitle
+import com.junze.penpal.ui.components.PostmarkLabel
 import com.junze.penpal.ui.components.Notice
 import com.junze.penpal.ui.components.SessionExpiredException
 import com.junze.penpal.ui.components.expectedReplyText
@@ -78,6 +82,8 @@ import com.junze.penpal.ui.components.formatDateTimeShanghai
 import com.junze.penpal.ui.components.noticeAndCrisisResources
 import com.junze.penpal.ui.components.userNotice
 import com.junze.penpal.ui.home.letterReadLine
+import com.junze.penpal.ui.theme.LetterBodyStyle
+import com.junze.penpal.ui.theme.PenpalSpacing
 import java.util.Locale
 import retrofit2.HttpException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -317,14 +323,14 @@ fun CharactersScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(horizontal = PenpalSpacing.page),
+            verticalArrangement = Arrangement.spacedBy(PenpalSpacing.item)
         ) {
             item { Spacer(modifier = Modifier.height(4.dp)) }
             item {
                 Text(
                     text = stringResource(R.string.characters_intro),
-                    style = MaterialTheme.typography.bodyMedium,
+                    style = MaterialTheme.typography.bodyLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
@@ -347,12 +353,10 @@ fun CharactersScreen(
             val error = charactersError
             if (error != null) {
                 item {
-                    Card(
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.surface
-                        )
+                    PaperCard(
+                        containerColor = MaterialTheme.colorScheme.surface
                     ) {
-                        Column(modifier = Modifier.padding(16.dp)) {
+                        Column(modifier = Modifier.padding(PenpalSpacing.card)) {
                             Text(
                                 text = stringResource(error.resId, *error.args.toTypedArray()),
                                 style = MaterialTheme.typography.bodyLarge
@@ -457,12 +461,18 @@ fun CharacterDto.photoSlots(): List<CharacterPhotoDto> {
 fun CharacterAvatar(character: CharacterDto, size: androidx.compose.ui.unit.Dp) {
     val url = resolvePhotoUrl(character.photoUrl)
     var loadFailed by remember(url) { mutableStateOf(false) }
+    // Postage-stamp portrait: nearly square, hairline border, like a
+    // photo pasted onto a postcard.
     if (url == null || loadFailed) {
         Box(
             modifier = Modifier
                 .size(size)
-                .clip(CircleShape)
-                .background(MaterialTheme.colorScheme.primaryContainer),
+                .clip(RoundedCornerShape(3.dp))
+                .background(MaterialTheme.colorScheme.primaryContainer)
+                .border(
+                    BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    RoundedCornerShape(3.dp)
+                ),
             contentAlignment = Alignment.Center
         ) {
             Text(
@@ -481,7 +491,11 @@ fun CharacterAvatar(character: CharacterDto, size: androidx.compose.ui.unit.Dp) 
             contentScale = ContentScale.Crop,
             modifier = Modifier
                 .size(size)
-                .clip(CircleShape),
+                .clip(RoundedCornerShape(3.dp))
+                .border(
+                    BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    RoundedCornerShape(3.dp)
+                ),
             onError = { loadFailed = true }
         )
     }
@@ -497,29 +511,22 @@ fun CharacterCard(
     unlockHint: UnlockHint? = null
 ) {
     val locked = unlockHint != null
-    Card(
+    PaperCard(
         modifier = Modifier
             .fillMaxWidth()
             .then(if (locked) Modifier.alpha(0.72f) else Modifier)
             .clickable(onClick = onClick),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceVariant
-        )
+        containerColor = MaterialTheme.colorScheme.surfaceVariant
     ) {
         Row(
-            modifier = Modifier.padding(16.dp),
+            modifier = Modifier.padding(PenpalSpacing.card),
             horizontalArrangement = Arrangement.spacedBy(16.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 CharacterAvatar(character = character, size = 64.dp)
                 Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = stringResource(R.string.character_ai_label),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    textAlign = TextAlign.Center
-                )
+                PostmarkLabel(text = stringResource(R.string.character_ai_label))
             }
             Column(modifier = Modifier.weight(1f)) {
                 Text(
@@ -659,17 +666,15 @@ fun CharacterDetailScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(horizontal = PenpalSpacing.page),
+            verticalArrangement = Arrangement.spacedBy(PenpalSpacing.item)
         ) {
             item { Spacer(modifier = Modifier.height(4.dp)) }
             item {
-                Card(
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surface
-                    )
+                PaperCard(
+                    containerColor = MaterialTheme.colorScheme.surface
                 ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
+                    Column(modifier = Modifier.padding(PenpalSpacing.card)) {
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(16.dp),
                             verticalAlignment = Alignment.CenterVertically
@@ -677,11 +682,8 @@ fun CharacterDetailScreen(
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 CharacterAvatar(character = current, size = 96.dp)
                                 Spacer(modifier = Modifier.height(4.dp))
-                                Text(
-                                    text = stringResource(R.string.character_ai_label),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    textAlign = TextAlign.Center
+                                PostmarkLabel(
+                                    text = stringResource(R.string.character_ai_label)
                                 )
                             }
                             Column(modifier = Modifier.weight(1f)) {
@@ -759,24 +761,19 @@ fun CharacterDetailScreen(
             }
             // ---- 3 life photos (real image when the backend has one, else placeholder) ----
             item {
-                Text(
-                    text = stringResource(R.string.character_life_photos),
-                    style = MaterialTheme.typography.titleLarge
-                )
+                PaperSectionTitle(text = stringResource(R.string.character_life_photos))
             }
             items(current.photoSlots()) { photo ->
                 val photoUrl = resolvePhotoUrl(photo.photoUrl)
                 var photoFailed by remember(photoUrl) { mutableStateOf(false) }
                 val showReal = photoUrl != null && photo.isPlaceholder != true && !photoFailed
-                Card(
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceVariant
-                    )
+                PaperCard(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(16.dp),
+                            .padding(PenpalSpacing.card),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         if (showReal) {
@@ -791,7 +788,7 @@ fun CharacterDetailScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .aspectRatio(3f / 4f)
-                                    .clip(RoundedCornerShape(8.dp)),
+                                    .clip(RoundedCornerShape(3.dp)),
                                 onError = { photoFailed = true }
                             )
                             Spacer(modifier = Modifier.height(8.dp))
@@ -877,9 +874,8 @@ fun CharacterDetailScreen(
                 }
             }
             item {
-                Text(
-                    text = stringResource(R.string.character_thread_count, thread.size),
-                    style = MaterialTheme.typography.titleLarge
+                PaperSectionTitle(
+                    text = stringResource(R.string.character_thread_count, thread.size)
                 )
             }
             if (thread.isEmpty()) {
@@ -900,19 +896,17 @@ fun CharacterDetailScreen(
 
 @Composable
 fun LetterRow(letter: LetterDto, onClick: () -> Unit) {
-    Card(
+    PaperCard(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick),
-        colors = CardDefaults.cardColors(
-            containerColor = if (letter.direction == "ai") {
+        containerColor = if (letter.direction == "ai") {
                 MaterialTheme.colorScheme.surface
             } else {
                 MaterialTheme.colorScheme.surfaceVariant
             }
-        )
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
+        Column(modifier = Modifier.padding(PenpalSpacing.card)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
@@ -927,17 +921,13 @@ fun LetterRow(letter: LetterDto, onClick: () -> Unit) {
                     color = MaterialTheme.colorScheme.primary
                 )
                 if (letter.direction == "ai" && letter.aiGenerated == true) {
-                    Text(
-                        text = stringResource(R.string.letter_ai_label),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    PostmarkLabel(text = stringResource(R.string.letter_ai_label))
                 }
             }
             Spacer(modifier = Modifier.height(4.dp))
             Text(
                 text = letter.text.take(120) + if (letter.text.length > 120) "…" else "",
-                style = MaterialTheme.typography.bodyMedium
+                style = MaterialTheme.typography.bodyLarge
             )
             Spacer(modifier = Modifier.height(8.dp))
             letter.deliveryStageText?.takeIf { it.isNotBlank() }?.let { stage ->
@@ -1120,7 +1110,7 @@ fun WriteLetterScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(padding)
-                    .padding(16.dp),
+                    .padding(PenpalSpacing.card),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
@@ -1145,18 +1135,29 @@ fun WriteLetterScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(horizontal = PenpalSpacing.page, vertical = PenpalSpacing.item),
+            verticalArrangement = Arrangement.spacedBy(PenpalSpacing.item)
         ) {
             Text(
                 text = stringResource(R.string.letter_write_intro),
-                style = MaterialTheme.typography.bodyMedium,
+                style = MaterialTheme.typography.bodyLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            // Manuscript paper: fresh-sheet surface, hairline border,
+            // serif letter type with roomy leading — writing and
+            // reading share one sheet (see LetterBodyStyle).
             OutlinedTextField(
                 value = text,
                 onValueChange = { if (it.length <= MAX_LETTER_CHARS) text = it },
                 label = { Text(text = stringResource(R.string.letter_hint)) },
+                textStyle = LetterBodyStyle,
+                shape = MaterialTheme.shapes.medium,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = MaterialTheme.colorScheme.surface,
+                    unfocusedContainerColor = MaterialTheme.colorScheme.surface,
+                    focusedBorderColor = MaterialTheme.colorScheme.primary,
+                    unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant
+                ),
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
@@ -1338,16 +1339,14 @@ fun LetterDetailScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .padding(16.dp)
+                .padding(horizontal = PenpalSpacing.page, vertical = PenpalSpacing.item)
                 .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(PenpalSpacing.item)
         ) {
-            Card(
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surface
-                )
+            PaperCard(
+                containerColor = MaterialTheme.colorScheme.surface
             ) {
-                Column(modifier = Modifier.padding(16.dp)) {
+                Column(modifier = Modifier.padding(PenpalSpacing.card)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween
@@ -1358,19 +1357,29 @@ fun LetterDetailScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         if (current.direction == "ai") {
-                            Text(
-                                text = stringResource(R.string.letter_ai_label),
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.primary,
-                                fontWeight = FontWeight.Medium
-                            )
+                            PostmarkLabel(text = stringResource(R.string.letter_ai_label))
                         }
                     }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = current.text,
-                        style = MaterialTheme.typography.bodyLarge
+                    Spacer(modifier = Modifier.height(PenpalSpacing.item))
+                    HorizontalDivider(
+                        color = MaterialTheme.colorScheme.outlineVariant
                     )
+                    Spacer(modifier = Modifier.height(PenpalSpacing.item))
+                    // Letter-paper typesetting: one Text per paragraph,
+                    // serif with roomy leading and a first-line indent
+                    // (LetterBodyStyle), paragraph gap between blocks.
+                    current.text.split("\n").map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                        .forEachIndexed { index, paragraph ->
+                            if (index > 0) {
+                                Spacer(modifier = Modifier.height(PenpalSpacing.tight))
+                            }
+                            Text(
+                                text = paragraph,
+                                style = LetterBodyStyle,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
                     current.deliveryStageText?.takeIf { it.isNotBlank() }?.let { stage ->
                         Spacer(modifier = Modifier.height(12.dp))
                         Text(
