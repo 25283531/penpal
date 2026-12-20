@@ -137,7 +137,7 @@ class GoTabTest {
     fun deepLetterStack_toMe_landsOnMe() {
         // 征友信息 -> character detail -> letter detail -> "我" tab.
         navController.navigate(Routes.CHARACTERS)
-        navController.navigate(Routes.characterDetail("P01"))
+        navController.navigate(Routes.characterDetail("US01"))
         navController.navigate(Routes.letterDetail(1))
         assertEquals(Routes.LETTER_DETAIL, navController.currentDestination?.route)
 

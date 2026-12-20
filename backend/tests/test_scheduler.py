@@ -56,7 +56,7 @@ def _registered(email: str) -> tuple[str, str]:
     return body["token"], body["device_id"]
 
 
-def _send(token: str, character_id: str = "P01", text: str = "你好，我是新来的笔友。"):
+def _send(token: str, character_id: str = "US01", text: str = "你好，我是新来的笔友。"):
     return client.post(
         "/api/v1/letters",
         json={"character_id": character_id, "text": text},
@@ -64,7 +64,7 @@ def _send(token: str, character_id: str = "P01", text: str = "你好，我是新
     )
 
 
-def _thread(token: str, character_id: str = "P01"):
+def _thread(token: str, character_id: str = "US01"):
     r = client.get(f"/api/v1/letters?character_id={character_id}", headers=_auth(token))
     assert r.status_code == 200, r.text
     return r.json()
@@ -217,7 +217,7 @@ def test_scheduler_thread_auto_replies_without_manual_trigger(monkeypatch):
                 deadline = time.time() + 10
                 thread = []
                 while time.time() < deadline:
-                    r = live.get("/api/v1/letters?character_id=P01", headers=_auth(tok))
+                    r = live.get("/api/v1/letters?character_id=US01", headers=_auth(tok))
                     thread = r.json()
                     if len(thread) == 2 and thread[1]["direction"] == "ai":
                         break

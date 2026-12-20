@@ -88,7 +88,7 @@ def test_login_and_points_agree_for_same_identity():
     assert _get_points(tok) == 1
     assert database.points_balance(device_id) == 1
     # Write a letter (+1): both move to 2 together.
-    r = client.post("/api/v1/letters", json={"character_id": "P01", "text": "你好，第一封信。"},
+    r = client.post("/api/v1/letters", json={"character_id": "US01", "text": "你好，第一封信。"},
                     headers=_auth(tok))
     assert r.status_code == 201, r.text
     assert _login_points(tok) == 2
@@ -97,7 +97,7 @@ def test_login_and_points_agree_for_same_identity():
     with patch("app.replies.generate_reply_text", return_value=FAKE_REPLY):
         r = client.post("/api/v1/letters/process-due", json={}, headers=_auth(tok))
         assert r.json()["replied"] == 1
-    thread = client.get("/api/v1/letters?character_id=P01", headers=_auth(tok)).json()
+    thread = client.get("/api/v1/letters?character_id=US01", headers=_auth(tok)).json()
     reply_id = thread[1]["id"]
     r = client.post(f"/api/v1/letters/{reply_id}/read", headers=_auth(tok))
     assert r.status_code == 200 and r.json()["points_awarded"] == 1
@@ -125,7 +125,7 @@ def test_different_identities_hold_different_balances():
     assert _get_points(anon_tok) == 0
     assert _login_points(anon_tok) == 0  # anonymous: awarded=0, balance still 0
     tok, _device_id = _registered("pts-split@example.com")
-    client.post("/api/v1/letters", json={"character_id": "P01", "text": "你好。"},
+    client.post("/api/v1/letters", json={"character_id": "US01", "text": "你好。"},
                 headers=_auth(tok))
     assert _get_points(tok) == 2
     assert _login_points(tok) == 2

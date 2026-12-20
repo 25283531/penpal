@@ -1,6 +1,6 @@
 """interaction_personality: long-term interaction constraint field.
 
-Seed values for P01-P20, context injection, admin view/edit, and
+Seed values for the 21 international characters, context injection, admin view/edit, and
 seed fallback when an admin override is cleared.
 """
 import os
@@ -22,26 +22,28 @@ client = TestClient(app)
 
 
 def test_seed_values_present_unique():
-    assert len(CHARACTERS) == 20
+    assert len(CHARACTERS) == 21
     values = [c["interaction_personality"] for c in CHARACTERS]
     assert all(v and len(v) >= 20 for v in values)
-    assert len(set(values)) == 20  #互不重复
+    assert len(set(values)) == 21  #互不重复
 
 
 def test_db_rows_carry_field():
     for c in database.list_characters():
         assert c["interaction_personality"]
-    assert database.get_character("P01")["interaction_personality"] == \
-        CHARACTERS[0]["interaction_personality"]
+    us01 = [c for c in CHARACTERS if c["id"] == "US01"][0]
+    assert database.get_character("US01")["interaction_personality"] == \
+        us01["interaction_personality"]
 
 
 def test_context_injection():
-    ctx = build_reply_context("ip-device-1", "P01")
+    us01 = [c for c in CHARACTERS if c["id"] == "US01"][0]
+    ctx = build_reply_context("ip-device-1", "US01")
     assert "【交流行为特征（长期约束）】" in ctx
-    assert CHARACTERS[0]["interaction_personality"] in ctx
-    d = build_reply_context_dict("ip-device-1", "P01")
+    assert us01["interaction_personality"] in ctx
+    d = build_reply_context_dict("ip-device-1", "US01")
     assert d["interaction_personality"] == \
-        CHARACTERS[0]["interaction_personality"]
+        us01["interaction_personality"]
 
 
 @pytest.fixture()
@@ -61,26 +63,26 @@ def test_admin_view_and_edit(admin_client):
     r = admin_client.get("/api/v1/admin/characters")
     assert r.status_code == 200
     rows = r.json()
-    assert len(rows) == 20
+    assert len(rows) == 21
     assert all(row["interaction_personality"] for row in rows)
 
     r = admin_client.put(
-        "/api/v1/admin/characters/P02/interaction-personality",
+        "/api/v1/admin/characters/UK01/interaction-personality",
         json={"text": "测试型：先问一句近况再聊正事。"})
     assert r.status_code == 200, r.text
-    assert "测试型" in build_reply_context("ip-device-2", "P02")
+    assert "测试型" in build_reply_context("ip-device-2", "UK01")
 
     # Clearing the override falls back to the seed value.
     r = admin_client.put(
-        "/api/v1/admin/characters/P02/interaction-personality",
+        "/api/v1/admin/characters/UK01/interaction-personality",
         json={"text": ""})
     assert r.status_code == 200
-    seed = [c for c in CHARACTERS if c["id"] == "P02"][0]
+    seed = [c for c in CHARACTERS if c["id"] == "UK01"][0]
     assert r.json()["interaction_personality"] == \
         seed["interaction_personality"]
 
     r = admin_client.put(
-        "/api/v1/admin/characters/P99/interaction-personality",
+        "/api/v1/admin/characters/XX99/interaction-personality",
         json={"text": "x"})
     assert r.status_code == 404
 

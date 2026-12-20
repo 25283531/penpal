@@ -48,7 +48,7 @@ def _login() -> TestClient:
     return c
 
 
-def _seed_letter(text: str = MARKER, character_id: str = "P01") -> dict:
+def _seed_letter(text: str = MARKER, character_id: str = "US01") -> dict:
     return database.create_user_letter(
         "dev-audit-001", character_id, text, "2026-11-22", False,
     )
@@ -131,8 +131,8 @@ def test_letter_list_metadata_only():
     assert "text" not in row[0] and "device_id" not in row[0]
     assert row[0]["device_digest"] and len(row[0]["device_digest"]) == 12
     # filter by character
-    r = _login().get("/api/v1/admin/letters", params={"character_id": "P02"})
-    assert all(x["character_id"] == "P02" for x in r.json())
+    r = _login().get("/api/v1/admin/letters", params={"character_id": "UK01"})
+    assert all(x["character_id"] == "UK01" for x in r.json())
     assert not any(x["id"] == letter["id"] for x in r.json())
 
 

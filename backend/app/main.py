@@ -1,7 +1,7 @@
 """笔友 (Penpal) backend — FastAPI + SQLite. M0, backend only.
 
 Slow letters with virtual pen pals (知己 confidants, never lovers):
-a user writes a text-only letter (max 2000 chars) to one of P01–P05;
+a user writes a text-only letter (max 2000 chars) to a character;
 the character replies once, on a schedule — first letter same day,
 then free every 3 days / member+premium daily. One outstanding letter
 per character (turn-taking); daily send cap per user per day (free/
@@ -58,7 +58,7 @@ from pydantic import BaseModel, Field
 
 from . import admin, billing, crisis, database, email_auth, evolution, scheduler
 from .auth import get_current_device, issue_token, verify_token
-from .characters import BY_ID, PHOTO_FILES, public_character
+from .characters import BY_ID, CHARACTERS, PHOTO_FILES, public_character
 from .content_filter import validate_user_letter
 from .errors import (
     ApiError,
@@ -116,7 +116,7 @@ def admin_page():
 
 # Photos live in the image at backend/app/static/photos/<PID>/<file>.jpg
 # — NOT in the /app/data volume (a volume mount would hide/erase them).
-# URLs are relative (/static/photos/P01/avatar.jpg); the app prepends
+# URLs are relative (/static/photos/<id>/avatar.jpg); the app prepends
 # its built-in base URL. Filenames are immutable per release, so a
 # 1-day public cache is safe; unknown ids / filenames 404.
 PHOTOS_DIR = Path(__file__).resolve().parent / "static" / "photos"
@@ -859,11 +859,24 @@ def privacy_page():
 # ---------- characters ----------
 
 @app.get("/api/v1/characters")
-def list_characters(device_id: str = Depends(get_current_device)):
+def list_characters(region: str | None = None,
+                    device_id: str = Depends(get_current_device)):
+    """Global roster (21); region only reorders: pinned (weight 2)
+    first, secondary (1) next, dossier order otherwise, Ari (AI01)
+    always last so its AI identity is unmistakable. Nobody hidden."""
     unlocked = set(database.unlocked_character_ids(device_id))
+    chars = database.list_characters()
+    order = {c["id"]: i for i, c in enumerate(CHARACTERS)}
+    def sort_key(c):
+        weight = 0
+        if region:
+            weight = (c.get("region_weights") or {}).get(region.upper(), 0)
+        return (1 if c["id"] == "AI01" else 0, -weight,
+                order.get(c["id"], 999))
+    chars.sort(key=sort_key)
     return [
         {**public_character(c), "unlocked": c["id"] in unlocked}
-        for c in database.list_characters()
+        for c in chars
     ]
 
 

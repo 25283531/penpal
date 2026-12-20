@@ -19,7 +19,7 @@ Tables:
   entitlement.
 - users: email accounts; birth_date likewise encrypted, NULL for
   legacy accounts (old accounts are never re-gated).
-- characters: seeded P01–P05 from app/characters.py (fixed text).
+- characters: seeded overseas 21 from app/characters.py (fixed text).
 - relationships: one row per (device, character); status active/ended;
   ended_at + reconnect_until (+30 days). Ended rows stay user-visible
   for 30 days, then user-invisible — but letters/memories are NEVER
@@ -65,7 +65,7 @@ CREATE TABLE IF NOT EXISTS devices (
 CREATE TABLE IF NOT EXISTS characters (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
-    age INTEGER NOT NULL,
+    age INTEGER,
     gender TEXT NOT NULL,
     occupation TEXT NOT NULL,
     appearance TEXT NOT NULL,
@@ -73,6 +73,10 @@ CREATE TABLE IF NOT EXISTS characters (
     hobbies TEXT NOT NULL,
     writing_style TEXT NOT NULL,
     interaction_personality TEXT,
+    work_content TEXT,
+    visual_color TEXT,
+    region_weights TEXT,
+    is_ai_persona INTEGER NOT NULL DEFAULT 0,
     topics TEXT NOT NULL,
     boundaries TEXT NOT NULL,
     life_history TEXT NOT NULL,
@@ -378,6 +382,7 @@ def init_db() -> None:
     with connect() as conn:
         conn.executescript(SCHEMA)
     _migrate_columns()
+    _migrate_character_age_nullable()
     _migrate_token_versions()
     _seed_characters()
     _migrate_encryption()
@@ -397,6 +402,10 @@ def _migrate_columns() -> None:
         ],
         "characters": [
             ("interaction_personality", "TEXT"),
+            ("work_content", "TEXT"),
+            ("visual_color", "TEXT"),
+            ("region_weights", "TEXT"),
+            ("is_ai_persona", "INTEGER NOT NULL DEFAULT 0"),
             ("city", "TEXT"),
             ("motto", "TEXT"),
             ("photos", "TEXT"),
@@ -417,6 +426,26 @@ def _migrate_columns() -> None:
             for name, coltype in cols:
                 if name not in existing:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {coltype}")
+
+
+def _migrate_character_age_nullable() -> None:
+    """Old DBs have characters.age INTEGER NOT NULL; Ari (AI01) has no
+    age. Rebuild the table with age nullable, preserving rows."""
+    with connect() as conn:
+        cols = conn.execute("PRAGMA table_info(characters)").fetchall()
+        age_col = next((c for c in cols if c[1] == "age"), None)
+        if not age_col or not age_col[3]:  # missing or already nullable
+            return
+        names = [c[1] for c in cols]
+        conn.execute("ALTER TABLE characters RENAME TO characters_old")
+        conn.executescript(SCHEMA.split("CREATE TABLE IF NOT EXISTS relationships")[0]
+                           .split("CREATE TABLE IF NOT EXISTS characters")[1]
+                           .join(["CREATE TABLE characters", ""]))
+        common = [n for n in names]
+        conn.execute(
+            f"INSERT INTO characters ({','.join(common)})"
+            f" SELECT {','.join(common)} FROM characters_old")
+        conn.execute("DROP TABLE characters_old")
 
 
 def _migrate_token_versions() -> None:
@@ -446,20 +475,35 @@ def _seed_characters() -> None:
     old DB that only has P01–P05 (INSERT OR IGNORE adds the missing
     rows; the P01–P05 rows are untouched)."""
     with connect() as conn:
+        # 2026-12-20 user decision: domestic P01-P20 deleted, overseas
+        # 21 are the only character set. Purge old rows and their
+        # dependent per-character data so no orphan threads remain.
+        keep = [c["id"] for c in CHARACTERS]
+        marks = ",".join("?" * len(keep))
+        for table in ("letters", "memories", "persona", "relationships",
+                      "unlocks"):
+            conn.execute(
+                f"DELETE FROM {table} WHERE character_id NOT IN ({marks})",
+                keep)
+        conn.execute(
+            f"DELETE FROM characters WHERE id NOT IN ({marks})", keep)
         for c in CHARACTERS:
             conn.execute(
                 "INSERT OR IGNORE INTO characters"
                 " (id, name, age, gender, occupation, appearance, personality,"
-                "  hobbies, writing_style, interaction_personality, topics, boundaries, life_history,"
+                "  hobbies, writing_style, interaction_personality, work_content, visual_color, region_weights, topics, boundaries, life_history,"
                 "  photo_prompt, photo_url, photo_status, city, motto, photos,"
-                "  candid_photos, relationship, unlocked_by_default)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "  candid_photos, relationship, unlocked_by_default, is_ai_persona)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     c["id"], c["name"], c["age"], c["gender"], c["occupation"],
                     c["appearance"], c["personality"],
                     json.dumps(c["hobbies"], ensure_ascii=False),
                     c["writing_style"],
                     c.get("interaction_personality"),
+                    c.get("work_content"),
+                    c.get("visual_color"),
+                    json.dumps(c.get("region_weights") or {}, ensure_ascii=False),
                     json.dumps(c["topics"], ensure_ascii=False),
                     c["boundaries"], c["life_history"], c["photo_prompt"],
                     c["photo_url"], c["photo_status"],
@@ -469,7 +513,16 @@ def _seed_characters() -> None:
                     json.dumps(c.get("candid_photos") or [], ensure_ascii=False),
                     c["relationship"],
                     1 if c["unlocked_by_default"] else 0,
+                    1 if c.get("is_ai_persona") else 0,
                 ),
+            )
+            conn.execute(
+                "UPDATE characters SET work_content = ?, visual_color = ?,"
+                " region_weights = ? WHERE id = ? AND (work_content IS NULL"
+                " OR visual_color IS NULL OR region_weights IS NULL)",
+                (c.get("work_content"), c.get("visual_color"),
+                 json.dumps(c.get("region_weights") or {}, ensure_ascii=False),
+                 c["id"]),
             )
             conn.execute(
                 "UPDATE characters SET interaction_personality = ?"
@@ -1261,6 +1314,10 @@ def update_subscription(subscription_id: int, **fields) -> dict | None:
 
 def _decode_character(row: dict) -> dict:
     row["hobbies"] = json.loads(row.get("hobbies") or "[]")
+    try:
+        row["region_weights"] = json.loads(row.get("region_weights") or "{}")
+    except (ValueError, TypeError):
+        row["region_weights"] = {}
     row["topics"] = json.loads(row.get("topics") or "[]")
     try:
         photos = json.loads(row.get("photos") or "")
@@ -1278,6 +1335,12 @@ def _decode_character(row: dict) -> dict:
     if seed and not row.get("interaction_personality"):
         row["interaction_personality"] = seed.get("interaction_personality")
     if seed:
+        for field in ("work_content", "visual_color"):
+            if not row.get(field):
+                row[field] = seed.get(field)
+        if not row.get("region_weights"):
+            row["region_weights"] = seed.get("region_weights") or {}
+    if seed:
         # Rows seeded before the photos went live still carry
         # placeholders (photo_url NULL / status "pending"): prefer the
         # seed's real photos so an already-deployed DB heals on read,
@@ -1294,8 +1357,11 @@ def _decode_character(row: dict) -> dict:
     row["photos"] = photos
     row["candid_photos"] = candid
     row["unlocked_by_default"] = bool(row.get("unlocked_by_default"))
+    seed_ai = bool((seed or {}).get("is_ai_persona"))
+    row["is_ai_persona"] = bool(row.get("is_ai_persona")) or seed_ai
     row["is_ai"] = True
-    row["ai_label"] = "AI 生成 · 虚拟人物"
+    row["ai_label"] = ("AI 数字知己" if row.get("id") == "AI01"
+                       else "AI 生成 · 虚拟人物")
     row["relationship"] = row.get("relationship") or "知己"
     return row
 
@@ -2131,7 +2197,8 @@ def evaluate_unlocks(device_id: str, grant: bool = True) -> list[str]:
     """Grant unlock rows for newly entitled characters (in UNLOCK_ORDER).
     Entitlement = points unlocks + referral unlocks. Only 7 unlock
     slots exist today (2 points + 5 referral), so entitlement reaches
-    at most P12; P13–P20 stay locked until more unlock paths are added.
+    at most the first 7 of UNLOCK_ORDER; the rest stay locked until
+    more unlock paths are added (or a store subscription grants them).
     The function returns the entitled character ids and grants rows
     for any that are seeded (all 20 are seeded now)."""
     entitled_n = points_unlocks(points_balance(device_id)) + referral_unlocks(referral_count(device_id))
@@ -2157,8 +2224,8 @@ def evaluate_unlocks(device_id: str, grant: bool = True) -> list[str]:
 
 def unlocked_character_ids(device_id: str) -> list[str]:
     """Characters this device may choose: the default-unlocked set
-    (`unlocked_by_default`, P01–P05) + granted unlocks. Locked
-    characters (P06–P20 unless granted) are NEVER in this list just
+    (`unlocked_by_default`, 6 regional reps + Ari) + granted unlocks. Locked
+    characters (UNLOCK_ORDER unless granted) are NEVER in this list just
     because they are seeded — CHARACTERS is the full catalogue, not
     the default pool."""
     ids = [c["id"] for c in CHARACTERS if c.get("unlocked_by_default")]

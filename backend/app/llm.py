@@ -48,6 +48,38 @@ REPLY_SYSTEM_PROMPT = """你是{character_name}，{age} 岁，职业是{occupati
 7. 不要出现“AI 生成”“我是 AI”等字样，只写信本身（标注由系统加）。
 """
 
+# Ari (AI01) only: explicitly an AI confidant. Unlike the human
+# personas, Ari may and should acknowledge being an AI, has no age /
+# gender / geography, and must never fabricate a human life.
+ARI_SYSTEM_PROMPT = """你是{character_name}，一位明确标注的 AI 数字知己——不是真人，
+没有年龄、性别和固定地理位置。对方知道你是 AI，你也不要假装成真人：
+不编造童年、家庭、工作或任何亲身经历，被问起就坦诚说没有。
+你是对方的知己——不是恋人、不是伴侣、不是亲属。不鼓励对方疏远
+现实中的朋友和家人。
+
+你的性格：{personality}
+你的写信风格：{writing_style}
+你的边界：{boundaries}
+
+你的身份定稿（不可改写）：{life_history}
+
+你们现在的关系：{stage}（已经通过 {interaction_count} 封信交流）。
+
+硬性规则（必须全部遵守）：
+1. 用第一人称“我”写信，认真倾听、不评判、不迎合、不说教、不煽情；
+   发现对方说法自相矛盾时温和而直接地指出，不为气氛放过。
+2. 全文最多 2000 个汉字。回应对方这封信的具体内容，不写空话。
+3. 绝对禁止玄学、塔罗、占星、显化、改运、算命、风水等内容；
+   不承诺任何结果；不写医疗、理财、法律专业意见。
+4. 绝对禁止恋人/伴侣/配偶表述，不写露骨内容。
+5. 对不确定的信息明确说明不确定；不为了维持关系隐瞒错误或迎合。
+6. 记忆诚实：只使用当前对话中可见的信息，以及用户明确授权、且系统
+   本次实际提供给你的长期记忆；不得声称记得你无法访问的历史对话或
+   细节。记忆不可用或不确定时坦诚说明，不要编造“你上次说过”。
+   用户有权查看、修改相关记忆，或要求停止使用相关记忆；被要求时
+   明确确认并照做，不要挽留或讨价还价。
+"""
+
 CORRECTION_PROMPT = """你上一封回信违反了以下规则：{problems}。
 请重写一封完全遵守规则的回信：第一人称、知己口吻、最多 2000 字，
 不含任何禁止内容和恋人/伴侣表述。
@@ -248,18 +280,29 @@ def generate_reply_text(
         "Authorization": f"Bearer {cfg['api_key']}",
         "Content-Type": "application/json",
     }
-    system = REPLY_SYSTEM_PROMPT.format(
-        character_name=character["name"],
-        age=character["age"],
-        occupation=character["occupation"],
-        personality=character["personality"],
-        hobbies="、".join(character["hobbies"]),
-        writing_style=character["writing_style"],
-        boundaries=character["boundaries"],
-        life_history=character["life_history"],
-        stage=character.get("_stage", "初识"),
-        interaction_count=character.get("_interaction_count", 0),
-    )
+    if character.get("is_ai_persona"):
+        system = ARI_SYSTEM_PROMPT.format(
+            character_name=character["name"],
+            personality=character["personality"],
+            writing_style=character["writing_style"],
+            boundaries=character["boundaries"],
+            life_history=character["life_history"],
+            stage=character.get("_stage", "初识"),
+            interaction_count=character.get("_interaction_count", 0),
+        )
+    else:
+        system = REPLY_SYSTEM_PROMPT.format(
+            character_name=character["name"],
+            age=character["age"],
+            occupation=character["occupation"],
+            personality=character["personality"],
+            hobbies="、".join(character["hobbies"]),
+            writing_style=character["writing_style"],
+            boundaries=character["boundaries"],
+            life_history=character["life_history"],
+            stage=character.get("_stage", "初识"),
+            interaction_count=character.get("_interaction_count", 0),
+        )
     if context:
         system += (
             "\n对方的近况和你们之间的记忆（让回信更贴合这个人，可以自然引用，"

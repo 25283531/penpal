@@ -36,6 +36,8 @@
     <string name="characters_empty">暂无笔友信息</string>
     <string name="characters_cached_notice">正在显示已缓存的人物信息</string>
     <string name="character_ai_label">AI 生成 · 虚拟人物</string>
+    <string name="character_ai_persona_badge">AI 知己</string>
+    <string name="character_ai_persona_label">AI 数字知己</string>
     <string name="character_relationship">知己</string>
     <string name="character_write">给 TA 写信</string>
     <string name="character_thread_count">往来信件（%1$d）</string>

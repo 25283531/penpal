@@ -4,7 +4,8 @@ Ported from future-me's evolution.py, scoped per (device_id,
 character_id) pair: every character remembers the user separately —
 character A can never recall character B's letters.
 
-- **Relationship stages** (by user letters sent, not days):
+- **Relationship stages** (letter count + exchange-depth gate,
+  never count alone past 熟悉):
   初识 (1–2) → 熟悉 (3–6) → 默契 (7–14) → 知己 (15+).
 - **Recall strengthens memory**: every time a memory is included in an
   assembled LLM context, recall_count +1, importance +0.05 (cap 1.0).
@@ -27,8 +28,29 @@ from . import crisis, database
 from .content_filter import BANNED_WORDS
 from .llm import LLMError, LLMNotConfigured, chat_complete
 
-# Relationship stages: (minimum user letters sent, stage name).
-STAGE_THRESHOLDS = [(15, "知己"), (7, "默契"), (3, "熟悉"), (1, "初识")]
+# Relationship stages: (minimum user letters sent, stage name,
+# minimum depth score). Count alone never upgrades past 熟悉:
+# 默契/知己 additionally require exchange-depth signals (letter
+# length, topic diversity, user-initiated sharing, durable
+# memories), so ordinary daily small talk is never auto-upgraded
+# into an intimate relationship. See depth_score().
+STAGE_THRESHOLDS = [(15, "知己", 3), (7, "默契", 2),
+                    (3, "熟悉", 0), (1, "初识", 0)]
+
+# Topic buckets for the diversity signal (keyword presence in the
+# user's own letters; deliberately coarse, no content judgement).
+_TOPIC_BUCKETS = (
+    ("工作", "上班", "同事", "老板", "work", "job"),
+    ("家人", "父母", "孩子", "妈妈", "爸爸", "family", "mother", "father"),
+    ("身体", "睡", "累", "病", "health", "tired", "sleep"),
+    ("钱", "房租", "工资", "money", "rent", "salary"),
+    ("朋友", "孤独", "一个人", "friend", "lonely"),
+    ("将来", "以后", "梦想", "计划", "future", "dream", "plan"),
+    ("过去", "小时候", "以前", "remember", "childhood"),
+)
+_SHARING_MARKERS = ("我觉得", "我怕", "我担心", "其实我", "说实话",
+                    "我哭", "我难过", "我开心", "i feel", "i'm afraid",
+                    "honestly", "i worry")
 
 FADE_IDLE_DAYS = 30
 FADE_DECAY_PER_DAY = 0.02
@@ -61,12 +83,47 @@ kind 为 insight 的那条不要填 emotion；其他 kind 的 emotion 可空。
 """
 
 
-def stage_for(letter_count: int) -> str:
-    """Relationship stage for a user-letter count."""
-    for threshold, stage in STAGE_THRESHOLDS:
-        if letter_count >= threshold:
+def stage_for(letter_count: int, depth: int | None = None) -> str:
+    """Relationship stage. With depth=None this is the count-only
+    reference table (tests / display of thresholds); production
+    calls pass depth_score() so 默契/知己 require real exchange
+    depth on top of the letter count."""
+    for threshold, stage, min_depth in STAGE_THRESHOLDS:
+        if letter_count >= threshold and (depth is None or depth >= min_depth):
             return stage
     return "初识"
+
+
+def depth_score(device_id: str, character_id: str) -> int:
+    """Exchange-depth signals from the user's own letters (0-5):
+    average length, topic diversity, user-initiated sharing, and
+    durable memories distilled so far. Crisis letters are excluded
+    (they must not drive relationship upgrades either)."""
+    letters = [lt for lt in database.list_thread(device_id, character_id)
+               if lt["direction"] == "user"
+               and not crisis.detect_crisis(lt["text"])]
+    if not letters:
+        return 0
+    score = 0
+    avg_len = sum(len(lt["text"]) for lt in letters) / len(letters)
+    if avg_len >= 300:
+        score += 1
+    if avg_len >= 600:
+        score += 1
+    joined = "\n".join(lt["text"].lower() for lt in letters)
+    topics = sum(1 for bucket in _TOPIC_BUCKETS
+                 if any(kw in joined for kw in bucket))
+    if topics >= 3:
+        score += 1
+    sharing = sum(1 for lt in letters
+                  if any(m in lt["text"].lower() for m in _SHARING_MARKERS))
+    if sharing >= max(1, len(letters) * 0.3):
+        score += 1
+    memories = [m for m in database.list_memories(device_id, character_id)
+                if not crisis.contains_crisis_content(m["text"])]
+    if len(memories) >= 5:
+        score += 1
+    return score
 
 
 def _today() -> date:
@@ -109,7 +166,8 @@ def record_interaction(
         character_id,
         {
             "interaction_count": count,
-            "relationship_stage": stage_for(count),
+            "relationship_stage": stage_for(
+                count, depth_score(device_id, character_id)),
             "traits": traits,
         },
     )

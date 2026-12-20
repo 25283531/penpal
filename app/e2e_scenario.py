@@ -69,7 +69,7 @@ r = client.get("/api/v1/characters", headers=auth(anon_token))
 check(r.status_code == 200 and len(r.json()) >= 1, "anonymous can browse characters")
 r = client.post(
     "/api/v1/letters",
-    json={"character_id": "P01", "text": "你好"},
+    json={"character_id": "US01", "text": "你好"},
     headers=auth(anon_token),
 )
 check(r.status_code == 403, "anonymous POST /letters -> 403")
@@ -79,9 +79,9 @@ check("发信需要注册邮箱账号" in r.json().get("detail", ""),
       "anonymous 403 detail is the Chinese prompt")
 
 # ---- 2. Seed legacy anonymous data (pre-rule era: anonymous could write) ----
-database.start_relationship(anon_id, "P01", max_active=1)
+database.start_relationship(anon_id, "US01", max_active=1)
 letter = database.create_user_letter(
-    anon_id, "P01", "你好，我是老版本的匿名笔友。", date.today().isoformat(), True,
+    anon_id, "US01", "你好，我是老版本的匿名笔友。", date.today().isoformat(), True,
 )
 database.award_point(anon_id, "write", ref_id=str(letter["id"]))
 database.award_point(anon_id, "login")
@@ -120,10 +120,10 @@ r = client.get("/api/v1/letters", headers=auth(anon_token))
 check(r.status_code == 401, "retired anonymous token -> 401 (app must not reuse it)")
 
 # ---- 6. The 409 and the list agree ----
-r = client.post("/api/v1/letters", json={"character_id": "P01", "text": "再写一封"},
+r = client.post("/api/v1/letters", json={"character_id": "US01", "text": "再写一封"},
                 headers=auth(email_token))
 check(r.status_code == 409 and r.json().get("code") == "unanswered_letter",
-      "second send to P01 -> 409 unanswered_letter")
+      "second send to US01 -> 409 unanswered_letter")
 letters = client.get("/api/v1/letters", headers=auth(email_token)).json()
 check([x["id"] for x in letters] == [letter["id"]],
       "the letter the 409 complains about IS in GET /letters")
@@ -150,9 +150,9 @@ assert r.status_code == 200, r.text
 r = client.post("/api/v1/auth/device", json={"device_id": "anon-device-2", "age": 30})
 anon2_token = r.json()["token"]
 anon2_id = r.json()["device_id"]
-database.start_relationship(anon2_id, "P01", max_active=1)
+database.start_relationship(anon2_id, "US01", max_active=1)
 letter2 = database.create_user_letter(
-    anon2_id, "P01", "老账号的匿名期来信。", date.today().isoformat(), True,
+    anon2_id, "US01", "老账号的匿名期来信。", date.today().isoformat(), True,
 )
 database.award_point(anon2_id, "write", ref_id=str(letter2["id"]))
 r = client.post("/api/v1/auth/login-email", json={

@@ -197,19 +197,21 @@ class CharactersViewModel(
     }
 }
 
-// ---------- Locked characters (P06–P20) ----------
+// ---------- Locked characters (15 of the 21) ----------
 
 /**
  * Unlock order for locked characters, matching the backend
  * (backend/app/characters.py UNLOCK_ORDER, database.evaluate_unlocks).
  * Entitlement = points unlocks (100 -> 1, 300 -> another 1) +
  * referral unlocks (1 / 10 / 30 / 40 / 50 referrals -> 1..5), so at
- * most 7 characters can ever be earned: P06–P12. P13–P20 have no
- * unlock path yet and are always "coming soon" — never invent one.
+ * most 7 characters can ever be earned: US02–UK03 (the first 7
+ * below). CA02–HK01 have no unlock path yet and are always "coming
+ * soon" — never invent one. The other 6 (US01, UK01, CA01, AU01,
+ * SG01, AI01) are unlocked by default and never appear here.
  */
 val UNLOCK_ORDER = listOf(
-    "P06", "P07", "P08", "P09", "P10", "P11", "P12", "P13",
-    "P14", "P15", "P16", "P17", "P18", "P19", "P20"
+    "US02", "US03", "US04", "US05", "US06", "UK02", "UK03", "CA02",
+    "CA03", "AU02", "AU03", "SG02", "TW01", "TW02", "HK01"
 )
 
 /** How many locked characters an unlock path can ever grant (2 points + 5 referral). */
@@ -230,11 +232,11 @@ data class UnlockHint(val kind: UnlockHintKind, val remaining: Int = 0)
 
 /**
  * The unlock copy for one locked character, from GET /unlocks data.
- * - Next in line (P06–P12, first not yet entitled): progress on the
+ * - Next in line (US02–UK03, first not yet entitled): progress on the
  *   nearer of the two paths that would grant the next unlock — the
  *   smaller remaining count wins, ties go to points.
  * - Further back in the queue: how many pen pals are still ahead.
- * - P13–P20, or no unlocks data at all: static "coming soon".
+ * - CA02–HK01, or no unlocks data at all: static "coming soon".
  * Never called for unlocked characters; an id outside the unlock
  * order also falls back to "coming soon".
  */
@@ -273,14 +275,34 @@ fun unlockHintFor(characterId: String, unlocks: UnlocksDto?): UnlockHint {
 }
 
 /**
- * Dating-page order: P01–P20 by id, unlocked and locked together.
+ * Archive order of the 21 characters, matching the backend seed
+ * (characters.py CHARACTERS). Ids do not sort into this order
+ * alphabetically (AI01 would come first), so the order is explicit;
+ * Ari (AI01) is last. Unknown ids sort after the known cast, by id.
+ */
+val CHARACTER_ARCHIVE_ORDER = listOf(
+    "US01", "US02", "US03", "US04", "US05", "US06",
+    "UK01", "UK02", "UK03", "CA01", "CA02", "CA03",
+    "AU01", "AU02", "AU03", "SG01", "SG02",
+    "TW01", "TW02", "HK01", "AI01"
+)
+
+/**
+ * Dating-page order: archive order, unlocked and locked together.
  * The order never reshuffles as characters unlock, so a person is
- * always found by number; the locked state is shown on the card
- * instead of moving people around. (The backend already returns
- * ORDER BY id; this only guards the cached Room order.)
+ * always found in the same place; the locked state is shown on the
+ * card instead of moving people around. (The backend list endpoint
+ * already returns archive order, or region-weighted order with
+ * ?region=XX; this only guards the cached Room order.)
  */
 fun sortCharactersForDating(characters: List<CharacterDto>): List<CharacterDto> =
-    characters.sortedBy { it.id }
+    characters.sortedWith(
+        compareBy(
+            { CHARACTER_ARCHIVE_ORDER.indexOf(it.id).takeIf { i -> i >= 0 }
+                ?: CHARACTER_ARCHIVE_ORDER.size },
+            { it.id }
+        )
+    )
 
 /** The write entry is open only for an unlocked character AND a
  * registered (email) account — either gate alone keeps it shut. */
@@ -311,7 +333,7 @@ fun CharactersScreen(
     val charactersErrorSessionExpired by viewModel.charactersErrorSessionExpired.collectAsState()
     val unlocks by viewModel.unlocks.collectAsState()
 
-    // All 20 characters in P01–P20 order, locked ones included:
+    // All 21 characters in archive order, locked ones included:
     // locked cards are greyed out with a lock mark + unlock copy, and
     // still open the full detail page (the write entry there is shut).
     val sorted = sortCharactersForDating(characters)
@@ -416,12 +438,39 @@ fun CharactersScreen(
 fun displayGender(gender: String?): String? = when (gender?.trim()?.lowercase()) {
     "male", "男" -> if (Locale.getDefault().language == Locale.ENGLISH.language) "Male" else "男"
     "female", "女" -> if (Locale.getDefault().language == Locale.ENGLISH.language) "Female" else "女"
+    // Ari (the AI persona) has gender "none": show nothing, never "none".
+    "none", "ai", "无", "" -> null
     else -> gender?.takeIf { it.isNotBlank() }
+}
+
+/** Ari (AI01), the explicitly-AI confidant, vs the fictional humans. */
+val CharacterDto.isAiPersonaCharacter: Boolean
+    get() = isAiPersona == true
+
+/** Blue-grey that sets Ari's card apart from the fictional-human cards. */
+val AiPersonaBlueGrey = androidx.compose.ui.graphics.Color(0xFF607D9B)
+
+/** "AI 知己" badge shown on Ari's card and detail page. */
+@Composable
+fun AiPersonaBadge(modifier: Modifier = Modifier) {
+    Text(
+        text = stringResource(R.string.character_ai_persona_badge),
+        style = MaterialTheme.typography.labelSmall,
+        color = AiPersonaBlueGrey,
+        modifier = modifier
+            .clip(RoundedCornerShape(50))
+            .background(AiPersonaBlueGrey.copy(alpha = 0.14f))
+            .border(
+                BorderStroke(1.dp, AiPersonaBlueGrey),
+                RoundedCornerShape(50)
+            )
+            .padding(horizontal = 8.dp, vertical = 2.dp)
+    )
 }
 
 /**
  * The backend returns photo paths RELATIVE to the server root
- * ("/static/photos/P01/avatar.jpg"). Resolve them against the app's
+ * ("/static/photos/US01/avatar.jpg"). Resolve them against the app's
  * fixed base URL for Coil; absolute HTTPS URLs pass through unchanged.
  * Null / blank / unrecognised values stay null — the caller then
  * shows the initial-letter placeholder, never a broken image.
@@ -439,12 +488,22 @@ fun resolvePhotoUrl(url: String?): String? {
 }
 
 /**
- * The 3 life-photo slots for a character. Real photos (is_placeholder
+ * The life-photo slots for a character (3 for the fictional humans,
+ * 1 abstract-avatar slot for Ari). Real photos (is_placeholder
  * false, photo_url set) are shown as images; slots without a real URL
  * stay labelled placeholders — never presented as a real photo.
  */
 fun CharacterDto.photoSlots(): List<CharacterPhotoDto> {
-    val real = (photos ?: emptyList()).take(3)
+    val all = photos ?: emptyList()
+    // Ari has one abstract avatar slot, not 3 life photos; likewise a
+    // payload with a single photo renders as one image — never pad
+    // with empty carousel slots / indicators.
+    if (isAiPersonaCharacter || all.size == 1) {
+        return all.take(1).ifEmpty {
+            listOf(CharacterPhotoDto(photoUrl = null, isPlaceholder = true, label = null))
+        }
+    }
+    val real = all.take(3)
     return real + List(3 - real.size) {
         // Label is null: the UI falls back to stringResource(character_ai_label),
         // so the placeholder text follows the app language.
@@ -515,6 +574,18 @@ fun CharacterCard(
         modifier = Modifier
             .fillMaxWidth()
             .then(if (locked) Modifier.alpha(0.72f) else Modifier)
+            // Ari's card carries a blue-grey border, distinct from the
+            // fictional-human cards.
+            .then(
+                if (character.isAiPersonaCharacter) {
+                    Modifier.border(
+                        BorderStroke(1.5.dp, AiPersonaBlueGrey),
+                        MaterialTheme.shapes.medium
+                    )
+                } else {
+                    Modifier
+                }
+            )
             .clickable(onClick = onClick),
         containerColor = MaterialTheme.colorScheme.surfaceVariant
     ) {
@@ -526,18 +597,34 @@ fun CharacterCard(
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 CharacterAvatar(character = character, size = 64.dp)
                 Spacer(modifier = Modifier.height(4.dp))
-                PostmarkLabel(text = stringResource(R.string.character_ai_label))
+                PostmarkLabel(
+                    text = stringResource(
+                        if (character.isAiPersonaCharacter) {
+                            R.string.character_ai_persona_label
+                        } else {
+                            R.string.character_ai_label
+                        }
+                    )
+                )
             }
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = character.name,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = if (locked) {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    } else {
-                        MaterialTheme.colorScheme.onSurface
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = character.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = if (locked) {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        }
+                    )
+                    if (character.isAiPersonaCharacter) {
+                        AiPersonaBadge()
                     }
-                )
+                }
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
                     text = listOfNotNull(
@@ -683,14 +770,28 @@ fun CharacterDetailScreen(
                                 CharacterAvatar(character = current, size = 96.dp)
                                 Spacer(modifier = Modifier.height(4.dp))
                                 PostmarkLabel(
-                                    text = stringResource(R.string.character_ai_label)
+                                    text = stringResource(
+                                        if (current.isAiPersonaCharacter) {
+                                            R.string.character_ai_persona_label
+                                        } else {
+                                            R.string.character_ai_label
+                                        }
+                                    )
                                 )
                             }
                             Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = current.name,
-                                    style = MaterialTheme.typography.titleLarge
-                                )
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = current.name,
+                                        style = MaterialTheme.typography.titleLarge
+                                    )
+                                    if (current.isAiPersonaCharacter) {
+                                        AiPersonaBadge()
+                                    }
+                                }
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
                                     text = listOfNotNull(
@@ -704,7 +805,13 @@ fun CharacterDetailScreen(
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
                                     text = "${stringResource(R.string.character_relationship)} · " +
-                                        stringResource(R.string.character_ai_label),
+                                        stringResource(
+                                            if (current.isAiPersonaCharacter) {
+                                                R.string.character_ai_persona_label
+                                            } else {
+                                                R.string.character_ai_label
+                                            }
+                                        ),
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.primary
                                 )

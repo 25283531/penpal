@@ -66,9 +66,9 @@ def _send(token: str, character_id: str, text: str = "你好，我是新来的�
 
 def test_duplicate_letter_409_has_code_unanswered_letter():
     tok, _device_id = _registered("errcodes-dup@example.com")
-    r = _send(tok, "P01", "你好，林澈。")
+    r = _send(tok, "US01", "你好。")
     assert r.status_code == 201, r.text
-    r = _send(tok, "P01", "再写一封。")
+    r = _send(tok, "US01", "再写一封。")
     assert r.status_code == 409, r.text
     body = r.json()
     assert body["code"] == "unanswered_letter"
@@ -79,9 +79,9 @@ def test_duplicate_letter_409_has_code_unanswered_letter():
 
 def test_daily_cap_429_has_code_daily_send_limit():
     tok, _device_id = _registered("errcodes-cap@example.com")
-    r = _send(tok, "P01", "你好，林澈。")
+    r = _send(tok, "US01", "你好。")
     assert r.status_code == 201, r.text
-    r = _send(tok, "P02", "你好，沈知遥。")
+    r = _send(tok, "UK01", "你好。")
     assert r.status_code == 429, r.text
     body = r.json()
     assert body["code"] == "daily_send_limit"
@@ -93,8 +93,8 @@ def test_active_character_limit_409_has_code():
     # so the daily cap does not fire first), then a send to a second
     # character must hit the slot rule with its own code.
     tok, device_id = _registered("errcodes-slot@example.com")
-    database.start_relationship(device_id, "P01", max_active=1)
-    r = _send(tok, "P02", "你好，沈知遥。")
+    database.start_relationship(device_id, "US01", max_active=1)
+    r = _send(tok, "UK01", "你好。")
     assert r.status_code == 409, r.text
     body = r.json()
     assert body["code"] == "active_character_limit"
@@ -105,11 +105,11 @@ def test_active_character_limit_409_has_code():
 
 def test_letter_validation_codes():
     tok, _device_id = _registered("errcodes-letter@example.com")
-    r = _send(tok, "P01", "   ")
+    r = _send(tok, "US01", "   ")
     assert r.status_code == 400, r.text
     assert r.json()["code"] == "letter_empty"
     assert r.json()["detail"] == "letter is empty"
-    r = _send(tok, "P01", "字" * 2001)
+    r = _send(tok, "US01", "字" * 2001)
     assert r.status_code == 400, r.text
     assert r.json()["code"] == "letter_too_long"
     assert "must be at most 2000" in r.json()["detail"]
@@ -185,7 +185,7 @@ def test_validation_error_422_has_code():
     # its detail list is unchanged, only `code` is added.
     tok = _new_device("err-422-001")
     r = client.post("/api/v1/letters",
-                    json={"character_id": "P01", "text": ""},
+                    json={"character_id": "US01", "text": ""},
                     headers=_auth(tok))
     assert r.status_code == 422, r.text
     assert r.json()["code"] == "validation_error"
@@ -196,7 +196,7 @@ def test_validation_error_422_has_code():
 
 def test_process_due_no_llm_carries_code():
     tok, _device_id = _registered("errcodes-llm@example.com")
-    r = _send(tok, "P01", "你好，这是我的第一封信。")
+    r = _send(tok, "US01", "你好，这是我的第一封信。")
     assert r.status_code == 201, r.text
     r = client.post("/api/v1/letters/process-due", json={}, headers=_auth(tok))
     assert r.status_code == 200, r.text
@@ -209,9 +209,8 @@ def test_process_due_no_llm_carries_code():
 # ---------- inference safety net (unreachable-via-API codes) ----------
 
 def test_code_inference_covers_plain_http_exceptions():
-    # character_locked is not reachable through the API today (P01-P05
-    # are all unlocked by default), but the code must resolve if the
-    # detail ever surfaces from an unconverted raise site.
+    # The code must resolve if the detail ever surfaces from an
+    # unconverted raise site.
     assert code_for_exception(
         HTTPException(status_code=403, detail="character is locked; unlock it first")
     ) == "character_locked"

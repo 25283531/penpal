@@ -1,5 +1,6 @@
 package com.junze.penpal.data.api
 
+import com.google.gson.annotations.SerializedName
 import okhttp3.ResponseBody
 import retrofit2.Response
 import retrofit2.http.Body
@@ -216,6 +217,7 @@ data class CharacterPhotoDto(
 data class CharacterDto(
     val id: String,
     val name: String,
+    /** Null for Ari (AI01): an AI has no age — never render 0/null. */
     val age: Int? = null,
     val gender: String? = null,
     val occupation: String? = null,
@@ -226,6 +228,14 @@ data class CharacterDto(
     val topics: List<String>? = null,
     val relationship: String? = null,
     val isAi: Boolean? = null,
+    /**
+     * True only for Ari (AI01), the explicitly-AI confidant — distinct
+     * from the fictional-human cast (is_ai is true for everyone).
+     * Ari has no age (age == null) and gets the AI badge / blue-grey
+     * card border in the UI. Backend: is_ai_persona.
+     */
+    @SerializedName("is_ai_persona")
+    val isAiPersona: Boolean? = null,
     val aiLabel: String? = null,
     val photoUrl: String? = null,
     val photoStatus: String? = null,

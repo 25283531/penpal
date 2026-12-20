@@ -36,6 +36,8 @@
     <string name="characters_empty">No pen pals yet.</string>
     <string name="characters_cached_notice">Showing saved pen pals</string>
     <string name="character_ai_label">AI-generated · Fictional character</string>
+    <string name="character_ai_persona_badge">AI confidant</string>
+    <string name="character_ai_persona_label">AI digital confidant</string>
     <string name="character_relationship">Confidant</string>
     <string name="character_write">Write to them</string>
     <string name="character_thread_count">Letters between you (%1$d)</string>

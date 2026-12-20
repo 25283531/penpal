@@ -75,9 +75,9 @@ def _seed_legacy_anon(device_id: str) -> dict:
     active relationship. Seeded at the DB layer because the API no
     longer lets anonymous devices write."""
     database.get_or_create_device(device_id, birth_date="1990-01-01")
-    database.start_relationship(device_id, "P01", max_active=1)
+    database.start_relationship(device_id, "US01", max_active=1)
     letter = database.create_user_letter(
-        device_id, "P01", "你好，我是老版本的匿名笔友。", date.today().isoformat(), True,
+        device_id, "US01", "你好，我是老版本的匿名笔友。", date.today().isoformat(), True,
     )
     database.award_point(device_id, "write", ref_id=str(letter["id"]))
     database.award_point(device_id, "login")
@@ -85,7 +85,7 @@ def _seed_legacy_anon(device_id: str) -> dict:
     return letter
 
 
-def _send(token: str, character_id: str = "P01", text: str = "你好，我是新来的笔友。"):
+def _send(token: str, character_id: str = "US01", text: str = "你好，我是新来的笔友。"):
     return client.post(
         "/api/v1/letters",
         json={"character_id": character_id, "text": text},
@@ -251,8 +251,8 @@ def test_profile_view_and_rename_take_effect_immediately():
                      json={"display_name": "新名字"}, headers=_auth(tok))
     assert r.status_code == 200, r.text
     assert r.json()["display_name"] == "新名字"
-    assert "新名字" in build_reply_context(email_device, "P01")
-    assert "初名" not in build_reply_context(email_device, "P01")
+    assert "新名字" in build_reply_context(email_device, "US01")
+    assert "初名" not in build_reply_context(email_device, "US01")
 
     # invalid rename rejected, old name kept
     r = client.patch("/api/v1/auth/display-name",
@@ -276,13 +276,13 @@ def test_profile_view_and_rename_take_effect_immediately():
 def test_reply_context_uses_display_name_or_falls_back_to_you():
     r = _register("ctx@example.com", display_name="云游者")
     device_id = r.json()["device_id"]
-    ctx = build_reply_context(device_id, "P01")
+    ctx = build_reply_context(device_id, "US01")
     assert "云游者" in ctx
     assert "不用每句都喊" in ctx
 
     anon_id = "ctx-anon-001"
     _anon(anon_id)
-    ctx = build_reply_context(anon_id, "P01")
+    ctx = build_reply_context(anon_id, "US01")
     assert "用“你”称呼" in ctx
     assert "不要编造名字" in ctx
 
@@ -290,7 +290,7 @@ def test_reply_context_uses_display_name_or_falls_back_to_you():
     # and the stored reply (mocked LLM) contains it.
     _seed_legacy_anon("ctx-anon-002")  # legacy data only; reply needs a send
     tok, reg_device = _registered_via_migration("ctx2@example.com", "星野", "ctx-anon-002")
-    assert _send(tok, "P01", "你好，我最近在想要不要换工作。").status_code == 409  # legacy letter outstanding
+    assert _send(tok, "US01", "你好，我最近在想要不要换工作。").status_code == 409  # legacy letter outstanding
     captured: dict = {}
 
     def _fake_generate(char, user_letter, context=None, **_kw):
@@ -301,7 +301,7 @@ def test_reply_context_uses_display_name_or_falls_back_to_you():
         r = client.post("/api/v1/letters/process-due", json={}, headers=_auth(tok))
     assert r.status_code == 200 and r.json()["replied"] == 1, r.text
     assert "星野" in captured["context"]
-    thread = client.get("/api/v1/letters?character_id=P01", headers=_auth(tok)).json()
+    thread = client.get("/api/v1/letters?character_id=US01", headers=_auth(tok)).json()
     assert thread[1]["direction"] == "ai" and "星野" in thread[1]["text"]
 
 
@@ -321,7 +321,7 @@ def test_anonymous_cannot_send_letters_but_can_browse():
     r = client.get("/api/v1/letters", headers=_auth(anon_tok))
     assert r.status_code == 200 and r.json() == []
     # ...but sending is forbidden with a stable code for the app to map
-    r = _send(anon_tok, "P01", "你好，我想写信。")
+    r = _send(anon_tok, "US01", "你好，我想写信。")
     assert r.status_code == 403, r.text
     assert r.json()["code"] == "anonymous_letter_forbidden"
     # and browsing earns no points and builds no relationships
@@ -336,7 +336,7 @@ def test_registered_but_unverified_can_send():
     r = _register("unverified-send@example.com", display_name="未验证")
     assert r.status_code == 200, r.text
     assert r.json()["email_verified"] is False
-    r = _send(r.json()["token"], "P01", "你好，我还没验证邮箱，但能写信。")
+    r = _send(r.json()["token"], "US01", "你好，我还没验证邮箱，但能写信。")
     assert r.status_code == 201, r.text
     assert r.json()["status"] == "in_transit"
 
@@ -352,12 +352,12 @@ def test_anonymous_login_point_not_awarded():
 def test_list_letters_returns_in_transit_and_matches_409():
     r = _register("in-transit@example.com", display_name="在途")
     tok = r.json()["token"]
-    r = _send(tok, "P01", "你好，第一封。")
+    r = _send(tok, "US01", "你好，第一封。")
     assert r.status_code == 201, r.text
     letter_id = r.json()["id"]
     # the 409 (outstanding letter) and the list agree under one token:
     # the same letter the 409 complains about IS in GET /letters.
-    r = _send(tok, "P01", "再写一封。")
+    r = _send(tok, "US01", "再写一封。")
     assert r.status_code == 409
     assert r.json()["code"] == "unanswered_letter"
     letters = client.get("/api/v1/letters", headers=_auth(tok)).json()
