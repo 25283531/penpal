@@ -119,7 +119,7 @@ def detect_crisis(text: str) -> bool:
 # no error either -- a configuration gap must not surface to the
 # user as an irrelevant error message in the app.
 _GENERIC_RESOURCES = [
-    {"name": "当地心理援助热线", "number": "以当地公布的号码为准",
+    {"name": "暂未获取当地统一援助热线", "number": "请联系身边信任的人",
      "note": "如有立即危险，请先拨当地紧急电话"},
 ]
 
@@ -142,7 +142,7 @@ def is_crisis_template(text: str) -> bool:
     """
     return ("全国统一心理援助热线" in text
             or "Suicide and Crisis Lifeline" in text
-            or "当地心理援助热线" in text)
+            or "暂未获取当地统一援助热线" in text)
 
 
 def crisis_reply_text(character_name: str, region: str | None = None) -> str:

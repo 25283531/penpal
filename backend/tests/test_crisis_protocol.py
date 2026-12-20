@@ -254,7 +254,7 @@ def test_unknown_crisis_region_generic_fallback():
     # Unconfigured region: no error surfaced to the user, and never
     # another region's numbers -- generic local guidance only.
     generic = crisis.crisis_resources("XX")
-    assert generic and "当地" in generic[0]["name"]
+    assert generic and generic[0]["name"] == "暂未获取当地统一援助热线"
     text = crisis.crisis_reply_text("林澈", region="XX")
     assert "12356" not in text and "988" not in text
     assert crisis.is_crisis_template(text)

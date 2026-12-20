@@ -106,7 +106,7 @@
 - **P1 危机热线进 App**：已修。LetterDto.crisisResources；WriteLetterViewModel 成功/失败两路都取热线，WriteLetterScreen 立即 AlertDialog 展示（中英文案）。后端危机检测提前到业务规则之前：未注册/已有未回复/超上限/未解锁/名额满/内容不合法被拒时，错误响应经 ApiError.extra 附带 crisis_resources；有后端测试（匿名 403 与每日上限两路）。
 - **P1 匿名只读权限矩阵**：已修。`_require_registered` 统一覆盖 read_letter、process_due（核对为用户设备鉴权、非管理员用途）、end/reconnect_relationship、record_referral；匿名 403 anonymous_letter_forbidden，已注册正常，有矩阵测试。
 - **P1 危机回信幂等**：已修。`mark_letter_replied` 改原子领取（UPDATE 带 status='in_transit' 并查 rowcount），领取成功才建回信与记计数；普通 LLM 回信同样先领取再落库。重复 process-due 测试：只一封回信、计数只记一次、二次领取返回 None。
-- **P1 地区热线**：12356 note 改「服务时间以当地公布为准」；未知/未配置 CRISIS_REGION 不回退 CN 号码、也不报错（产品决定：配置缺口不向用户暴露无关报错），改为通用指引「当地心理援助热线（以当地公布的号码为准）/当地紧急电话」；有测试。
+- **P1 地区热线**：12356 note 改「服务时间以当地公布为准」；未知/未配置 CRISIS_REGION 不回退 CN 号码、也不报错（产品决定：配置缺口不向用户暴露无关报错），改为通用指引「暂未获取当地统一援助热线：请联系身边信任的人（立即危险先拨当地紧急电话）」；有测试。
 - **P2 否定词**：补「我不想死」「我不想伤害自己」，有测试。
 - **P2 模板运行时校验**：`deliver_crisis_reply` 经 `_crisis_text` 调用 validate_reply，失败记内部错误日志并降级为更简安全模板（同热线、同 AI 身份披露），降级模板再失败则仍发原模板——危机回信永不因校验失败而缺席。
 - **P2 模板结尾**：改为强调现实支持（联系信任的人/专业热线、不把虚拟人物当唯一支持），AI 身份与热线段不变。
