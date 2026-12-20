@@ -27,11 +27,15 @@ def test_ari_seed_and_db():
 
 
 def test_ari_context_no_age():
+    # Character setting lives only in the system prompt now (context
+    # dedup); Ari must never render an age there either.
+    ari_prompt = llm.build_system_prompt(database.get_character("AI01"), "zh-Hans")
+    assert "None 岁" not in ari_prompt and "0 岁" not in ari_prompt
+    assert "AI 数字知己" in ari_prompt and "不编造" in ari_prompt
+    human_prompt = llm.build_system_prompt(database.get_character("US01"), "zh-Hans")
+    assert "34 岁" in human_prompt
     ctx = build_reply_context("ari-device-1", "AI01")
     assert "None 岁" not in ctx and "0 岁" not in ctx
-    assert "AI 数字知己" in ctx and "不编造人生经历" in ctx
-    human_ctx = build_reply_context("ari-device-1", "US01")
-    assert "34 岁" in human_ctx
 
 
 def test_ari_prompt_memory_honesty():

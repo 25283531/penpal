@@ -190,14 +190,17 @@ def test_characters_seed_21_intl_default_six_locked_rest():
     assert r.json()["unlocked"] is False
     assert r.json()["name"] == BY_ID["US02"]["name"]
 
-    # Life history is verbatim in the DB seed and in the LLM context,
-    # not invented on the fly.
+    # Life history is verbatim in the DB seed and in the LLM system
+    # prompt (exactly once; context dedup), not invented on the fly.
     db_char = database.get_character("US01")
     assert db_char["life_history"] == BY_ID["US01"]["life_history"]
+    from app import llm
     from app.context import build_reply_context
 
+    prompt = llm.build_system_prompt(db_char, "zh-Hans")
+    assert prompt.count(BY_ID["US01"]["life_history"]) == 1
     ctx = build_reply_context("char-device-001", "US01")
-    assert BY_ID["US01"]["life_history"] in ctx
+    assert BY_ID["US01"]["life_history"] not in ctx
 
 
 # ---------- letters: send, turn-taking, daily cap, 2000-char limit ----------
