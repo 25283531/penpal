@@ -220,20 +220,34 @@ def build_reply_context_with_memories(
     warmth = traits.get("warmth", 0.5)
     stage = persona["relationship_stage"]
     stage_note = _STAGE_BEHAVIOR.get(stage, ("", ""))[1 if english else 0]
+    # Ari (is_ai_persona) has no human "where I am now" state: label
+    # the persona summary with the fixed-identity wording llm.py
+    # uses (身份定稿 / fixed identity text) so the context never
+    # steers Ari into narrating a human life situation. Human
+    # personas keep the original heading.
+    is_ai_persona = bool(char.get("is_ai_persona"))
     if english:
+        heading = "[Fixed identity]" if is_ai_persona else "[Where I am now]"
+        closing = ("Write as this AI digital confidant, with what you "
+                   "know of them." if is_ai_persona else
+                   "Write as this person, with what you know of them.")
         parts.append(
-            f"[Where I am now] {summary}\n"
+            f"{heading} {summary}\n"
             f"Our relationship: {stage} ({persona['interaction_count']} "
             f"letters exchanged). {stage_note} "
             f"{_warmth_behavior(warmth, True)} "
-            "Write as this person, with what you know of them.")
+            f"{closing}")
     else:
+        heading = "【身份定稿】" if is_ai_persona else "【我现在的状态】"
+        closing = ("请以 AI 数字知己的身份和你对对方的了解写信。"
+                   if is_ai_persona else
+                   "请以这个身份和你对对方的了解写信。")
         parts.append(
-            f"【我现在的状态】{summary}\n"
+            f"{heading}{summary}\n"
             f"我们现在的关系：{stage}（已经通过"
             f" {persona['interaction_count']} 封信交流）。{stage_note}"
             f"{_warmth_behavior(warmth, False)}"
-            "请以这个身份和你对对方的了解写信。")
+            f"{closing}")
 
     # Recent letters, excerpts only. Crisis letters / template replies
     # are skipped entirely. English excerpts are longer: 120 chars of

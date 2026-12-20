@@ -294,6 +294,7 @@
     <string name="sub_terms">服务条款</string>
     <string name="sub_privacy">隐私协议</string>
     <string name="sub_register_first">订阅权益绑定邮箱账号，请先注册或登录</string>
+    <string name="sub_manage_in_store">您已有付费订阅。如需更换档位、切换月付/年付或取消订阅，请前往应用商店的订阅管理中操作。</string>
     <string name="me_subscription_entry">订阅会员</string>
     <string name="me_subscription_hint">回信每天到达；高级会员可同时与 5 位笔友交往</string>
 

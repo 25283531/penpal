@@ -5,10 +5,13 @@ on:
     branches: [main]
     paths:
       - "backend/**"
+      - "app/**"
       - ".github/workflows/backend.yml"
   pull_request:
     paths:
       - "backend/**"
+      - "app/**"
+      - ".github/workflows/backend.yml"
   workflow_dispatch:
 
 jobs:
@@ -28,6 +31,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install pytest
+
+      # D2: bilingual string / error-mapping checks. Same command
+      # as local (repo root): python3 app/check_strings.py — a
+      # failure exits non-zero and turns this workflow red.
+      - name: Check strings (zh/en)
+        run: python3 app/check_strings.py
 
       - name: Run tests
         working-directory: backend

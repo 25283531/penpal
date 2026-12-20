@@ -249,6 +249,20 @@ fun SubscriptionScreen(
                 }
             }
 
+            // C5: an existing paid subscription makes every tier /
+            // period mutually exclusive on this page (all purchase
+            // entries disabled in TierCard); point the user at the
+            // store's subscription management for changes/cancel.
+            if (entitlement?.isPaid == true) {
+                item {
+                    Text(
+                        text = stringResource(R.string.sub_manage_in_store),
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
             if (!isRegistered) {
                 item {
                     Column(verticalArrangement = Arrangement.spacedBy(PenpalSpacing.tight)) {
@@ -287,6 +301,7 @@ fun SubscriptionScreen(
                     monthlyPrice = products[BillingProducts.MEMBER_MONTHLY]?.formattedPrice(),
                     yearlyPrice = products[BillingProducts.MEMBER_YEARLY]?.formattedPrice(),
                     currentProductId = entitlement?.takeIf { it.isPaid }?.productId,
+                    hasPaidSubscription = entitlement?.isPaid == true,
                     isRegistered = isRegistered,
                     onSubscribe = onSubscribeTap
                 )
@@ -302,6 +317,7 @@ fun SubscriptionScreen(
                     monthlyPrice = products[BillingProducts.PREMIUM_MONTHLY]?.formattedPrice(),
                     yearlyPrice = products[BillingProducts.PREMIUM_YEARLY]?.formattedPrice(),
                     currentProductId = entitlement?.takeIf { it.isPaid }?.productId,
+                    hasPaidSubscription = entitlement?.isPaid == true,
                     isRegistered = isRegistered,
                     onSubscribe = onSubscribeTap
                 )
@@ -387,6 +403,7 @@ private fun TierCard(
     monthlyPrice: String?,
     yearlyPrice: String?,
     currentProductId: String?,
+    hasPaidSubscription: Boolean,
     isRegistered: Boolean,
     onSubscribe: (String) -> Unit
 ) {
@@ -420,6 +437,7 @@ private fun TierCard(
                     stringResource(R.string.sub_price_per_month, it)
                 },
                 isCurrent = currentProductId == monthlyProductId,
+                hasPaidSubscription = hasPaidSubscription,
                 isRegistered = isRegistered,
                 onSubscribe = { onSubscribe(monthlyProductId) }
             )
@@ -430,6 +448,7 @@ private fun TierCard(
                     stringResource(R.string.sub_price_per_year, it)
                 },
                 isCurrent = currentProductId == yearlyProductId,
+                hasPaidSubscription = hasPaidSubscription,
                 isRegistered = isRegistered,
                 onSubscribe = { onSubscribe(yearlyProductId) }
             )
@@ -443,6 +462,7 @@ private fun PriceRow(
     /** Play's formatted price, or null when Play returned none. */
     priceText: String?,
     isCurrent: Boolean,
+    hasPaidSubscription: Boolean,
     isRegistered: Boolean,
     onSubscribe: () -> Unit
 ) {
@@ -469,11 +489,18 @@ private fun PriceRow(
         }
         Button(
             onClick = onSubscribe,
-            // Registered: no Play price -> no purchase (never sell at
-            // a guessed price). Anonymous: the tap stays live so it
-            // can guide to registration (A6) instead of dead-ending
-            // on a disabled button; it never launches Play.
-            enabled = !isCurrent && (!isRegistered || priceText != null)
+            // C5 + A6, decided by the pure gate: an existing paid
+            // subscription disables every entry (tier/period are
+            // mutually exclusive; changes go via the store), the
+            // current product stays disabled, a registered user
+            // needs a real Play price, and an anonymous tap stays
+            // live only to guide to registration.
+            enabled = BillingGate.isSubscribeButtonEnabled(
+                hasPaidSubscription = hasPaidSubscription,
+                isCurrentProduct = isCurrent,
+                isRegistered = isRegistered,
+                hasPrice = priceText != null
+            )
         ) {
             Text(
                 text = stringResource(

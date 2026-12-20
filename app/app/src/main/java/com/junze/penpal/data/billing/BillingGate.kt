@@ -46,4 +46,31 @@ object BillingGate {
     /** Route a purchase tap straight from the stored account email. */
     fun purchaseActionForEmail(accountEmail: String?): PurchaseAction =
         purchaseAction(isRegisteredAccount(accountEmail))
+
+    /**
+     * C5: whether one tier/period subscribe button is enabled.
+     *
+     * A user who already holds a paid subscription must not buy a
+     * second one from this page — member/premium and monthly/yearly
+     * are mutually exclusive here, so EVERY purchase entry (the
+     * current product included) is disabled while
+     * [hasPaidSubscription] is true; changing tier/period or
+     * cancelling goes through the app store's subscription
+     * management instead (the screen shows that guidance). Buying
+     * a second product in-app would stack two subscriptions and
+     * double-charge.
+     *
+     * Without a paid subscription the pre-C5 rules stand: the
+     * current product stays disabled, a registered user needs a
+     * real Play price ([hasPrice]) before buying, and an anonymous
+     * user's tap stays live so it can guide to registration (A6)
+     * instead of dead-ending on a disabled button.
+     */
+    fun isSubscribeButtonEnabled(
+        hasPaidSubscription: Boolean,
+        isCurrentProduct: Boolean,
+        isRegistered: Boolean,
+        hasPrice: Boolean
+    ): Boolean =
+        !hasPaidSubscription && !isCurrentProduct && (!isRegistered || hasPrice)
 }
