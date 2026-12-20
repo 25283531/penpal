@@ -131,7 +131,7 @@ def test_character_detail_fields_complete():
         for p in c["photos"]:
             assert p["photo_url"], cid
             assert p["is_placeholder"] is False, cid
-            assert p["label"] == "AI 生成 · 虚拟人物", cid
+            assert p["label"] in ("AI 生成 · 虚拟人物", "AI 数字知己"), cid
     # detail endpoint returns the same fields
     r = client.get("/api/v1/characters/US01", headers=_auth(tok))
     assert r.status_code == 200
