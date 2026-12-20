@@ -293,4 +293,29 @@
     <string name="sub_register_first">Subscription benefits are tied to your email account. Please register or sign in first.</string>
     <string name="me_subscription_entry">Subscription</string>
     <string name="me_subscription_hint">Daily replies; Premium writes to 5 pen pals at once</string>
+
+    <!-- Memory management (B4): per-pen-pal memories, delete, stop-all. -->
+    <string name="me_memory_entry">Memory</string>
+    <string name="me_memory_hint">See or delete what a pen pal remembers, or turn memory off</string>
+    <string name="memory_title">Memory</string>
+    <string name="memory_intro">Your pen pals remember the important things from your letters and draw on them when they write back. You can delete memories one by one, or turn memory off for a pen pal entirely.</string>
+    <string name="memory_pick_character">Choose a pen pal</string>
+    <string name="memory_no_characters">No pen pals to choose yet</string>
+    <string name="memory_loading">Loading memories…</string>
+    <string name="memory_empty">This pen pal hasn\'t remembered anything yet</string>
+    <string name="memory_disable_all">Turn off all memory</string>
+    <string name="memory_disable_all_hint">While off, this pen pal won\'t draw on existing memories when writing back, and won\'t form new ones. Existing memories stay listed here and can still be deleted one by one.</string>
+    <string name="memory_item_disabled">Off</string>
+    <string name="memory_item_faded">Faded</string>
+    <string name="memory_created_at">Noted on %1$s</string>
+    <string name="memory_delete">Delete</string>
+    <string name="memory_delete_title">Delete this memory?</string>
+    <string name="memory_delete_body">This pen pal will no longer remember this. It can\'t be undone.</string>
+    <string name="memory_deleted">Memory deleted</string>
+    <string name="memory_settings_saved">Memory setting saved</string>
+    <string name="memory_kind_milestone">Milestone</string>
+    <string name="memory_kind_progress">Progress</string>
+    <string name="memory_kind_note">Note</string>
+    <string name="memory_kind_emotion">Mood</string>
+    <string name="memory_kind_insight">Insight</string>
 </resources>

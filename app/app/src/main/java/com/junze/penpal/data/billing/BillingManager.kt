@@ -81,6 +81,11 @@ sealed interface BillingEvent {
      * server error). The purchase is NOT acknowledged, so Play keeps
      * it and the next start / restore re-verifies the same token. */
     data object VerifyFailed : BillingEvent
+
+    /** Anonymous / signed out: subscription benefits bind to an email
+     * account, so the purchase was refused BEFORE the Play sheet
+     * (A6). The UI guides the user to register / sign in instead. */
+    data object RegistrationRequired : BillingEvent
 }
 
 /**
@@ -107,7 +112,7 @@ sealed interface BillingEvent {
 class BillingManager(
     context: Context,
     private val repository: PenpalRepository,
-    settings: SettingsStore
+    private val settings: SettingsStore
 ) : PurchasesUpdatedListener {
 
     private val appContext = context.applicationContext
@@ -145,7 +150,24 @@ class BillingManager(
     @Volatile
     private var obfuscatedAccountId: String? = null
 
+    /**
+     * A6 gate state: true only while a registered email account is
+     * signed in (see [BillingGate]). Starts false and follows
+     * [SettingsStore.accountEmail], so it fails closed until the
+     * stored account is known, and signing out closes it again.
+     * Checked before launching / restoring / verifying a purchase,
+     * so no caller can reach `launchBillingFlow` anonymously even
+     * if a screen forgets to route the tap to registration.
+     */
+    @Volatile
+    private var isRegisteredAccount: Boolean = false
+
     init {
+        scope.launch {
+            settings.accountEmail.collect { email ->
+                isRegisteredAccount = BillingGate.isRegisteredAccount(email)
+            }
+        }
         scope.launch {
             val deviceId = settings.getOrCreateDeviceId()
             if (deviceId.isNotBlank()) {
@@ -252,6 +274,14 @@ class BillingManager(
      * disables the button in that state, so this is a safety net.
      */
     fun launchPurchase(activity: Activity, productId: String): Boolean {
+        // A6: anonymous / signed out — never launch the Play sheet.
+        // Benefits bind to an email account and the backend refuses
+        // anonymous verification (403 billing_registration_required),
+        // so guide to registration instead of taking payment first.
+        if (!isRegisteredAccount) {
+            _events.tryEmit(BillingEvent.RegistrationRequired)
+            return false
+        }
         val client = billingClient
         val details = _products.value[productId]
         val offerToken = details?.subscriptionOfferDetails
@@ -294,6 +324,12 @@ class BillingManager(
      * (the outcome is also emitted on [events] when [announce]).
      */
     suspend fun restorePurchases(): EntitlementDto? {
+        // A6: restoring verifies tokens against the signed-in account;
+        // anonymously there is no account to bind to. Register first.
+        if (!isRegisteredAccount) {
+            _events.tryEmit(BillingEvent.RegistrationRequired)
+            return null
+        }
         if (billingClient?.isReady != true) {
             start()
             return null
@@ -358,6 +394,14 @@ class BillingManager(
     /** Query owned subscriptions and verify each PURCHASED one.
      * Returns the last entitlement the backend confirmed. */
     private suspend fun verifyOwnedPurchases(announce: Boolean): EntitlementDto? {
+        // A6: the automatic re-verify on connect must not fire
+        // anonymous verify calls (403 billing_registration_required).
+        // Owned purchases stay unacknowledged with Play and are
+        // re-verified once the user registers / signs in.
+        if (!isRegisteredAccount) {
+            if (announce) _events.tryEmit(BillingEvent.RegistrationRequired)
+            return null
+        }
         val client = billingClient ?: return null
         if (!client.isReady) return null
         val params = QueryPurchasesParams.newBuilder()
@@ -400,6 +444,9 @@ class BillingManager(
         productId: String,
         purchase: Purchase
     ): EntitlementDto? {
+        // A6, last line of defence: never send a token for anonymous
+        // verification, whatever path delivered the purchase.
+        if (!isRegisteredAccount) return null
         val result = repository.verifyGooglePurchase(productId, purchase.purchaseToken)
         val entitlement = result.getOrNull() ?: return null
         _entitlement.value = entitlement

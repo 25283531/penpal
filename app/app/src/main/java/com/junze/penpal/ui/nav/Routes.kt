@@ -13,6 +13,9 @@ object Routes {
     /** Subscription (Google Play Billing) page, from the Me tab. */
     const val SUBSCRIPTION = "subscription"
 
+    /** Memory management (per pen pal), from the Me tab. */
+    const val MEMORY = "memory"
+
     /** Character detail: info + thread + write button. */
     const val CHARACTER_DETAIL = "character/{characterId}"
     fun characterDetail(characterId: String) = "character/$characterId"
