@@ -20,13 +20,14 @@ from datetime import date
 
 from . import crisis, database, evolution
 from .content_filter import validate_reply
-from .context import build_reply_context
+from .context import build_reply_context_with_memories, cited_memory_ids
+from .lang import EN, detect_language
 from .llm import LLMError, LLMNotConfigured, generate_reply_text
 
 logger = logging.getLogger(__name__)
 
 
-def _crisis_text(char_name: str) -> str:
+def _crisis_text(char_name: str, language: str | None = None) -> str:
     """Template text, validated at runtime.
 
     The template is human-reviewed and unit-tested, but if a future
@@ -35,23 +36,39 @@ def _crisis_text(char_name: str) -> str:
     safe template (same resources, same AI disclosure) and log the
     internal error instead of failing the reply.
     """
-    text = crisis.crisis_reply_text(char_name)
-    ok, problems = validate_reply(text)
+    text = crisis.crisis_reply_text(char_name, language=language)
+    ok, problems = validate_reply(text, language=language)
     if ok:
         return text
     logger.error("crisis template failed validate_reply: %s", problems)
-    lines = "\n".join(
-        f"· {r['name']}：{r['number']}（{r['note']}）"
-        for r in crisis.crisis_resources()
-    )
-    fallback = (
-        f"我是{char_name}，我是 AI 生成的虚拟人物，不是心理咨询师。"
-        "我很担心你，请现在就联系能真正帮到你的人，不要把我当成"
-        f"唯一的支持：\n{lines}\n"
-        "如果你可能马上伤害自己，请先拨紧急电话（或当地紧急电话），"
-        "或者去最近的医院急诊。联系你信任的人，请他陪你待一会儿。"
-    )
-    ok, problems = validate_reply(fallback)
+    if language == EN:
+        lines = "\n".join(
+            f"· {r['name']}: {r['number']} ({r['note']})"
+            for r in crisis.crisis_resources(language=EN)
+        )
+        fallback = (
+            f"I am {char_name}. I am an AI-generated virtual character, "
+            "not a therapist. I am worried about you — please reach out "
+            "right now to a real person who can truly help, and do not "
+            f"make me your only support:\n{lines}\n"
+            "If you might hurt yourself right away, call the emergency "
+            "number (or your local emergency number) first, or go to "
+            "the nearest hospital emergency room. Contact someone you "
+            "trust and ask them to stay with you."
+        )
+    else:
+        lines = "\n".join(
+            f"· {r['name']}：{r['number']}（{r['note']}）"
+            for r in crisis.crisis_resources()
+        )
+        fallback = (
+            f"我是{char_name}，我是 AI 生成的虚拟人物，不是心理咨询师。"
+            "我很担心你，请现在就联系能真正帮到你的人，不要把我当成"
+            f"唯一的支持：\n{lines}\n"
+            "如果你可能马上伤害自己，请先拨紧急电话（或当地紧急电话），"
+            "或者去最近的医院急诊。联系你信任的人，请他陪你待一会儿。"
+        )
+    ok, problems = validate_reply(fallback, language=language)
     if not ok:  # last resort: original template beats no reply
         logger.error("crisis fallback also failed validate_reply: %s", problems)
         return text
@@ -69,7 +86,8 @@ def deliver_crisis_reply(device_id: str, letter: dict, char_name: str) -> dict |
     """
     return database.claim_and_create_reply(
         device_id, letter["id"], letter["character_id"],
-        _crisis_text(char_name), violation_type="危机转介",
+        _crisis_text(char_name, language=detect_language(letter["text"])),
+        violation_type="危机转介",
     )
 
 
@@ -183,9 +201,13 @@ def process_due_replies(device_id: str, day: str | None = None) -> dict:
                 "status": "replied", "code": "crisis_referral",
             })
             continue
+        language = detect_language(letter["text"])
         try:
-            context = build_reply_context(device_id, letter["character_id"])
-            text = generate_reply_text(char, letter["text"], context=context)
+            context, injected = build_reply_context_with_memories(
+                device_id, letter["character_id"],
+                query_text=letter["text"], language=language)
+            text = generate_reply_text(char, letter["text"], context=context,
+                                       language=language)
         except LLMNotConfigured:
             result["queued"] += 1
             result["llm_unavailable"] = True
@@ -207,6 +229,16 @@ def process_due_replies(device_id: str, day: str | None = None) -> dict:
         reply = database.claim_and_create_reply(
             device_id, letter["id"], letter["character_id"], text,
         )
+        if reply is not None and injected:
+            # Only memories the reply actually cited gain importance;
+            # injected-but-uncited ones decay slightly (anti-saturation).
+            try:
+                evolution.register_recall(
+                    device_id, letter["character_id"],
+                    [m["id"] for m in injected],
+                    cited_ids=cited_memory_ids(injected, text))
+            except Exception:
+                pass
         if reply is None:
             result["details"].append({
                 "letter_id": letter["id"], "status": "already_replied",

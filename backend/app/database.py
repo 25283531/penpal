@@ -28,8 +28,9 @@ Tables:
   and AI replies (direction=ai, status delivered, ai_generated=1).
   Text is Fernet-encrypted at rest.
 - memories / persona / consolidation_runs: per (device, character),
-  same evolution semantics as future-me (recall +0.05, fading, daily
-  consolidation, at most one insight per run).
+  relevance-selected injection, cited-only importance gain,
+  fading, daily consolidation, at most one insight per run;
+  user-manageable via the memory API (view/edit/delete/stop).
 - point_events / unlocks / referrals: points (+1 write / +1 read /
   +1 login once a day) and unlock counters.
 - settings / admin_sessions / admin_messages / admin_activities:
@@ -44,7 +45,8 @@ import sqlite3
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from .characters import BY_ID, CHARACTERS, UNLOCK_ORDER, placeholder_photos
+from .characters import BY_ID, CHARACTERS, EN_FIELDS, UNLOCK_ORDER, placeholder_photos
+from .lang import EN as LANG_EN, detect_language
 from .config import settings
 from .crypto import decrypt_or_keep, encrypt_text, is_encrypted
 
@@ -156,6 +158,9 @@ CREATE TABLE IF NOT EXISTS memories (
     recall_count INTEGER NOT NULL DEFAULT 0,
     last_recalled_at TEXT,
     faded INTEGER NOT NULL DEFAULT 0,
+    -- User-disabled via the memory management API: never injected
+    -- into LLM context (distinct from faded, which is automatic).
+    disabled INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -164,9 +169,21 @@ CREATE TABLE IF NOT EXISTS persona (
     character_id TEXT NOT NULL,
     relationship_stage TEXT NOT NULL DEFAULT '初识',
     summary TEXT NOT NULL DEFAULT '',
+    -- 'llm' | 'rule' | '': a rule-based fallback summary must never
+    -- overwrite an LLM-written one (persona drift guard).
+    summary_source TEXT NOT NULL DEFAULT '',
     traits TEXT NOT NULL DEFAULT '{"warmth": 0.5, "pride": 0.5}',
     interaction_count INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (device_id, character_id)
+);
+CREATE TABLE IF NOT EXISTS memory_settings (
+    device_id TEXT NOT NULL,
+    character_id TEXT NOT NULL,
+    -- User switch: all memories for this character are stopped
+    -- (not injected, no new distillation) until re-enabled.
+    disabled_all INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (device_id, character_id)
 );
@@ -445,6 +462,12 @@ def _migrate_columns() -> None:
             ("motto", "TEXT"),
             ("photos", "TEXT"),
             ("candid_photos", "TEXT"),
+        ],
+        "memories": [
+            ("disabled", "INTEGER NOT NULL DEFAULT 0"),
+        ],
+        "persona": [
+            ("summary_source", "TEXT NOT NULL DEFAULT ''"),
         ],
         "users": [
             ("display_name", "TEXT"),
@@ -1415,6 +1438,10 @@ def _decode_character(row: dict) -> dict:
     if not isinstance(candid, list):
         candid = []
     seed = BY_ID.get(row.get("id") or "")
+    # English seed fields live in characters.py (not DB columns): the
+    # seed is their source of truth, attached on every read.
+    for field, value in EN_FIELDS.get(row.get("id") or "", {}).items():
+        row[field] = value
     if seed and not row.get("interaction_personality"):
         row["interaction_personality"] = seed.get("interaction_personality")
     if seed:
@@ -1946,8 +1973,13 @@ MEMORY_KINDS = {
 
 MEMORY_COLUMNS = (
     "id, device_id, character_id, kind, text, importance, emotion, recall_count,"
-    " last_recalled_at, faded, created_at, updated_at"
+    " last_recalled_at, faded, disabled, created_at, updated_at"
 )
+
+# Hard cap per (device, character): beyond this, creating a memory
+# evicts the weakest existing one (faded first, then lowest
+# importance, then oldest) so storage and context cost stay bounded.
+MAX_MEMORIES_PER_CHARACTER = 300
 
 
 def normalize_importance(value) -> float:
@@ -1960,14 +1992,44 @@ def normalize_importance(value) -> float:
     return max(0.1, min(1.0, v))
 
 
-def list_memories(device_id: str, character_id: str, include_faded: bool = False) -> list[dict]:
+def list_memories(device_id: str, character_id: str, include_faded: bool = False,
+                  include_disabled: bool = False, limit: int | None = 300) -> list[dict]:
+    """Memories for one (device, character), strongest first.
+
+    User-disabled memories are excluded unless include_disabled
+    (management API / dedupe). Always LIMITed (default 300) so a
+    long-lived pair cannot make context assembly unbounded.
+    """
     q = f"SELECT {MEMORY_COLUMNS} FROM memories WHERE device_id = ? AND character_id = ?"
     if not include_faded:
         q += " AND faded = 0"
+    if not include_disabled:
+        q += " AND disabled = 0"
     q += " ORDER BY importance DESC, created_at DESC"
+    params: tuple = (device_id, character_id)
+    if limit is not None:
+        q += " LIMIT ?"
+        params = (*params, max(1, int(limit)))
     with connect() as conn:
-        rows = conn.execute(q, (device_id, character_id)).fetchall()
+        rows = conn.execute(q, params).fetchall()
     return _decrypt_rows([dict(r) for r in rows])
+
+
+def count_memories(device_id: str, character_id: str) -> int:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM memories WHERE device_id = ? AND character_id = ?",
+            (device_id, character_id)).fetchone()
+    return row[0]
+
+
+def _evict_weakest_memory(conn, device_id: str, character_id: str) -> None:
+    conn.execute(
+        "DELETE FROM memories WHERE id = ("
+        " SELECT id FROM memories WHERE device_id = ? AND character_id = ?"
+        " ORDER BY faded DESC, disabled DESC, importance ASC, created_at ASC"
+        " LIMIT 1)",
+        (device_id, character_id))
 
 
 def create_memory(
@@ -1978,6 +2040,12 @@ def create_memory(
         raise ValueError(f"unknown memory kind: {kind}")
     now = _now_iso()
     with connect() as conn:
+        count = conn.execute(
+            "SELECT COUNT(*) FROM memories WHERE device_id = ? AND character_id = ?",
+            (device_id, character_id)).fetchone()[0]
+        while count >= MAX_MEMORIES_PER_CHARACTER:
+            _evict_weakest_memory(conn, device_id, character_id)
+            count -= 1
         cur = conn.execute(
             "INSERT INTO memories (device_id, character_id, kind, text, importance,"
             " emotion, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1998,7 +2066,7 @@ def get_memory(row_id: int) -> dict | None:
 
 def update_memory(row_id: int, fields: dict) -> dict | None:
     allowed = {"kind", "text", "importance", "emotion", "recall_count",
-               "last_recalled_at", "faded"}
+               "last_recalled_at", "faded", "disabled"}
     sets = {k: v for k, v in fields.items() if k in allowed}
     if "kind" in sets and sets["kind"] not in MEMORY_KINDS:
         raise ValueError(f"unknown memory kind: {sets['kind']}")
@@ -2015,18 +2083,83 @@ def update_memory(row_id: int, fields: dict) -> dict | None:
     return get_memory(row_id)
 
 
-def touch_memories(device_id: str, character_id: str, memory_ids: list[int]) -> None:
+def touch_memories(device_id: str, character_id: str, memory_ids: list[int],
+                   cited_ids: list[int] | None = None) -> None:
+    """Register that memories were injected into a reply context.
+
+    Injection alone does NOT raise importance (that saturated every
+    injected memory to 1.0 within a few letters). When the caller
+    knows which memories the generated reply actually cited
+    (cited_ids), cited ones gain a small bump capped at 0.95 and
+    injected-but-uncited ones decay slightly, so ranking keeps
+    rotating instead of freezing on the oldest top set.
+    """
     if not memory_ids:
         return
     now = _now_iso()
+    cited = set(cited_ids or [])
     with connect() as conn:
         for mid in memory_ids:
+            if cited_ids is None:
+                bump = ""
+            elif mid in cited:
+                bump = ", importance = MIN(0.95, importance + 0.02)"
+            else:
+                bump = ", importance = MAX(0.1, importance - 0.005)"
             conn.execute(
                 "UPDATE memories SET recall_count = recall_count + 1,"
-                " last_recalled_at = ?, importance = MIN(1.0, importance + 0.05),"
+                f" last_recalled_at = ?{bump},"
                 " updated_at = ? WHERE id = ? AND device_id = ? AND character_id = ?",
                 (now, now, mid, device_id, character_id),
             )
+
+
+# ---- user memory management (scoped to the owning device) ----
+
+def get_memory_for_device(device_id: str, memory_id: int) -> dict | None:
+    """One memory only if it belongs to this device (else None, so
+    the API answers 404 without leaking other users' memory ids)."""
+    with connect() as conn:
+        row = conn.execute(
+            f"SELECT {MEMORY_COLUMNS} FROM memories WHERE id = ? AND device_id = ?",
+            (memory_id, device_id)).fetchone()
+    return _decrypt_row(dict(row)) if row else None
+
+
+def update_memory_for_device(device_id: str, memory_id: int,
+                             fields: dict) -> dict | None:
+    if get_memory_for_device(device_id, memory_id) is None:
+        return None
+    return update_memory(memory_id, fields)
+
+
+def delete_memory_for_device(device_id: str, memory_id: int) -> bool:
+    with connect() as conn:
+        cur = conn.execute(
+            "DELETE FROM memories WHERE id = ? AND device_id = ?",
+            (memory_id, device_id))
+        return cur.rowcount > 0
+
+
+def memory_disabled_all(device_id: str, character_id: str) -> bool:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT disabled_all FROM memory_settings"
+            " WHERE device_id = ? AND character_id = ?",
+            (device_id, character_id)).fetchone()
+    return bool(row and row[0])
+
+
+def set_memory_disabled_all(device_id: str, character_id: str,
+                            disabled: bool) -> bool:
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO memory_settings (device_id, character_id, disabled_all, updated_at)"
+            " VALUES (?, ?, ?, ?)"
+            " ON CONFLICT(device_id, character_id) DO UPDATE SET"
+            " disabled_all = excluded.disabled_all, updated_at = excluded.updated_at",
+            (device_id, character_id, 1 if disabled else 0, _now_iso()))
+    return disabled
 
 
 def delete_memory(row_id: int) -> bool:
@@ -2074,7 +2207,7 @@ def get_persona(device_id: str, character_id: str) -> dict:
     now = _now_iso()
     with connect() as conn:
         row = conn.execute(
-            "SELECT device_id, character_id, relationship_stage, summary, traits,"
+            "SELECT device_id, character_id, relationship_stage, summary, summary_source, traits,"
             " interaction_count, created_at, updated_at FROM persona"
             " WHERE device_id = ? AND character_id = ?",
             (device_id, character_id),
@@ -2087,7 +2220,7 @@ def get_persona(device_id: str, character_id: str) -> dict:
                 (device_id, character_id, json.dumps(DEFAULT_TRAITS, ensure_ascii=False), now, now),
             )
             row = conn.execute(
-                "SELECT device_id, character_id, relationship_stage, summary, traits,"
+                "SELECT device_id, character_id, relationship_stage, summary, summary_source, traits,"
                 " interaction_count, created_at, updated_at FROM persona"
                 " WHERE device_id = ? AND character_id = ?",
                 (device_id, character_id),
@@ -2097,7 +2230,7 @@ def get_persona(device_id: str, character_id: str) -> dict:
 
 def update_persona(device_id: str, character_id: str, fields: dict) -> dict:
     get_persona(device_id, character_id)
-    allowed = {"relationship_stage", "summary", "traits", "interaction_count"}
+    allowed = {"relationship_stage", "summary", "summary_source", "traits", "interaction_count"}
     sets = {k: v for k, v in fields.items() if k in allowed}
     if not sets:
         return get_persona(device_id, character_id)
@@ -2142,7 +2275,7 @@ def set_consolidation_last_run(device_id: str, character_id: str, when: str) -> 
 
 def events_since(device_id: str, character_id: str, since: str | None) -> dict:
     """Recent letters for consolidation (decrypted in memory only,
-    first 120 chars each). Never returned by any API."""
+    excerpted per language). Never returned by any API."""
     since = since or "0000-00-00 00:00:00"
     with connect() as conn:
         letters = [
@@ -2154,7 +2287,10 @@ def events_since(device_id: str, character_id: str, since: str | None) -> dict:
         ]
     letters = _decrypt_rows(letters)
     for r in letters:
-        r["text"] = (r["text"] or "")[:120]
+        # Excerpt long enough to carry facts: English needs ~3x the
+        # characters of Chinese for the same content.
+        cap = 600 if detect_language(r["text"]) == LANG_EN else 300
+        r["text"] = (r["text"] or "")[:cap]
     return {"letters": letters}
 
 

@@ -12,7 +12,7 @@ os.environ["JWT_SECRET"] = "test-secret"
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-from app import admin, database  # noqa: E402
+from app import admin, database, llm  # noqa: E402
 from app.characters import CHARACTERS  # noqa: E402
 from app.context import build_reply_context, build_reply_context_dict  # noqa: E402
 from app.main import app  # noqa: E402
@@ -37,10 +37,14 @@ def test_db_rows_carry_field():
 
 
 def test_context_injection():
+    # Injected at the system-prompt tail (recency weight), exactly
+    # once — no longer duplicated in the per-user context.
     us01 = [c for c in CHARACTERS if c["id"] == "US01"][0]
+    prompt = llm.build_system_prompt(database.get_character("US01"), "zh-Hans")
+    assert "【交流行为特征（长期约束" in prompt
+    assert prompt.count(us01["interaction_personality"]) == 1
     ctx = build_reply_context("ip-device-1", "US01")
-    assert "【交流行为特征（长期约束）】" in ctx
-    assert us01["interaction_personality"] in ctx
+    assert us01["interaction_personality"] not in ctx
     d = build_reply_context_dict("ip-device-1", "US01")
     assert d["interaction_personality"] == \
         us01["interaction_personality"]
@@ -70,7 +74,8 @@ def test_admin_view_and_edit(admin_client):
         "/api/v1/admin/characters/UK01/interaction-personality",
         json={"text": "测试型：先问一句近况再聊正事。"})
     assert r.status_code == 200, r.text
-    assert "测试型" in build_reply_context("ip-device-2", "UK01")
+    assert "测试型" in llm.build_system_prompt(
+        database.get_character("UK01"), "zh-Hans")
 
     # Clearing the override falls back to the seed value.
     r = admin_client.put(

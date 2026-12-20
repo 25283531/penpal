@@ -1,15 +1,121 @@
 """Per-(user, character) context for reply generation.
 
-Assembles everything the AI needs to reply as this character:
-the fixed character setting + verbatim life history, the persona
-(stage + summary + traits), live memories (top 20 by evolved
-importance, faded excluded), and summaries of the last 3 letters —
-NOT full history, so the cost stays flat as the thread grows.
+Assembles the per-user part of the prompt: how to address the user,
+the persona (stage + summary + traits with behavior mapping),
+recent-letter excerpts, and memories selected by relevance to the
+incoming letter + importance + recency (with exploration slots for
+new memories). The fixed character setting, life history and
+interaction_personality live ONLY in the system prompt (llm.py) —
+they used to be duplicated here, wasting ~30% of input tokens and
+diluting the interaction constraint.
 
-Building the context also registers the recall: every memory
-included here gets recall_count + 1 and a small importance bump.
+Memory selection is keyword-overlap based (no embeddings / vector
+DB): English word tokens, Chinese character bigrams. Injection
+registers a recall touch but does NOT raise importance; only
+memories the generated reply actually cites gain importance (see
+database.touch_memories and replies.py), which stops the old
+saturation where the same top-20 all pinned at 1.0.
+
+Labels follow the incoming letter's language so an English reply is
+not steered by a wall of Chinese scaffolding.
 """
+import math
+import re
+from datetime import date
+
 from . import crisis, database, evolution
+from .lang import EN, detect_language
+
+MEMORY_INJECT_LIMIT = 12
+MEMORY_EXPLORE_SLOTS = 2
+
+_STOP_EN = {
+    "the", "and", "for", "with", "that", "this", "have", "has", "had",
+    "you", "your", "yours", "are", "was", "were", "been", "being",
+    "will", "would", "can", "could", "should", "about", "from",
+    "they", "them", "then", "than", "what", "when", "where", "which",
+    "while", "into", "over", "under", "again", "once", "here",
+    "there", "all", "any", "but", "not", "too", "very", "just",
+    "also", "because", "really", "much", "many", "some", "more",
+    "most", "other", "only", "own", "same", "such", "how", "why",
+    "who", "whom", "its", "it", "is", "am", "an", "as", "at", "be",
+    "by", "do", "go", "if", "in", "me", "my", "of", "on", "or",
+    "so", "to", "up", "us", "we", "i",
+}
+
+
+def _tokens(text: str) -> set[str]:
+    """Keyword tokens: English words (len>=3, no stopwords) and
+    Chinese character bigrams (single chars are too noisy)."""
+    text = (text or "").lower()
+    tokens = {w for w in re.findall(r"[a-z][a-z']+", text)
+              if len(w) >= 3 and w not in _STOP_EN}
+    cjk = re.findall(r"[\u4e00-\u9fff]", text)
+    tokens.update(a + b for a, b in zip(cjk, cjk[1:]))
+    return tokens
+
+
+def relevance(memory_text: str, query_text: str) -> float:
+    """Keyword-overlap relevance in [0, 1]."""
+    q = _tokens(query_text)
+    m = _tokens(memory_text)
+    if not q or not m:
+        return 0.0
+    overlap = len(q & m)
+    if not overlap:
+        return 0.0
+    return min(1.0, overlap / math.sqrt(len(m)))
+
+
+def _recency_factor(memory: dict, today: date | None = None) -> float:
+    """1.0 for a memory created today, decaying to ~0.3 at 180 days."""
+    raw = str(memory.get("created_at") or "")[:10]
+    try:
+        created = date.fromisoformat(raw)
+    except ValueError:
+        return 0.5
+    age = max(0, ((today or date.today()) - created).days)
+    return max(0.3, 1.0 / (1.0 + age / 60.0))
+
+
+def memory_score(memory: dict, query_text: str) -> float:
+    return (0.45 * float(memory.get("importance") or 0.5)
+            + 0.45 * relevance(memory.get("text") or "", query_text)
+            + 0.10 * _recency_factor(memory))
+
+
+def select_memories(memories: list[dict], query_text: str,
+                    limit: int = MEMORY_INJECT_LIMIT) -> list[dict]:
+    """Pick the memories to inject: relevance + importance + recency,
+    with exploration slots reserved for the newest never-recalled
+    memories so fresh memories can enter the set instead of the
+    oldest top set occupying it forever."""
+    if len(memories) <= limit:
+        return sorted(memories, key=lambda m: -memory_score(m, query_text))
+    ranked = sorted(memories, key=lambda m: -memory_score(m, query_text))
+    explore_pool = [m for m in memories if not m.get("recall_count")]
+    explore_pool.sort(key=lambda m: str(m.get("created_at") or ""),
+                      reverse=True)
+    selected: list[dict] = []
+    seen: set[int] = set()
+    for m in explore_pool[:MEMORY_EXPLORE_SLOTS]:
+        selected.append(m)
+        seen.add(m["id"])
+    for m in ranked:
+        if len(selected) >= limit:
+            break
+        if m["id"] not in seen:
+            selected.append(m)
+            seen.add(m["id"])
+    selected.sort(key=lambda m: -memory_score(m, query_text))
+    return selected
+
+
+def cited_memory_ids(memories: list[dict], reply_text: str) -> list[int]:
+    """Memories the generated reply actually drew on (keyword overlap
+    above a small threshold). Only these gain importance."""
+    return [m["id"] for m in memories
+            if relevance(m.get("text") or "", reply_text) >= 0.25]
 
 
 def _is_crisis_letter(lt: dict) -> bool:
@@ -25,51 +131,78 @@ def _is_crisis_letter(lt: dict) -> bool:
     return crisis.is_crisis_template(lt["text"])
 
 
-def build_reply_context(device_id: str, character_id: str) -> str:
-    parts: list[str] = []
+_STAGE_BEHAVIOR = {
+    "初识": ("刚认识：多倾听、多问具体小问题，不假装已经很熟，不急着给结论。",
+             "Just met: listen more, ask concrete small questions, do not "
+             "pretend to be close already, do not rush to conclusions."),
+    "熟悉": ("已经熟悉：可以自然回扣之前聊过的事，语气放松一些。",
+             "Familiar now: naturally refer back to earlier letters, a "
+             "more relaxed tone."),
+    "默契": ("已有默契：可以更坦诚地指出对方说法里的矛盾，也分享自己的感受。",
+             "Real rapport: you may gently point out contradictions in "
+             "what they say and share your own feelings more openly."),
+    "知己": ("知己：深度信任，可以聊更私人的话题，但依然不越界、不迎合。",
+             "Confidants: deep trust, more personal topics are fine, "
+             "still never crossing boundaries or flattering."),
+}
+
+
+def _warmth_behavior(warmth: float, english: bool) -> str:
+    if warmth < 0.4:
+        return ("Keep a restrained tone; care shows in specifics, not warmth words."
+                if english else "语气克制，关心落在具体细节上，不堆温暖词。")
+    if warmth > 0.7:
+        return ("You know them well: proactively ask after details they "
+                "mentioned before."
+                if english else "已经很了解对方：主动关心对方提过的细节。")
+    return ("Warm but measured; follow their lead on closeness."
+            if english else "温暖有分寸，亲疏跟着对方的节奏走。")
+
+
+def build_reply_context(device_id: str, character_id: str,
+                        query_text: str | None = None,
+                        language: str | None = None) -> str:
+    text, _memories = build_reply_context_with_memories(
+        device_id, character_id, query_text=query_text, language=language)
+    return text
+
+
+def build_reply_context_with_memories(
+        device_id: str, character_id: str,
+        query_text: str | None = None,
+        language: str | None = None) -> tuple[str, list[dict]]:
+    """Context text + the memories injected into it (for citation
+    registration after the reply is generated)."""
     char = database.get_character(character_id)
     if not char:
-        return ""
-    if char.get("is_ai_persona"):
-        # Ari: explicitly an AI — no age, gender or geography, and no
-        # fabricated human life. Never render "None 岁" / "0 岁".
-        parts.append(
-            f"【人物设定】{char['name']}，一位明确标注的 AI 数字知己，"
-            "没有年龄、性别和固定地理位置，不假装真人、不编造人生经历。"
-            f"性格：{char['personality']}"
-            f"写信风格：{char['writing_style']}"
-        )
-    else:
-        parts.append(
-            f"【人物设定】{char['name']}，{char['age']} 岁，{char['occupation']}。"
-            f"性格：{char['personality']}爱好：{'、'.join(char['hobbies'])}。"
-            f"写信风格：{char['writing_style']}"
-        )
-    title = "身份定稿" if char.get("is_ai_persona") else "人生经历（定稿）"
-    parts.append(f"【{title}】{char['life_history']}")
-    # Long-term interaction constraint: how this character behaves in
-    # every letter, not just a profile blurb. Admin-editable; seed
-    # value is the fallback (see database._decode_character).
-    interaction = (char.get("interaction_personality") or "").strip()
-    if interaction:
-        parts.append(
-            f"【交流行为特征（长期约束）】{interaction}"
-            "每一封回信都按这个方式与对方交流，不要因为话题变化就换一种人格。")
+        return "", []
+    thread_all = database.list_thread(device_id, character_id)
+    if query_text is None:
+        user_letters = [lt for lt in thread_all if lt["direction"] == "user"]
+        query_text = user_letters[-1]["text"] if user_letters else ""
+    lang = language or detect_language(query_text)
+    english = lang == EN
+    parts: list[str] = []
 
     # How to address the user: registered users chose a virtual-world
-    # name — use it naturally, not every sentence. Anonymous users have
-    # no name: address them as "你" and never invent one.
+    # name — use it naturally, not every sentence. Anonymous users
+    # have no name: never invent one.
     user = database.get_user_by_device(device_id)
     display_name = (user or {}).get("display_name") or ""
     if display_name:
         parts.append(
+            f"[Their name in this virtual world] They go by "
+            f"\"{display_name}\". Use it naturally when writing, not in "
+            "every sentence."
+            if english else
             f"【对方在这个虚拟世界的名字】对方叫“{display_name}”。"
-            "写信时可以自然地用这个名字称呼对方，不用每句都喊，顺其自然就好。"
-        )
+            "写信时可以自然地用这个名字称呼对方，不用每句都喊，顺其自然就好。")
     else:
         parts.append(
-            "【称呼】对方还没有起虚拟世界姓名，写信时用“你”称呼，不要编造名字。"
-        )
+            "[Address] They have not chosen a virtual-world name yet; "
+            "address them as \"you\" and do not invent a name."
+            if english else
+            "【称呼】对方还没有起虚拟世界姓名，写信时用“你”称呼，不要编造名字。")
 
     persona = database.get_persona(device_id, character_id)
     # Historical isolation: a summary distilled from crisis content
@@ -77,61 +210,111 @@ def build_reply_context(device_id: str, character_id: str) -> str:
     summary = persona["summary"]
     if crisis.contains_crisis_content(summary):
         summary = ""
-    summary = summary or (
-        f"我是{char['name']}，我们才刚刚认识，我正在慢慢了解你。"
-    )
+    if not summary:
+        summary = (f"I am {char['name']}. We have only just met, and I am "
+                   "slowly getting to know you."
+                   if english else
+                   f"我是{char['name']}，我们才刚刚认识，我正在慢慢了解你。")
     traits = persona["traits"]
-    parts.append(
-        f"【我现在的状态】{summary}\n"
-        f"我们现在的关系：{persona['relationship_stage']}（已经通过"
-        f" {persona['interaction_count']} 封信交流）。"
-        f"我的状态：温暖 {traits.get('warmth', 0.5):.1f}，"
-        f"自豪 {traits.get('pride', 0.5):.1f}。"
-        "请以这个身份和你对对方的了解写信。"
-    )
+    warmth = traits.get("warmth", 0.5)
+    stage = persona["relationship_stage"]
+    stage_note = _STAGE_BEHAVIOR.get(stage, ("", ""))[1 if english else 0]
+    if english:
+        parts.append(
+            f"[Where I am now] {summary}\n"
+            f"Our relationship: {stage} ({persona['interaction_count']} "
+            f"letters exchanged). {stage_note} "
+            f"{_warmth_behavior(warmth, True)} "
+            "Write as this person, with what you know of them.")
+    else:
+        parts.append(
+            f"【我现在的状态】{summary}\n"
+            f"我们现在的关系：{stage}（已经通过"
+            f" {persona['interaction_count']} 封信交流）。{stage_note}"
+            f"{_warmth_behavior(warmth, False)}"
+            "请以这个身份和你对对方的了解写信。")
 
-    # Recent letters, summaries only (first 120 chars each).
-    # Crisis letters / template replies are skipped entirely (no
-    # placeholder: even a marker invites the model to probe).
-    thread = [lt for lt in database.list_thread(device_id, character_id)
-              if not _is_crisis_letter(lt)]
+    # Recent letters, excerpts only. Crisis letters / template replies
+    # are skipped entirely. English excerpts are longer: 120 chars of
+    # English is barely a greeting.
+    thread = [lt for lt in thread_all if not _is_crisis_letter(lt)]
     recent = thread[-6:]
     if recent:
+        excerpt = 400 if english else 150
         lines = []
         for lt in recent:
-            who = "对方" if lt["direction"] == "user" else "我"
-            lines.append(f"- {who}：{lt['text'][:120]}")
-        parts.append("最近的信件（节选）：\n" + "\n".join(lines))
+            who = ("Them" if lt["direction"] == "user" else "Me") if english \
+                else ("对方" if lt["direction"] == "user" else "我")
+            lines.append(f"- {who}: {lt['text'][:excerpt]}" if english
+                         else f"- {who}：{lt['text'][:excerpt]}")
+        parts.append(("Recent letters (excerpts):\n" if english
+                      else "最近的信件（节选）：\n") + "\n".join(lines))
 
-    memories = [m for m in database.list_memories(device_id, character_id)
-                if not crisis.contains_crisis_content(m["text"])][:20]
-    if memories:
-        lines = []
-        for m in memories:
-            extra = f"（{m['emotion']}）" if m.get("emotion") else ""
-            lines.append(f"- [{m['kind']}]{extra} {m['text']}")
-        parts.append("关于这位笔友的记忆：\n" + "\n".join(lines))
-        evolution.register_recall(device_id, character_id, [m["id"] for m in memories])
+    # Memories: user switch off -> inject nothing and say so plainly
+    # (Ari's memory-honesty rule depends on this being visible).
+    memories: list[dict] = []
+    if database.memory_disabled_all(device_id, character_id):
+        parts.append(
+            "[Memory] The user has turned memory off for this "
+            "character. Do not claim to remember anything beyond this "
+            "conversation."
+            if english else
+            "【记忆】用户已停用对这个人物的记忆。不要声称记得本次对话之外的事情。")
+    else:
+        pool = [m for m in database.list_memories(device_id, character_id)
+                if not crisis.contains_crisis_content(m["text"])]
+        memories = select_memories(pool, query_text)
+        if memories:
+            lines = []
+            for m in memories:
+                extra = f" ({m['emotion']})" if m.get("emotion") else ""
+                lines.append(f"- [{m['kind']}]{extra} {m['text']}")
+            header = ("Memories about this pen pal (as told by them, "
+                      "unverified; refer naturally, do not recite):\n"
+                      if english else
+                      "关于这位笔友的记忆（对方自述，未核实；自然引用，不要逐条复述）：\n")
+            parts.append(header + "\n".join(lines))
+            # Injection touch only — no importance change until the
+            # reply is generated and citations are known.
+            evolution.register_recall(
+                device_id, character_id, [m["id"] for m in memories])
 
     insights = [m for m in memories if m["kind"] == "insight"]
     if insights:
-        parts.append(f"【我对对方的最新感悟】{insights[0]['text']}")
+        parts.append(
+            f"[My latest insight about them] {insights[0]['text']}"
+            if english else
+            f"【我对对方的最新感悟】{insights[0]['text']}")
 
-    return "\n\n".join(parts)
+    return "\n\n".join(parts), memories
 
 
-def build_reply_context_dict(device_id: str, character_id: str) -> dict:
-    """Structured version of the same context (for tests / debugging)."""
+def build_reply_context_dict(device_id: str, character_id: str,
+                             query_text: str | None = None) -> dict:
+    """Structured version of the same context (for tests / debugging).
+    Does not register recalls."""
     persona = database.get_persona(device_id, character_id)
-    memories = [m for m in database.list_memories(device_id, character_id)
-                if not crisis.contains_crisis_content(m["text"])][:20]
+    if query_text is None:
+        user_letters = [lt for lt in database.list_thread(device_id, character_id)
+                        if lt["direction"] == "user"]
+        query_text = user_letters[-1]["text"] if user_letters else ""
+    disabled_all = database.memory_disabled_all(device_id, character_id)
+    if disabled_all:
+        memories = []
+    else:
+        pool = [m for m in database.list_memories(device_id, character_id)
+                if not crisis.contains_crisis_content(m["text"])]
+        memories = select_memories(pool, query_text)
     summary = persona["summary"]
     if crisis.contains_crisis_content(summary):
         summary = ""
     char = database.get_character(character_id) or {}
     return {
         "character_id": character_id,
+        "language": detect_language(query_text),
+        "memory_disabled_all": disabled_all,
         "interaction_personality": char.get("interaction_personality"),
+        "interaction_personality_en": char.get("interaction_personality_en"),
         "persona": {
             "stage": persona["relationship_stage"],
             "summary": summary,

@@ -59,7 +59,8 @@ from pydantic import BaseModel, Field
 from . import admin, billing, crisis, database, email_auth, evolution, scheduler
 from .auth import get_current_device, issue_token, verify_token
 from .characters import BY_ID, CHARACTERS, PHOTO_FILES, public_character
-from .content_filter import validate_user_letter
+from .content_filter import contains_banned, validate_user_letter
+from .lang import detect_language
 from .errors import (
     ApiError,
     http_exception_handler,
@@ -155,6 +156,18 @@ class LetterIn(BaseModel):
     # No max_length here: the 2000-char limit is enforced by
     # validate_user_letter so it returns 400 (not Pydantic's 422).
     text: str = Field(..., min_length=1)
+
+
+class MemoryPatchIn(BaseModel):
+    text: str | None = Field(None, max_length=1000)
+    kind: str | None = None
+    importance: float | None = Field(None, ge=0.0, le=1.0)
+    disabled: bool | None = None
+
+
+class MemorySettingsIn(BaseModel):
+    character_id: str
+    disabled_all: bool
 
 
 class ProcessDueIn(BaseModel):
@@ -859,7 +872,7 @@ def privacy_page():
 # ---------- characters ----------
 
 @app.get("/api/v1/characters")
-def list_characters(region: str | None = None,
+def list_characters(region: str | None = None, lang: str | None = None,
                     device_id: str = Depends(get_current_device)):
     """Global roster (21); region only reorders: pinned (weight 2)
     first, secondary (1) next, dossier order otherwise, Ari (AI01)
@@ -875,18 +888,19 @@ def list_characters(region: str | None = None,
                 order.get(c["id"], 999))
     chars.sort(key=sort_key)
     return [
-        {**public_character(c), "unlocked": c["id"] in unlocked}
+        {**public_character(c, lang=lang), "unlocked": c["id"] in unlocked}
         for c in chars
     ]
 
 
 @app.get("/api/v1/characters/{character_id}")
-def get_character(character_id: str, device_id: str = Depends(get_current_device)):
+def get_character(character_id: str, lang: str | None = None,
+                  device_id: str = Depends(get_current_device)):
     char = database.get_character(character_id)
     if not char:
         raise ApiError(404, "character_not_found", "character not found")
     unlocked = character_id in database.unlocked_character_ids(device_id)
-    return {**public_character(char), "unlocked": unlocked}
+    return {**public_character(char, lang=lang), "unlocked": unlocked}
 
 
 # ---------- letters ----------
@@ -899,7 +913,8 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
     # carries crisis_resources so help information reaches the user.
     is_crisis = crisis.detect_crisis(body.text)
     crisis_extra = (
-        {"crisis_resources": crisis.crisis_resources()} if is_crisis else None
+        {"crisis_resources": crisis.crisis_resources(
+            language=detect_language(body.text))} if is_crisis else None
     )
     # Sending needs an email-registered account: anonymous browsing is
     # read-only. Registered-but-unverified accounts CAN send (only
@@ -980,7 +995,8 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
         letter = database.get_letter(device_id, letter["id"]) or letter
     result = _public_letter(letter, device["plan"])
     if is_crisis:
-        result["crisis_resources"] = crisis.crisis_resources()
+        result["crisis_resources"] = crisis.crisis_resources(
+            language=detect_language(body.text))
     return result
 
 
@@ -1061,6 +1077,95 @@ def process_due(body: ProcessDueIn | None = None, device_id: str = Depends(get_c
     except ValueError as e:
         raise ApiError(400, "invalid_date", "date must be YYYY-MM-DD") from e
     return process_due_replies(device_id, day)
+
+
+# ---------- memory management (user's own memories only) ----------
+#
+# Ari promises users they can view / edit / stop memories; these
+# endpoints are that promise. Every operation is scoped to the
+# authenticated device: another device's memory id answers 404,
+# exactly like a nonexistent one.
+
+def _public_memory(m: dict) -> dict:
+    return {
+        "id": m["id"],
+        "character_id": m["character_id"],
+        "kind": m["kind"],
+        "text": m["text"],
+        "importance": m["importance"],
+        "emotion": m.get("emotion"),
+        "recall_count": m.get("recall_count", 0),
+        "faded": bool(m.get("faded")),
+        "disabled": bool(m.get("disabled")),
+        "created_at": m.get("created_at"),
+        "updated_at": m.get("updated_at"),
+    }
+
+
+@app.get("/api/v1/memories")
+def list_memories(character_id: str, limit: int = 300,
+                  device_id: str = Depends(get_current_device)):
+    """All of this device's memories for one character (including
+    faded and user-disabled, flagged), plus the stop-all switch."""
+    if not database.get_character(character_id):
+        raise ApiError(404, "character_not_found", "character not found")
+    memories = database.list_memories(
+        device_id, character_id, include_faded=True,
+        include_disabled=True, limit=max(1, min(300, limit)))
+    return {
+        "character_id": character_id,
+        "disabled_all": database.memory_disabled_all(device_id, character_id),
+        "memories": [_public_memory(m) for m in memories],
+    }
+
+
+@app.patch("/api/v1/memories/{memory_id}")
+def patch_memory(memory_id: int, body: MemoryPatchIn,
+                 device_id: str = Depends(get_current_device)):
+    fields: dict = {}
+    if body.text is not None:
+        text = body.text.strip()
+        if not text:
+            raise ApiError(400, "memory_text_empty", "memory text is empty")
+        # Edited memories re-enter LLM context: keep the same guards
+        # as distilled ones (no crisis content, no banned framing).
+        if crisis.contains_crisis_content(text) or contains_banned(text):
+            raise ApiError(400, "memory_text_rejected",
+                           "memory text contains content that cannot be stored")
+        fields["text"] = text
+    if body.kind is not None:
+        if body.kind not in database.MEMORY_KINDS:
+            raise ApiError(400, "memory_kind_invalid", "unknown memory kind")
+        fields["kind"] = body.kind
+    if body.importance is not None:
+        fields["importance"] = body.importance
+    if body.disabled is not None:
+        fields["disabled"] = 1 if body.disabled else 0
+    updated = database.update_memory_for_device(device_id, memory_id, fields)
+    if updated is None:
+        raise ApiError(404, "memory_not_found", "memory not found")
+    return _public_memory(updated)
+
+
+@app.delete("/api/v1/memories/{memory_id}")
+def delete_memory(memory_id: int,
+                  device_id: str = Depends(get_current_device)):
+    if not database.delete_memory_for_device(device_id, memory_id):
+        raise ApiError(404, "memory_not_found", "memory not found")
+    return {"deleted": True, "id": memory_id}
+
+
+@app.put("/api/v1/memories/settings")
+def put_memory_settings(body: MemorySettingsIn,
+                        device_id: str = Depends(get_current_device)):
+    """Stop (or resume) all memory use for one character: while
+    stopped, nothing is injected into reply context and no new
+    memories are distilled."""
+    character_id = body.character_id.strip()
+    if not database.get_character(character_id):
+        raise ApiError(404, "character_not_found", "character not found")
+    database.set_memory_disabled_all(device_id, character_id, body.disabled_all)
+    return {"character_id": character_id, "disabled_all": body.disabled_all}
 
 
 # ---------- relationships ----------
