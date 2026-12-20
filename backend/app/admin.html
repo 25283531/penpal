@@ -5,223 +5,416 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>笔友 · 后台管理</title>
 <style>
-  * { box-sizing: border-box; }
-  body { margin: 0; font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; background: #F2F0EB; color: #333; }
-  header { background: #2F5D50; color: #fff; padding: 14px 20px; display: flex; justify-content: space-between; align-items: center; }
-  header h1 { margin: 0; font-size: 20px; }
-  header button { background: rgba(255,255,255,.2); color: #fff; border: 1px solid #fff; border-radius: 6px; padding: 6px 12px; cursor: pointer; }
-  nav { display: flex; gap: 4px; padding: 10px 20px 0; flex-wrap: wrap; }
-  nav button { border: 1px solid #D8D2C4; background: #fff; border-radius: 8px 8px 0 0; padding: 8px 14px; cursor: pointer; font-size: 14px; }
-  nav button.active { background: #2F5D50; color: #fff; border-color: #2F5D50; }
-  main { padding: 16px 20px 40px; max-width: 960px; }
-  section { display: none; background: #fff; border: 1px solid #D8D2C4; border-radius: 0 8px 8px 8px; padding: 18px; }
-  section.active { display: block; }
-  h2 { margin-top: 0; font-size: 18px; }
-  h3 { font-size: 15px; margin: 22px 0 8px; border-bottom: 1px solid #eee; padding-bottom: 6px; }
-  label { display: block; margin: 10px 0 4px; font-size: 14px; color: #666; }
-  input[type=text], input[type=password], input[type=number], select, textarea { width: 100%; max-width: 560px; padding: 8px; border: 1px solid #ccc; border-radius: 6px; font-size: 14px; }
-  textarea { min-height: 110px; }
-  .hint { font-size: 12px; color: #999; margin-top: 4px; }
-  .btn { background: #2F5D50; color: #fff; border: none; border-radius: 6px; padding: 9px 18px; cursor: pointer; font-size: 14px; margin-top: 14px; }
-  .btn:disabled { opacity: .6; cursor: default; }
-  .btn.secondary { background: #fff; color: #2F5D50; border: 1px solid #2F5D50; }
-  .cards { display: flex; gap: 12px; flex-wrap: wrap; }
-  .card { background: #F2F0EB; border: 1px solid #D8D2C4; border-radius: 8px; padding: 12px 18px; min-width: 120px; }
-  .card b { font-size: 26px; display: block; }
-  .card span { font-size: 13px; color: #888; }
-  table { border-collapse: collapse; width: 100%; margin-top: 8px; font-size: 14px; }
-  th, td { border-bottom: 1px solid #eee; padding: 8px 6px; text-align: left; vertical-align: top; }
-  .item { border: 1px solid #eee; border-radius: 8px; padding: 10px 12px; margin: 8px 0; }
-  .muted { color: #999; font-size: 13px; }
-  #msg { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: #333; color: #fff; padding: 8px 16px; border-radius: 6px; display: none; font-size: 14px; }
-  .auth-box { max-width: 420px; margin: 60px auto; background: #fff; border: 1px solid #D8D2C4; border-radius: 10px; padding: 24px; }
-  .auth-box h2 { text-align: center; }
-  .privacy { background: #f6f1e7; border: 1px solid #D8D2C4; border-radius: 8px; padding: 10px 14px; font-size: 13px; color: #776; margin-bottom: 14px; }
+  :root{
+    --paper:#FAF6EC; --paper-2:#F3ECDB; --card:#FFFDF6;
+    --ink:#2B2620; --ink-2:#5C5344; --muted:#968A74;
+    --line:#E2D7BE; --line-soft:#EDE4CF;
+    --seal:#B03A2E; --seal-dark:#8E2B21; --seal-soft:#F7E8E2;
+    --ok:#3E6B4F; --warn:#9A6B1F;
+    --serif:"Noto Serif SC","Songti SC","STSong",Georgia,serif;
+    --sans:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{
+    font-family:var(--sans); color:var(--ink); background:var(--paper);
+    background-image:repeating-linear-gradient(transparent,transparent 31px,rgba(176,58,46,.045) 32px);
+    font-size:15px; line-height:1.65;
+  }
+  h1,h2,h3,.serif{font-family:var(--serif); font-weight:600; letter-spacing:.02em}
+  a{color:var(--seal)}
+  .muted{color:var(--muted); font-size:13px}
+  .hint{font-size:12.5px; color:var(--muted); margin-top:6px}
+
+  /* ---------- 登录：信纸卡片 ---------- */
+  #auth-view{min-height:100vh; display:flex; align-items:center; justify-content:center; padding:24px}
+  .auth-box{
+    width:100%; max-width:400px; background:var(--card); border:1px solid var(--line);
+    padding:44px 40px 36px; position:relative;
+    box-shadow:0 18px 50px rgba(90,70,40,.14);
+  }
+  .auth-box::before{content:""; position:absolute; left:0; right:0; top:0; height:3px; background:var(--seal)}
+  .seal{
+    display:inline-flex; align-items:center; justify-content:center;
+    width:44px; height:44px; background:var(--seal); color:#FFF8EE;
+    font-family:var(--serif); font-size:15px; line-height:1.15; letter-spacing:.14em;
+    writing-mode:vertical-rl; border-radius:3px; margin-bottom:18px;
+  }
+  .auth-box h2{margin:0 0 6px; font-size:24px}
+  .auth-box .sub{color:var(--ink-2); font-size:14px; margin:0 0 22px}
+
+  /* ---------- 布局：侧栏 + 纸面 ---------- */
+  #app-view{display:none}
+  .layout{display:flex; min-height:100vh}
+  aside{
+    width:224px; flex:0 0 224px; padding:34px 0 24px;
+    border-right:1px solid var(--line); background:rgba(255,253,246,.55);
+    position:sticky; top:0; height:100vh; display:flex; flex-direction:column;
+  }
+  .brand{padding:0 28px 26px; border-bottom:1px solid var(--line-soft); margin-bottom:20px}
+  .brand .seal{margin-bottom:12px}
+  .brand h1{margin:0; font-size:21px}
+  .brand p{margin:4px 0 0; font-size:12.5px; color:var(--muted); letter-spacing:.18em}
+  nav{flex:1; padding:0 14px}
+  nav .group{font-size:11.5px; letter-spacing:.3em; color:var(--muted); padding:16px 14px 6px}
+  nav button{
+    display:flex; align-items:center; gap:10px; width:100%; text-align:left;
+    background:none; border:none; border-left:2px solid transparent;
+    padding:9px 14px; margin:1px 0; font-size:15px; color:var(--ink-2);
+    cursor:pointer; font-family:var(--serif);
+  }
+  nav button .dot{width:5px; height:5px; border-radius:50%; background:var(--line); flex:0 0 5px}
+  nav button:hover{color:var(--ink)}
+  nav button.active{color:var(--seal-dark); border-left-color:var(--seal); background:var(--seal-soft)}
+  nav button.active .dot{background:var(--seal)}
+  .side-foot{padding:18px 28px 0; border-top:1px solid var(--line-soft)}
+  main{flex:1; min-width:0; padding:44px 52px 72px; max-width:1080px}
+  section{display:none}
+  section.active{display:block; animation:fade .25s ease}
+  @keyframes fade{from{opacity:0; transform:translateY(4px)} to{opacity:1; transform:none}}
+  .page-head{margin-bottom:34px}
+  .page-head .kicker{font-size:12px; letter-spacing:.34em; color:var(--seal); margin:0 0 8px}
+  .page-head h2{margin:0; font-size:30px}
+  .page-head p{margin:10px 0 0; color:var(--ink-2); max-width:640px}
+  h3{font-size:17px; margin:40px 0 14px; padding-bottom:8px; border-bottom:1px solid var(--line)}
+  h3:first-of-type{margin-top:0}
+  h3 .no{color:var(--seal); margin-right:10px; font-size:14px}
+
+  /* ---------- 卡片与表格 ---------- */
+  .cards{display:grid; grid-template-columns:repeat(auto-fill,minmax(160px,1fr)); gap:14px}
+  .card{background:var(--card); border:1px solid var(--line); padding:20px 20px 16px; position:relative}
+  .card::before{content:""; position:absolute; left:20px; top:0; width:22px; height:2px; background:var(--seal)}
+  .card b{font-family:var(--serif); font-size:32px; font-weight:600; display:block; line-height:1.2}
+  .card span{font-size:13px; color:var(--muted); letter-spacing:.06em}
+  .card.alert{background:var(--seal-soft); border-color:#E4C4B8}
+  .card.alert b{color:var(--seal-dark)}
+  .grid-2{display:grid; grid-template-columns:1fr 1fr; gap:0 48px}
+  @media(max-width:900px){.grid-2{grid-template-columns:1fr}}
+  table{border-collapse:collapse; width:100%; font-size:14px}
+  th{font-family:var(--serif); font-weight:600; text-align:left; color:var(--ink-2);
+     border-bottom:1px solid var(--line); padding:8px 10px 8px 0}
+  td{border-bottom:1px solid var(--line-soft); padding:9px 10px 9px 0; vertical-align:top}
+  td.num,th.num{text-align:right; padding-right:0; font-variant-numeric:tabular-nums}
+  .bar{height:3px; background:var(--line-soft); margin-top:6px}
+  .bar i{display:block; height:100%; background:var(--seal)}
+  .item{border:1px solid var(--line); background:var(--card); padding:16px 20px; margin:10px 0}
+  .item b{font-family:var(--serif)}
+  .privacy{
+    border-left:2px solid var(--seal); background:rgba(247,232,226,.5);
+    padding:14px 18px; font-size:13.5px; color:var(--ink-2); margin:0 0 28px;
+  }
+  .pill{display:inline-block; padding:1px 10px; border:1px solid var(--line); border-radius:99px;
+        font-size:12.5px; color:var(--ink-2); background:var(--card)}
+  .pill.on{color:var(--ok); border-color:#BFD2C2; background:#EFF4EC}
+  .pill.off{color:var(--muted)}
+  .pill.warn{color:var(--warn); border-color:#E3D3AC; background:#FAF3DE}
+
+  /* ---------- 表单 ---------- */
+  label{display:block; margin:16px 0 5px; font-size:13.5px; color:var(--ink-2); letter-spacing:.04em}
+  label.check{display:flex; align-items:center; gap:9px; cursor:pointer; font-size:14.5px; color:var(--ink)}
+  input[type=text],input[type=password],input[type=number],select,textarea{
+    width:100%; max-width:560px; padding:10px 12px; font-size:14.5px; color:var(--ink);
+    background:var(--card); border:1px solid var(--line); border-radius:2px; outline:none;
+    font-family:var(--sans);
+  }
+  input:focus,select:focus,textarea:focus{border-color:var(--seal)}
+  input[type=checkbox]{accent-color:var(--seal); width:16px; height:16px}
+  textarea{min-height:110px; resize:vertical}
+  .btn{
+    background:var(--seal); color:#FFF8EE; border:1px solid var(--seal); border-radius:2px;
+    padding:10px 26px; font-size:14.5px; cursor:pointer; margin-top:22px; letter-spacing:.12em;
+    font-family:var(--serif);
+  }
+  .btn:hover{background:var(--seal-dark)}
+  .btn:disabled{opacity:.45; cursor:default}
+  .btn.secondary{background:none; color:var(--seal-dark); border-color:var(--seal)}
+  .btn.secondary:hover{background:var(--seal-soft)}
+  .btn.ghost{background:none; border:none; color:var(--ink-2); padding:6px 0; margin:0; letter-spacing:.2em}
+  .btn.ghost:hover{color:var(--seal-dark)}
+  .btn.small{padding:4px 14px; margin-top:0; font-size:13px}
+  .btn.block{width:100%}
+  pre.letter{
+    white-space:pre-wrap; background:var(--card); border:1px solid var(--line);
+    padding:22px 26px; margin-top:18px; display:none; font-family:var(--serif);
+    font-size:15.5px; line-height:1.9;
+  }
+  #msg{
+    position:fixed; bottom:26px; left:50%; transform:translateX(-50%);
+    background:var(--ink); color:#FAF6EC; padding:10px 22px; border-radius:2px;
+    display:none; font-size:14px; z-index:50; box-shadow:0 10px 30px rgba(60,45,25,.3);
+  }
+  .filters{display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:0 24px; max-width:860px}
+
+  @media(max-width:820px){
+    .layout{flex-direction:column}
+    aside{width:auto; flex:none; height:auto; position:static; padding:20px 0 8px; border-right:none; border-bottom:1px solid var(--line)}
+    .brand{display:flex; align-items:center; gap:16px; padding:0 20px 14px; margin-bottom:8px}
+    .brand .seal{margin:0}
+    nav{display:flex; flex-wrap:wrap; padding:0 12px}
+    nav .group{display:none}
+    nav button{width:auto; border-left:none; border-bottom:2px solid transparent; padding:8px 12px}
+    nav button.active{border-bottom-color:var(--seal)}
+    .side-foot{border-top:none; padding:8px 20px 12px}
+    main{padding:30px 20px 60px}
+  }
 </style>
 </head>
 <body>
+
 <div id="auth-view" style="display:none">
   <div class="auth-box">
-    <h2>笔友 · 后台登录</h2>
-    <p class="muted">请输入管理员密码。</p>
+    <div class="seal">笔友</div>
+    <h2 id="auth-title">后台登录</h2>
+    <p class="sub" id="auth-sub">请输入管理员密码，继续处理来信。</p>
     <label>管理员密码</label>
     <input type="password" id="auth-password" placeholder="至少 8 位" autocomplete="current-password">
-    <button class="btn" id="auth-submit" style="width:100%">登录</button>
-    <p class="hint" id="auth-error" style="color:#c0392b"></p>
+    <button class="btn block" id="auth-submit">登 录</button>
+    <p class="hint" id="auth-error" style="color:var(--seal)"></p>
   </div>
 </div>
 
-<div id="app-view" style="display:none">
-  <header>
-    <h1>笔友 · 后台管理</h1>
-    <button id="logout-btn">退出登录</button>
-  </header>
-  <nav id="tabs">
-    <button data-tab="dashboard" class="active">仪表盘</button>
-    <button data-tab="characters">人物与合规</button>
-    <button data-tab="llm">LLM 配置</button>
-    <button data-tab="smtp">邮件配置</button>
-    <button data-tab="membership">会员配置</button>
-    <button data-tab="messages">消息推送</button>
-    <button data-tab="activities">活动管理</button>
-    <button data-tab="memory">记忆演变</button>
-    <button data-tab="letters">信件查看（审计）</button>
-    <button data-tab="audit">审计日志</button>
-  </nav>
-  <main>
-    <section id="tab-dashboard" class="active">
-      <h2>仪表盘</h2>
-      <h3>修改管理员密码</h3>
-      <label>当前密码</label>
-      <input type="password" id="change-pw-current" autocomplete="current-password">
-      <label>新密码</label>
-      <input type="password" id="change-pw-new" autocomplete="new-password">
-      <p class="hint">新密码至少 12 位</p>
-      <label>确认新密码</label>
-      <input type="password" id="change-pw-confirm" autocomplete="new-password">
-      <button class="btn" id="change-pw-btn">修改密码</button>
-      <p class="hint" id="change-pw-msg"></p>
-      <div class="privacy">隐私说明：后台只展示汇总数字，不查看任何单个用户的内容（信件、记忆原文均不展示）。第一阶段不收费，所有用户均为免费档。例外：信件查看（审计）页可解密查看单封信件，但必须填写查看原因、并当场出示解密密钥（粘贴密钥内容或上传密钥文件），每一次查看都会记入审计日志。服务器仍保留密钥文件用于生成回信，改的只是管理员查看这条路：随手点开看不到内容，必须本次出示密钥才能解密查看。</div>
-      <div class="cards" id="stat-cards"></div>
-      <h3>今日活跃（去重设备数）</h3>
-      <div class="cards"><div class="card"><b id="stat-dau">–</b><span>今日活跃设备</span></div></div>
-      <h3>解密密钥状态</h3>
-      <div id="key-status"><p class="muted">加载中…</p></div>
-      <p class="hint">密钥文件丢了，信件数据永久无法恢复。请把密钥文件单独备份，不要和数据库放在同一处。页面上只显示指纹（SHA256 前 12 位），绝不显示密钥本身。</p>
-    </section>
+<div id="app-view">
+  <div class="layout">
+    <aside>
+      <div class="brand">
+        <div class="seal">笔友</div>
+        <div>
+          <h1>笔友 · 后台</h1>
+          <p>ADMIN CONSOLE</p>
+        </div>
+      </div>
+      <nav id="tabs">
+        <div class="group">总 览</div>
+        <button data-tab="overview" class="active"><span class="dot"></span>概览</button>
+        <button data-tab="subscriptions"><span class="dot"></span>订阅</button>
+        <div class="group">设 置</div>
+        <button data-tab="config"><span class="dot"></span>配置</button>
+        <div class="group">运 营</div>
+        <button data-tab="ops"><span class="dot"></span>人物与内容</button>
+        <div class="group">安 全</div>
+        <button data-tab="security"><span class="dot"></span>安全与审计</button>
+      </nav>
+      <div class="side-foot">
+        <button class="btn ghost" id="logout-btn">退出登录 →</button>
+      </div>
+    </aside>
 
-    <section id="tab-characters">
-      <h2>人物与合规总览</h2>
-      <h3>各人物信件数（汇总，不含原文）</h3>
-      <table><thead><tr><th>人物</th><th>信件数</th><th>用户数</th></tr></thead><tbody id="characters-body"></tbody></table>
-      <h3>违规类型统计（近 30 天，仅类型与数量）</h3>
-      <table><thead><tr><th>违规类型</th><th>条数</th></tr></thead><tbody id="violations-body"></tbody></table>
-      <p class="muted">人物均为 AI 生成的虚拟人物，关系为知己，不做恋人/伴侣。照片状态为待生成（pending），请勿对外声称已生成。</p>
-    </section>
+    <main>
+      <!-- ================= 概览 ================= -->
+      <section id="tab-overview" class="active">
+        <div class="page-head">
+          <p class="kicker">概 览 · OVERVIEW</p>
+          <h2>今日的信箱</h2>
+          <p>这里只看汇总数字，不看任何单个用户的内容——信件与记忆原文均不展示。唯一的例外在「安全与审计」：解密查看单封信必须填原因、当场出示密钥，并强制记入审计日志。</p>
+        </div>
+        <div class="cards" id="stat-cards"></div>
+        <h3><span class="no">一</span>活跃与合规</h3>
+        <div class="cards">
+          <div class="card"><b id="stat-dau">–</b><span>今日活跃设备（去重）</span></div>
+          <div class="card alert"><b id="stat-crisis">–</b><span>危机转介（近 30 天，仅计数）</span></div>
+          <div class="card"><b id="stat-violations">–</b><span>违规合计（近 30 天）</span></div>
+        </div>
+        <p class="hint">危机转介只记类型与数量，不记原文、不记设备；触发时系统即时回固定模板并附求助资源，不走自由生成。</p>
+        <div class="grid-2">
+          <div>
+            <h3><span class="no">二</span>各人物信件数</h3>
+            <table><thead><tr><th>人物</th><th class="num">信件数</th><th class="num">用户数</th></tr></thead>
+            <tbody id="characters-body"></tbody></table>
+          </div>
+          <div>
+            <h3><span class="no">三</span>违规类型（近 30 天）</h3>
+            <table><thead><tr><th>类型</th><th class="num">条数</th></tr></thead>
+            <tbody id="violations-body"></tbody></table>
+          </div>
+        </div>
+        <h3><span class="no">四</span>回信调度</h3>
+        <div id="scheduler-box"><p class="muted">加载中…</p></div>
+      </section>
 
-    <section id="tab-llm">
-      <h2>LLM 配置（回信）</h2>
-      <p class="muted">密钥只存服务端数据库，不经过 App。留空表示清除；显示为 ******** 表示已配置。供应商仅限千问 / 混元 / 硅基流动 / 智谱，不用豆包。</p>
-      <div id="llm-forms"></div>
-      <label>默认回信供应商</label>
-      <select id="set-llm.default_provider">
-        <option value="qwen">千问</option>
-        <option value="hunyuan">腾讯混元</option>
-        <option value="siliconflow">硅基流动</option>
-        <option value="zhipu">智谱 GLM</option>
-      </select>
-      <button class="btn" data-save="llm">保存 LLM 配置</button>
-    </section>
+      <!-- ================= 订阅 ================= -->
+      <section id="tab-subscriptions">
+        <div class="page-head">
+          <p class="kicker">订 阅 · SUBSCRIPTIONS</p>
+          <h2>订阅总览</h2>
+          <p>只展示聚合：各档位人数、各平台人数、近到期数量。不展示设备标识、邮箱或任何个人内容。</p>
+        </div>
+        <div id="sub-unavailable" class="privacy" style="display:none">
+          订阅数据表尚未建立（商店收费接入中），当前无订阅记录。表建好后这里会自动显示聚合数字，无需改后台。
+        </div>
+        <div class="cards" id="sub-cards"></div>
+        <div class="grid-2">
+          <div>
+            <h3><span class="no">一</span>各档位人数</h3>
+            <div id="sub-by-tier"></div>
+          </div>
+          <div>
+            <h3><span class="no">二</span>各平台人数</h3>
+            <div id="sub-by-platform"></div>
+          </div>
+          <div>
+            <h3><span class="no">三</span>订阅状态</h3>
+            <div id="sub-by-status"></div>
+          </div>
+          <div>
+            <h3><span class="no">四</span>商品分布</h3>
+            <div id="sub-by-product"></div>
+          </div>
+        </div>
+        <h3><span class="no">五</span>收费说明</h3>
+        <p class="muted">收费走 Google Play / App Store 内购，价格在商店后台配置，本页不设价格、不开付费墙。商品：penpal_member_monthly / penpal_premium_monthly（年付预留）。</p>
+      </section>
 
-    <section id="tab-smtp">
-      <h2>邮件配置（验证码邮件）</h2>
-      <p class="muted">发件邮箱只用于发送邮箱验证码和找回密码邮件。密码只存服务端数据库，显示为 ******** 表示已配置；留空表示清除。默认阿里企业邮箱 smtp.qiye.aliyun.com:465（SSL）。未配置发件邮箱时，验证码接口返回 503，App 无法发送验证码。</p>
-      <label>SMTP 服务器</label>
-      <input type="text" id="set-smtp.host" placeholder="smtp.qiye.aliyun.com">
-      <label>SMTP 端口</label>
-      <input type="number" id="set-smtp.port" min="1" max="65535" placeholder="465">
-      <label><input type="checkbox" id="set-smtp.ssl"> 使用 SSL（465 端口请勾选；587 端口请取消勾选走 STARTTLS）</label>
-      <label>发件邮箱（用户名）</label>
-      <input type="text" id="set-smtp.user" placeholder="name@example.com" autocomplete="off">
-      <label>邮箱密码 / 客户端安全密码</label>
-      <input type="password" id="set-smtp.password" autocomplete="off">
-      <button class="btn" data-save="smtp">保存邮件配置</button>
-    </section>
+      <!-- ================= 配置 ================= -->
+      <section id="tab-config">
+        <div class="page-head">
+          <p class="kicker">配 置 · CONFIGURATION</p>
+          <h2>服务配置</h2>
+          <p>密钥只存服务端数据库，不经过 App；显示为 ******** 表示已配置，留空表示清除。</p>
+        </div>
 
-    <section id="tab-membership">
-      <h2>会员配置</h2>
-      <p class="muted">第一阶段不收费：所有用户均为免费档（1 位人物、每天最多发 1 封、首封当天回、之后每 3 天回 1 封）。会员 ¥9.9/月、高级会员 ¥19.9/月只做价格配置，M0 不接支付。</p>
-      <label>会员月费（元）</label>
-      <input type="number" id="set-membership.price_member_cny" step="0.1" min="0">
-      <label>高级会员月费（元）</label>
-      <input type="number" id="set-membership.price_premium_cny" step="0.1" min="0">
-      <label><input type="checkbox" id="set-membership.paywalled"> 开启付费墙（M0 请保持关闭）</label>
-      <button class="btn" data-save="membership">保存会员配置</button>
-    </section>
+        <h3><span class="no">一</span>LLM 配置（回信）</h3>
+        <p class="muted">供应商仅限千问 / 混元 / 硅基流动 / 智谱，不用豆包。</p>
+        <div id="llm-forms"></div>
+        <label>默认回信供应商</label>
+        <select id="set-llm.default_provider">
+          <option value="qwen">千问</option>
+          <option value="hunyuan">腾讯混元</option>
+          <option value="siliconflow">硅基流动</option>
+          <option value="zhipu">智谱 GLM</option>
+        </select>
+        <br><button class="btn" data-save="llm">保存 LLM 配置</button>
 
-    <section id="tab-messages">
-      <h2>消息推送</h2>
-      <div id="messages-list"></div>
-      <h3>新建消息</h3>
-      <label>标题</label><input type="text" id="new-msg-title">
-      <label>内容</label><textarea id="new-msg-body"></textarea>
-      <button class="btn" id="new-msg-btn">创建消息</button>
-    </section>
+        <h3><span class="no">二</span>商店收费配置状态</h3>
+        <p class="muted">只显示环境变量 / 配置项是否已配置，绝不回显密钥值。未配置的商店无法校验收据，订阅不会生效。</p>
+        <div id="store-config"><p class="muted">加载中…</p></div>
 
-    <section id="tab-activities">
-      <h2>活动管理</h2>
-      <div id="activities-list"></div>
-      <h3>新建活动</h3>
-      <label>标题</label><input type="text" id="new-act-title">
-      <label>内容</label><textarea id="new-act-body"></textarea>
-      <button class="btn" id="new-act-btn">创建活动</button>
-    </section>
+        <h3><span class="no">三</span>邮件配置（验证码邮件）</h3>
+        <p class="muted">发件邮箱只用于发送邮箱验证码和找回密码邮件。默认阿里企业邮箱 smtp.qiye.aliyun.com:465（SSL）。未配置发件邮箱时，验证码接口返回 503，App 无法发送验证码。</p>
+        <label>SMTP 服务器</label>
+        <input type="text" id="set-smtp.host" placeholder="smtp.qiye.aliyun.com">
+        <label>SMTP 端口</label>
+        <input type="number" id="set-smtp.port" min="1" max="65535" placeholder="465">
+        <label class="check"><input type="checkbox" id="set-smtp.ssl">使用 SSL（465 端口请勾选；587 端口请取消勾选走 STARTTLS）</label>
+        <label>发件邮箱（用户名）</label>
+        <input type="text" id="set-smtp.user" placeholder="name@example.com" autocomplete="off">
+        <label>邮箱密码 / 客户端安全密码</label>
+        <input type="password" id="set-smtp.password" autocomplete="off">
+        <br><button class="btn" data-save="smtp">保存邮件配置</button>
 
-    <section id="tab-memory">
-      <h2>记忆演变</h2>
-      <p class="muted">记忆按“用户 × 人物”分开演变：回忆强化、遗忘淡化、每日整合、最多一条感悟。后台不查看记忆内容。</p>
-      <label><input type="checkbox" id="set-memory.evolution_enabled"> 开启记忆演变</label>
-      <label><input type="checkbox" id="set-memory.reflection_enabled"> 开启反思感悟</label>
-      <label>整合间隔（天，1–7）</label>
-      <input type="number" id="set-memory.consolidation_interval_days" min="1" max="7">
-      <button class="btn" data-save="memory">保存记忆设置</button>
-    </section>
+        <h3><span class="no">四</span>记忆演变</h3>
+        <p class="muted">记忆按「用户 × 人物」分开演变：回忆强化、遗忘淡化、每日整合、最多一条感悟。后台不查看记忆内容。</p>
+        <label class="check"><input type="checkbox" id="set-memory.evolution_enabled">开启记忆演变</label>
+        <label class="check"><input type="checkbox" id="set-memory.reflection_enabled">开启反思感悟</label>
+        <label>整合间隔（天，1–7）</label>
+        <input type="number" id="set-memory.consolidation_interval_days" min="1" max="7">
+        <br><button class="btn" data-save="memory">保存记忆设置</button>
+      </section>
 
-    <section id="tab-letters">
-      <h2>信件查看（审计）</h2>
-      <div class="privacy">列表只显示元数据（人物、时间、状态、设备摘要），绝不显示信件内容。点开一封信查看内容前必须填写查看原因，并当场出示解密密钥（粘贴 .encryption.key 里的内容，或上传密钥文件）；只用本次出示的密钥解密，密钥不保存、不记录，查看后立即清空。原因选“其他”时备注必填。每一次查看（包括密钥不对、解密失败的尝试）都会被强制记入审计日志，写日志失败则本次查看直接被拒绝。服务器仍保留密钥文件用于生成回信——改的只是管理员查看这条路。</div>
-      <h3>按元数据检索</h3>
-      <label>人物</label>
-      <select id="flt-character"><option value="">全部</option><option>P01</option><option>P02</option><option>P03</option><option>P04</option><option>P05</option></select>
-      <label>方向</label>
-      <select id="flt-direction"><option value="">全部</option><option value="user">用户来信</option><option value="ai">AI 回信</option></select>
-      <label>状态</label>
-      <input type="text" id="flt-status" placeholder="如 in_transit / replied / delivered，留空为全部">
-      <label>设备摘要</label>
-      <input type="text" id="flt-device" placeholder="12 位设备摘要，留空为全部">
-      <label>时间范围</label>
-      <input type="text" id="flt-since" placeholder="起始 YYYY-MM-DD，留空不限">
-      <input type="text" id="flt-until" placeholder="截止 YYYY-MM-DD，留空不限" style="margin-top:6px">
-      <button class="btn" id="letters-search-btn">检索</button>
-      <table><thead><tr><th>编号</th><th>人物</th><th>方向</th><th>状态</th><th>设备摘要</th><th>创建时间</th><th></th></tr></thead><tbody id="letters-body"></tbody></table>
-      <h3>查看一封信（需填原因）</h3>
-      <label>信件编号</label>
-      <input type="number" id="view-letter-id" min="1" placeholder="如 12">
-      <label>查看原因（必填）</label>
-      <select id="view-reason">
-        <option value="">— 请选择 —</option>
-        <option value="执法检查">执法检查</option>
-        <option value="用户申诉">用户申诉</option>
-        <option value="故障排查">故障排查</option>
-        <option value="其他">其他</option>
-      </select>
-      <label>备注<span id="view-note-required" style="color:#c0392b;display:none">（必填：原因选“其他”时必须填写）</span><span id="view-note-optional">（可选）</span></label>
-      <input type="text" id="view-note" maxlength="500" placeholder="补充说明，不要把信件内容写在这里">
-      <label>解密密钥（必填，本次查看专用）</label>
-      <input type="password" id="view-key" autocomplete="off" placeholder="粘贴 .encryption.key 里的密钥字符串">
-      <p class="hint">或上传密钥文件：<input type="file" id="view-key-file" style="width:auto;max-width:560px"></p>
-      <p class="hint">密钥只用于本次解密，不保存、不记入日志，查看后立即清空。服务器仍保留密钥文件用于生成回信；没有密钥，管理员在后台看不到任何信件内容。</p>
-      <button class="btn" id="view-letter-btn">解密查看</button>
-      <pre id="letter-content" style="white-space:pre-wrap;background:#F2F0EB;border:1px solid #D8D2C4;border-radius:8px;padding:12px;margin-top:12px;display:none"></pre>
-    </section>
+      <!-- ================= 人物与内容 ================= -->
+      <section id="tab-ops">
+        <div class="page-head">
+          <p class="kicker">运 营 · OPERATIONS</p>
+          <h2>人物与内容</h2>
+          <p>人物均为 AI 生成的虚拟人物，关系为知己，不做恋人 / 伴侣。照片状态为待生成（pending），请勿对外声称已生成。</p>
+        </div>
+        <h3><span class="no">一</span>消息推送</h3>
+        <div id="messages-list"></div>
+        <label>标题</label><input type="text" id="new-msg-title">
+        <label>内容</label><textarea id="new-msg-body"></textarea>
+        <br><button class="btn" id="new-msg-btn">创建消息</button>
 
-    <section id="tab-audit">
-      <h2>审计日志</h2>
-      <div class="privacy">每一次信件查看都会在这里留一条记录：时间、操作人、动作、信件编号、查看原因、结果。日志里绝不出现信件内容。审计日志是只追加的，没有删除入口。</div>
-      <label>信件编号</label>
-      <input type="number" id="audit-letter-id" min="1" placeholder="留空为全部">
-      <label>时间范围</label>
-      <input type="text" id="audit-since" placeholder="起始 YYYY-MM-DD，留空不限">
-      <input type="text" id="audit-until" placeholder="截止 YYYY-MM-DD，留空不限" style="margin-top:6px">
-      <button class="btn" id="audit-search-btn">检索审计日志</button>
-      <table><thead><tr><th>编号</th><th>时间</th><th>操作人</th><th>动作</th><th>信件编号</th><th>原因</th><th>结果</th><th>备注</th></tr></thead><tbody id="audit-body"></tbody></table>
-    </section>
-  </main>
+        <h3><span class="no">二</span>活动管理</h3>
+        <div id="activities-list"></div>
+        <label>标题</label><input type="text" id="new-act-title">
+        <label>内容</label><textarea id="new-act-body"></textarea>
+        <br><button class="btn" id="new-act-btn">创建活动</button>
+      </section>
+
+      <!-- ================= 安全与审计 ================= -->
+      <section id="tab-security">
+        <div class="page-head">
+          <p class="kicker">安 全 · SECURITY</p>
+          <h2>安全与审计</h2>
+          <p>管理员密码、解密密钥状态，以及全站唯一的内容查看入口——每一次查看都被审计。</p>
+        </div>
+
+        <h3><span class="no">一</span>修改管理员密码</h3>
+        <label>当前密码</label>
+        <input type="password" id="change-pw-current" autocomplete="current-password">
+        <label>新密码</label>
+        <input type="password" id="change-pw-new" autocomplete="new-password">
+        <p class="hint">新密码至少 12 位；修改后其他管理员会话全部失效，当前会话保持登录。</p>
+        <label>确认新密码</label>
+        <input type="password" id="change-pw-confirm" autocomplete="new-password">
+        <br><button class="btn" id="change-pw-btn">修改密码</button>
+        <p class="hint" id="change-pw-msg"></p>
+
+        <h3><span class="no">二</span>解密密钥状态</h3>
+        <div id="key-status"><p class="muted">加载中…</p></div>
+        <p class="hint">密钥文件丢了，信件数据永久无法恢复。请把密钥文件单独备份，不要和数据库放在同一处。页面上只显示指纹（SHA256 前 12 位），绝不显示密钥本身。</p>
+
+        <h3><span class="no">三</span>信件查看（审计）</h3>
+        <div class="privacy">列表只显示元数据（人物、时间、状态、设备摘要），绝不显示信件内容。点开一封信查看内容前必须填写查看原因，并当场出示解密密钥（粘贴 .encryption.key 里的内容，或上传密钥文件）；只用本次出示的密钥解密，密钥不保存、不记录，查看后立即清空。原因选「其他」时备注必填。每一次查看（包括密钥不对、解密失败的尝试）都会被强制记入审计日志，写日志失败则本次查看直接被拒绝。服务器仍保留密钥文件用于生成回信——改的只是管理员查看这条路。</div>
+        <div class="filters">
+          <div><label>人物</label>
+            <select id="flt-character"><option value="">全部</option><option>P01</option><option>P02</option><option>P03</option><option>P04</option><option>P05</option></select></div>
+          <div><label>方向</label>
+            <select id="flt-direction"><option value="">全部</option><option value="user">用户来信</option><option value="ai">AI 回信</option></select></div>
+          <div><label>状态</label>
+            <input type="text" id="flt-status" placeholder="如 in_transit / replied / delivered"></div>
+          <div><label>设备摘要</label>
+            <input type="text" id="flt-device" placeholder="12 位设备摘要，留空为全部"></div>
+          <div><label>起始日期</label>
+            <input type="text" id="flt-since" placeholder="YYYY-MM-DD，留空不限"></div>
+          <div><label>截止日期</label>
+            <input type="text" id="flt-until" placeholder="YYYY-MM-DD，留空不限"></div>
+        </div>
+        <button class="btn secondary" id="letters-search-btn">检索</button>
+        <table><thead><tr><th>编号</th><th>人物</th><th>方向</th><th>状态</th><th>设备摘要</th><th>创建时间</th><th></th></tr></thead>
+        <tbody id="letters-body"></tbody></table>
+
+        <label>信件编号</label>
+        <input type="number" id="view-letter-id" min="1" placeholder="如 12">
+        <label>查看原因（必填）</label>
+        <select id="view-reason">
+          <option value="">— 请选择 —</option>
+          <option value="执法检查">执法检查</option>
+          <option value="用户申诉">用户申诉</option>
+          <option value="故障排查">故障排查</option>
+          <option value="其他">其他</option>
+        </select>
+        <label>备注<span id="view-note-required" style="color:var(--seal);display:none">（必填：原因选「其他」时必须填写）</span><span id="view-note-optional">（可选）</span></label>
+        <input type="text" id="view-note" maxlength="500" placeholder="补充说明，不要把信件内容写在这里">
+        <label>解密密钥（必填，本次查看专用）</label>
+        <input type="password" id="view-key" autocomplete="off" placeholder="粘贴 .encryption.key 里的密钥字符串">
+        <p class="hint">或上传密钥文件：<input type="file" id="view-key-file" style="width:auto"></p>
+        <p class="hint">密钥只用于本次解密，不保存、不记入日志，查看后立即清空。没有密钥，管理员在后台看不到任何信件内容。</p>
+        <button class="btn" id="view-letter-btn">解密查看</button>
+        <pre class="letter" id="letter-content"></pre>
+
+        <h3><span class="no">四</span>审计日志</h3>
+        <div class="privacy">每一次信件查看都会在这里留一条记录：时间、操作人、动作、信件编号、查看原因、结果。日志里绝不出现信件内容。审计日志是只追加的，没有删除入口。</div>
+        <div class="filters">
+          <div><label>信件编号</label>
+            <input type="number" id="audit-letter-id" min="1" placeholder="留空为全部"></div>
+          <div><label>起始日期</label>
+            <input type="text" id="audit-since" placeholder="YYYY-MM-DD，留空不限"></div>
+          <div><label>截止日期</label>
+            <input type="text" id="audit-until" placeholder="YYYY-MM-DD，留空不限"></div>
+        </div>
+        <button class="btn secondary" id="audit-search-btn">检索审计日志</button>
+        <table><thead><tr><th>编号</th><th>时间</th><th>操作人</th><th>动作</th><th>信件编号</th><th>原因</th><th>结果</th><th>备注</th></tr></thead>
+        <tbody id="audit-body"></tbody></table>
+      </section>
+    </main>
+  </div>
 </div>
 <div id="msg"></div>
+
 <script>
 const $ = (id) => document.getElementById(id);
 let settings = {};
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 function toast(t) { const m = $("msg"); m.textContent = t; m.style.display = "block"; setTimeout(() => m.style.display = "none", 2500); }
 async function api(path, opts = {}) {
   const r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
@@ -237,15 +430,93 @@ function grab(id, key, isBool) {
   const el = $(id); if (!el) return null;
   return isBool ? (el.checked ? "1" : "0") : el.value;
 }
-async function loadAll() {
+function cards(el, pairs) {
+  el.innerHTML = pairs.map(([k, v, cls]) =>
+    `<div class="card ${cls || ""}"><b>${esc(v ?? "–")}</b><span>${esc(k)}</span></div>`).join("");
+}
+function distTable(el, rows, emptyText) {
+  if (!rows || !rows.length) { el.innerHTML = `<p class="muted">${esc(emptyText)}</p>`; return; }
+  const max = Math.max(...rows.map(r => r.count), 1);
+  el.innerHTML = `<table><tbody>` + rows.map(r =>
+    `<tr><td>${esc(r.name)}<div class="bar"><i style="width:${Math.round(r.count / max * 100)}%"></i></div></td>` +
+    `<td class="num">${esc(r.count)}</td></tr>`).join("") + `</tbody></table>`;
+}
+
+async function loadOverview() {
+  const dash = await api("/api/v1/admin/dashboard");
+  cards($("stat-cards"), [
+    ["设备总数", dash.devices], ["信件总数", dash.letters], ["用户来信", dash.user_letters],
+    ["AI 回信", dash.replies], ["在聊关系", dash.active_relationships],
+  ]);
+  $("stat-dau").textContent = dash.dau_today ?? "–";
+  const violations = dash.violations || [];
+  const crisis = violations.find(v => v.type === "危机转介");
+  $("stat-crisis").textContent = crisis ? crisis.count : 0;
+  $("stat-violations").textContent = violations.reduce((s, v) => s + (v.count || 0), 0);
+  $("characters-body").innerHTML = (dash.characters || []).map(c =>
+    `<tr><td>${esc(c.character_id)}</td><td class="num">${esc(c.letters)}</td><td class="num">${esc(c.devices)}</td></tr>`
+  ).join("") || `<tr><td colspan="3" class="muted">暂无数据</td></tr>`;
+  $("violations-body").innerHTML = violations.map(v =>
+    `<tr><td>${esc(v.type)}</td><td class="num">${esc(v.count)}</td></tr>`
+  ).join("") || `<tr><td colspan="2" class="muted">暂无违规</td></tr>`;
+  try {
+    const s = await api("/api/v1/admin/scheduler-runs?limit=5");
+    const sum = s.summary || {};
+    const runs = (s.runs || []).map(r =>
+      `<tr><td>${esc(r.started_at || "")}</td><td class="num">${esc(r.replied ?? "")}</td>` +
+      `<td class="num">${esc(r.queued ?? "")}</td><td class="num">${esc(r.failed ?? "")}</td></tr>`).join("");
+    $("scheduler-box").innerHTML =
+      `<p class="muted">累计运行 ${esc(sum.runs ?? "–")} 次 · 生成回信 ${esc(sum.replied ?? "–")} · 排队 ${esc(sum.queued ?? "–")} · 失败 ${esc(sum.failed ?? "–")}（仅计数，不含设备与信件内容）</p>` +
+      (runs ? `<table><thead><tr><th>时间</th><th class="num">生成</th><th class="num">排队</th><th class="num">失败</th></tr></thead><tbody>${runs}</tbody></table>` : "");
+  } catch (e) { $("scheduler-box").innerHTML = `<p class="muted">调度状态暂不可用</p>`; }
+}
+
+async function loadSubscriptions() {
+  let sub;
+  try { sub = await api("/api/v1/admin/subscriptions"); }
+  catch (e) { sub = { available: false }; }
+  $("sub-unavailable").style.display = sub.available ? "none" : "block";
+  const renew = sub.auto_renew || {};
+  cards($("sub-cards"), [
+    ["订阅用户（设备）", sub.total_devices ?? 0],
+    ["订阅记录", sub.total_subscriptions ?? 0],
+    ["7 天内到期", sub.expiring_7d ?? 0, (sub.expiring_7d > 0) ? "alert" : ""],
+    ["30 天内到期", sub.expiring_30d ?? 0],
+    ["已过期", sub.expired ?? 0],
+    ["自动续订开 / 关", `${renew.on ?? 0} / ${renew.off ?? 0}`],
+  ]);
+  distTable($("sub-by-tier"), sub.by_tier, "暂无订阅");
+  distTable($("sub-by-platform"), sub.by_platform, "暂无订阅");
+  distTable($("sub-by-status"), sub.by_status, "暂无订阅");
+  distTable($("sub-by-product"), sub.by_product, "暂无订阅");
+}
+
+async function loadStoreConfig() {
+  const names = { google: "Google Play", apple: "Apple App Store" };
+  try {
+    const cfg = await api("/api/v1/admin/billing-config");
+    $("store-config").innerHTML = Object.entries(names).map(([key, label]) => {
+      const store = cfg[key] || { configured: false, items: [] };
+      const rows = (store.items || []).map(i =>
+        `<tr><td><code>${esc(i.name)}</code> <span class="muted">(${i.source === "env" ? "环境变量" : "配置项"})</span></td>` +
+        `<td class="num"><span class="pill ${i.configured ? "on" : "off"}">${i.configured ? "已配置" : "未配置"}</span></td></tr>`).join("");
+      return `<p style="margin:18px 0 6px"><b class="serif">${label}</b> ` +
+        `<span class="pill ${store.configured ? "on" : "warn"}">${store.configured ? "已接入配置" : "尚未配置"}</span></p>` +
+        `<table><tbody>${rows}</tbody></table>`;
+    }).join("");
+  } catch (e) { $("store-config").innerHTML = `<p class="muted">配置状态暂不可用</p>`; }
+}
+
+async function loadSettings() {
   settings = await api("/api/v1/admin/settings");
-  // LLM
   const providers = [["qwen", "千问", "dashscope.api_key", "llm.qwen.model"], ["hunyuan", "腾讯混元", "hunyuan.api_key", "llm.hunyuan.model"], ["siliconflow", "硅基流动", "siliconflow.api_key", "llm.siliconflow.model"], ["zhipu", "智谱 GLM", "zhipu.api_key", "llm.zhipu.model"]];
   $("llm-forms").innerHTML = providers.map(([id, name, key, model]) => `
-    <h3>${name}</h3>
-    <label>API Key</label><input type="password" id="set-${key}" autocomplete="off">
-    <label>模型</label><input type="text" id="set-${model}">
-    <label><input type="checkbox" id="set-llm.${id}.enabled"> 启用</label>`).join("");
+    <div class="item">
+      <b>${name}</b>
+      <label>API Key</label><input type="password" id="set-${key}" autocomplete="off">
+      <label>模型</label><input type="text" id="set-${model}">
+      <label class="check"><input type="checkbox" id="set-llm.${id}.enabled">启用</label>
+    </div>`).join("");
   providers.forEach(([id, , key, model]) => {
     setVal(`set-${key}`, key); setVal(`set-${model}`, model); setVal(`set-llm.${id}.enabled`, `llm.${id}.enabled`, true);
   });
@@ -255,29 +526,43 @@ async function loadAll() {
   setVal("set-smtp.ssl", "smtp.ssl", true);
   setVal("set-smtp.user", "smtp.user");
   setVal("set-smtp.password", "smtp.password");
-  setVal("set-membership.price_member_cny", "membership.price_member_cny");
-  setVal("set-membership.price_premium_cny", "membership.price_premium_cny");
-  setVal("set-membership.paywalled", "membership.paywalled", true);
   setVal("set-memory.evolution_enabled", "memory.evolution_enabled", true);
   setVal("set-memory.reflection_enabled", "memory.reflection_enabled", true);
   setVal("set-memory.consolidation_interval_days", "memory.consolidation_interval_days");
-  const dash = await api("/api/v1/admin/dashboard");
-  $("stat-cards").innerHTML = [["设备总数", dash.devices], ["信件总数", dash.letters], ["用户来信", dash.user_letters], ["AI 回信", dash.replies], ["在聊关系", dash.active_relationships]].map(([k, v]) => `<div class="card"><b>${v}</b><span>${k}</span></div>`).join("");
-  $("stat-dau").textContent = dash.dau_today;
-  $("characters-body").innerHTML = (dash.characters || []).map(c => `<tr><td>${c.character_id}</td><td>${c.letters}</td><td>${c.devices}</td></tr>`).join("") || `<tr><td colspan="3" class="muted">暂无数据</td></tr>`;
-  $("violations-body").innerHTML = (dash.violations || []).map(v => `<tr><td>${v.type}</td><td>${v.count}</td></tr>`).join("") || `<tr><td colspan="2" class="muted">暂无违规</td></tr>`;
+}
+
+async function loadOps() {
   const msgs = await api("/api/v1/admin/messages");
-  $("messages-list").innerHTML = msgs.map(m => `<div class="item"><b>${m.title}</b><div class="muted">${m.body}</div></div>`).join("") || `<p class="muted">暂无消息</p>`;
+  $("messages-list").innerHTML = msgs.map(m =>
+    `<div class="item"><b>${esc(m.title)}</b><div class="muted">${esc(m.body)}</div></div>`
+  ).join("") || `<p class="muted">暂无消息</p>`;
   const acts = await api("/api/v1/admin/activities");
-  $("activities-list").innerHTML = acts.map(a => `<div class="item"><b>${a.title}</b><div class="muted">${a.body}</div></div>`).join("") || `<p class="muted">暂无活动</p>`;
+  $("activities-list").innerHTML = acts.map(a =>
+    `<div class="item"><b>${esc(a.title)}</b><div class="muted">${esc(a.body)}</div></div>`
+  ).join("") || `<p class="muted">暂无活动</p>`;
+}
+
+async function loadKeyStatus() {
   const ks = await api("/api/v1/admin/key-status");
-  $("key-status").innerHTML = `<div class="cards">
-    <div class="card"><b>${ks.exists ? "存在" : "不存在"}</b><span>密钥文件</span></div>
-    <div class="card"><b style="font-size:16px">${ks.fingerprint_sha256_12 || "–"}</b><span>指纹（SHA256 前 12 位）</span></div>
-  </div><p class="muted" style="margin-top:8px">路径：${ks.path}</p><p class="muted">${ks.backup_reminder}</p>`;
+  cards($("key-status"), [
+    ["密钥文件", ks.exists ? "存在" : "不存在", ks.exists ? "" : "alert"],
+    ["指纹（SHA256 前 12 位）", ks.fingerprint_sha256_12 || "–"],
+  ]);
+  $("key-status").insertAdjacentHTML("beforeend",
+    `<p class="muted" style="margin-top:10px">路径：${esc(ks.path)}</p><p class="muted">${esc(ks.backup_reminder)}</p>`);
+}
+
+async function loadAll() {
+  await loadSettings();
+  await loadOverview();
+  await loadSubscriptions();
+  await loadStoreConfig();
+  await loadOps();
+  await loadKeyStatus();
   await loadLetters();
   await loadAudit();
 }
+
 async function loadLetters() {
   const q = new URLSearchParams();
   const ch = $("flt-character").value, dir = $("flt-direction").value, st = $("flt-status").value.trim(),
@@ -289,8 +574,14 @@ async function loadLetters() {
   if (si) q.set("since", si);
   if (un) q.set("until", un);
   const rows = await api("/api/v1/admin/letters?" + q.toString());
-  $("letters-body").innerHTML = rows.map(r => `<tr><td>${r.id}</td><td>${r.character_id}</td><td>${r.direction}</td><td>${r.status}</td><td>${r.device_digest}</td><td>${r.created_at}</td><td><button class="btn secondary" style="margin-top:0;padding:4px 10px" data-view="${r.id}">查看</button></td></tr>`).join("") || `<tr><td colspan="7" class="muted">暂无信件</td></tr>`;
-  document.querySelectorAll("[data-view]").forEach(b => b.addEventListener("click", () => { $("view-letter-id").value = b.dataset.view; $("view-reason").focus(); }));
+  $("letters-body").innerHTML = rows.map(r =>
+    `<tr><td>${esc(r.id)}</td><td>${esc(r.character_id)}</td><td>${esc(r.direction)}</td><td>${esc(r.status)}</td>` +
+    `<td>${esc(r.device_digest)}</td><td>${esc(r.created_at)}</td>` +
+    `<td><button class="btn secondary small" data-view="${esc(r.id)}">查看</button></td></tr>`
+  ).join("") || `<tr><td colspan="7" class="muted">暂无信件</td></tr>`;
+  document.querySelectorAll("[data-view]").forEach(b => b.addEventListener("click", () => {
+    $("view-letter-id").value = b.dataset.view; $("view-reason").focus();
+  }));
 }
 async function loadAudit() {
   const q = new URLSearchParams();
@@ -299,10 +590,14 @@ async function loadAudit() {
   if (si) q.set("since", si);
   if (un) q.set("until", un);
   const rows = await api("/api/v1/admin/audit-log?" + q.toString());
-  $("audit-body").innerHTML = rows.map(r => `<tr><td>${r.id}</td><td>${r.created_at}</td><td>${r.operator}</td><td>${r.action}</td><td>${r.letter_id ?? ""}</td><td>${r.reason}</td><td>${r.result}</td><td>${r.note ?? ""}</td></tr>`).join("") || `<tr><td colspan="8" class="muted">暂无审计记录</td></tr>`;
+  $("audit-body").innerHTML = rows.map(r =>
+    `<tr><td>${esc(r.id)}</td><td>${esc(r.created_at)}</td><td>${esc(r.operator)}</td><td>${esc(r.action)}</td>` +
+    `<td>${esc(r.letter_id ?? "")}</td><td>${esc(r.reason)}</td><td>${esc(r.result)}</td><td>${esc(r.note ?? "")}</td></tr>`
+  ).join("") || `<tr><td colspan="8" class="muted">暂无审计记录</td></tr>`;
 }
 $("letters-search-btn").addEventListener("click", async () => { try { await loadLetters(); } catch (e) { toast("检索失败：" + e.message); } });
 $("audit-search-btn").addEventListener("click", async () => { try { await loadAudit(); } catch (e) { toast("检索失败：" + e.message); } });
+
 function updateNoteRequired() {
   const isOther = $("view-reason").value === "其他";
   $("view-note-required").style.display = isOther ? "" : "none";
@@ -331,7 +626,7 @@ $("view-letter-btn").addEventListener("click", async () => {
   const box = $("letter-content");
   if (!id) { toast("请先填信件编号"); return; }
   if (!reason) { toast("查看信件必须先选查看原因"); return; }
-  if (reason === "其他" && !note) { toast("原因选“其他”时必须填写备注"); return; }
+  if (reason === "其他" && !note) { toast("原因选「其他」时必须填写备注"); return; }
   if (!key) { toast("查看信件必须当场出示解密密钥"); return; }
   try {
     const r = await api(`/api/v1/admin/letters/${id}/view`, { method: "POST", body: JSON.stringify({ reason, note: note || null, decryption_key: key }) });
@@ -348,6 +643,7 @@ $("view-letter-btn").addEventListener("click", async () => {
     updateNoteRequired();
   }
 });
+
 async function saveSettings(keys) {
   const vals = {};
   keys.forEach(([id, key, isBool]) => { const v = grab(id, key, isBool); if (v !== null) vals[key] = v; });
@@ -366,18 +662,18 @@ document.querySelectorAll("[data-save]").forEach(btn => btn.addEventListener("cl
       await saveSettings(keys);
     } else if (tab === "smtp") {
       await saveSettings([["set-smtp.host", "smtp.host"], ["set-smtp.port", "smtp.port"], ["set-smtp.ssl", "smtp.ssl", true], ["set-smtp.user", "smtp.user"], ["set-smtp.password", "smtp.password"]]);
-    } else if (tab === "membership") {
-      await saveSettings([["set-membership.price_member_cny", "membership.price_member_cny"], ["set-membership.price_premium_cny", "membership.price_premium_cny"], ["set-membership.paywalled", "membership.paywalled", true]]);
     } else if (tab === "memory") {
       await saveSettings([["set-memory.evolution_enabled", "memory.evolution_enabled", true], ["set-memory.reflection_enabled", "memory.reflection_enabled", true], ["set-memory.consolidation_interval_days", "memory.consolidation_interval_days"]]);
     }
     await loadAll();
   } catch (e) { toast("保存失败：" + e.message); }
 }));
+
 document.querySelectorAll("#tabs button").forEach(b => b.addEventListener("click", () => {
   document.querySelectorAll("#tabs button").forEach(x => x.classList.remove("active"));
   document.querySelectorAll("main section").forEach(x => x.classList.remove("active"));
   b.classList.add("active"); $("tab-" + b.dataset.tab).classList.add("active");
+  window.scrollTo({ top: 0 });
 }));
 $("new-msg-btn").addEventListener("click", async () => {
   try { await api("/api/v1/admin/messages", { method: "POST", body: JSON.stringify({ title: $("new-msg-title").value, body: $("new-msg-body").value }) }); toast("已创建"); await loadAll(); } catch (e) { toast("创建失败：" + e.message); }
@@ -391,14 +687,14 @@ $("change-pw-btn").addEventListener("click", async () => {
   const cur = $("change-pw-current").value;
   const nw = $("change-pw-new").value;
   const cf = $("change-pw-confirm").value;
-  msg.style.color = "#c0392b";
+  msg.style.color = "var(--seal)";
   if (!cur) { msg.textContent = "请填写当前密码"; return; }
   if (nw.length < 12) { msg.textContent = "新密码至少 12 位"; return; }
   if (nw !== cf) { msg.textContent = "两次输入的新密码不一致"; return; }
   btn.disabled = true;
   try {
     await api("/api/v1/admin/change-password", { method: "POST", body: JSON.stringify({ current_password: cur, new_password: nw }) });
-    msg.style.color = "#1e8e3e";
+    msg.style.color = "var(--ok)";
     msg.textContent = "密码已修改";
     $("change-pw-current").value = "";
     $("change-pw-new").value = "";
@@ -413,19 +709,28 @@ $("change-pw-btn").addEventListener("click", async () => {
   }
 });
 $("logout-btn").addEventListener("click", async () => { await api("/api/v1/admin/logout", { method: "POST" }); location.reload(); });
+
 async function boot() {
   const st = await api("/api/v1/admin/status");
   if (st.authenticated) { $("app-view").style.display = "block"; await loadAll(); }
   else {
-    $("auth-view").style.display = "block";
-    $("auth-submit").addEventListener("click", async () => {
+    $("auth-view").style.display = "flex";
+    if (!st.password_set) {
+      $("auth-title").textContent = "设置管理员密码";
+      $("auth-sub").textContent = "首次使用：请设置管理员密码（至少 8 位），之后凭此登录。";
+      $("auth-submit").textContent = "设置并进入";
+      $("auth-password").autocomplete = "new-password";
+    }
+    const submit = async () => {
       const pw = $("auth-password").value;
       try {
         const path = st.password_set ? "/api/v1/admin/login" : "/api/v1/admin/setup";
         await api(path, { method: "POST", body: JSON.stringify({ password: pw }) });
         location.reload();
       } catch (e) { $("auth-error").textContent = "密码错误或设置失败"; }
-    });
+    };
+    $("auth-submit").addEventListener("click", submit);
+    $("auth-password").addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
   }
 }
 boot();
