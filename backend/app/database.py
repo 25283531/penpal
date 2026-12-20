@@ -1182,16 +1182,53 @@ def create_user_letter(
     return get_letter(device_id, letter_id)
 
 
+def _insert_reply_letter(conn, device_id: str, character_id: str, text: str) -> int:
+    cur = conn.execute(
+        "INSERT INTO letters (device_id, character_id, direction, text, status,"
+        " reply_due_at, is_first, ai_generated, created_at)"
+        " VALUES (?, ?, 'ai', ?, 'delivered', NULL, 0, 1, datetime('now'))",
+        (device_id, character_id, encrypt_text(text)),
+    )
+    return cur.lastrowid
+
+
 def create_reply_letter(device_id: str, character_id: str, text: str) -> dict:
     with connect() as conn:
-        cur = conn.execute(
-            "INSERT INTO letters (device_id, character_id, direction, text, status,"
-            " reply_due_at, is_first, ai_generated, created_at)"
-            " VALUES (?, ?, 'ai', ?, 'delivered', NULL, 0, 1, datetime('now'))",
-            (device_id, character_id, encrypt_text(text)),
-        )
-        letter_id = cur.lastrowid
+        letter_id = _insert_reply_letter(conn, device_id, character_id, text)
     return get_letter(device_id, letter_id)
+
+
+def claim_and_create_reply(
+    device_id: str, letter_id: int, character_id: str, text: str,
+    violation_type: str | None = None,
+) -> dict | None:
+    """Claim a user letter and store its reply in ONE transaction.
+
+    The conditional claim (status='in_transit' + rowcount), the
+    optional aggregate counter, and the reply insert commit or roll
+    back together: a crash/failure after claiming can no longer
+    strand the letter as 'replied' with no reply and no retry.
+    Returns the reply letter, or None if another processor already
+    claimed this letter (caller must not reply or count again).
+    """
+    letter = get_letter(device_id, letter_id)
+    if not letter:
+        return None
+    replied_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    char_read_at = _character_read_at(letter.get("created_at"), replied_at)
+    with connect() as conn:
+        cur = conn.execute(
+            "UPDATE letters SET status = 'replied', replied_at = ?,"
+            " character_read_at = ? WHERE id = ? AND device_id = ?"
+            " AND status = 'in_transit'",
+            (replied_at, char_read_at, letter_id, device_id),
+        )
+        if cur.rowcount == 0:
+            return None
+        if violation_type:
+            _record_violation(conn, violation_type)
+        reply_id = _insert_reply_letter(conn, device_id, character_id, text)
+    return get_letter(device_id, reply_id)
 
 
 def get_letter(device_id: str, letter_id: int) -> dict | None:
@@ -1800,7 +1837,7 @@ def mark_referral_successful(referred_device_id: str) -> None:
         evaluate_unlocks(row["inviter_device_id"])
 
 
-def evaluate_unlocks(device_id: str) -> list[str]:
+def evaluate_unlocks(device_id: str, grant: bool = True) -> list[str]:
     """Grant unlock rows for newly entitled characters (in UNLOCK_ORDER).
     Entitlement = points unlocks + referral unlocks. M0 only seeds
     P01–P05, so no new rows can be granted yet — the function returns
@@ -1808,6 +1845,10 @@ def evaluate_unlocks(device_id: str) -> list[str]:
     is testable, and grants rows for any that are seeded."""
     entitled_n = points_unlocks(points_balance(device_id)) + referral_unlocks(referral_count(device_id))
     entitled = UNLOCK_ORDER[:entitled_n]
+    if not grant:
+        # Read-only evaluation (anonymous devices): compute
+        # entitlement without writing unlock rows.
+        return entitled
     now = _now_iso()
     granted: list[str] = []
     with connect() as conn:
@@ -1839,14 +1880,17 @@ def unlocked_character_ids(device_id: str) -> list[str]:
 
 # ---- dashboard: AGGREGATES ONLY (privacy red line) ----
 
+def _record_violation(conn, vtype: str, day: str | None = None) -> None:
+    conn.execute(
+        "INSERT INTO violation_stats (date, type, count) VALUES (?, ?, 1)"
+        " ON CONFLICT(date, type) DO UPDATE SET count = count + 1",
+        (day or _today(), vtype),
+    )
+
+
 def record_violation(vtype: str, day: str | None = None) -> None:
-    day = day or _today()
     with connect() as conn:
-        conn.execute(
-            "INSERT INTO violation_stats (date, type, count) VALUES (?, ?, 1)"
-            " ON CONFLICT(date, type) DO UPDATE SET count = count + 1",
-            (day, vtype),
-        )
+        _record_violation(conn, vtype, day)
 
 
 def violation_summary(days: int = 30) -> list[dict]:

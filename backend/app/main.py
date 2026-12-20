@@ -1044,7 +1044,10 @@ def get_unlocks(device_id: str = Depends(get_current_device)):
         "referral_count": refs,
         "points_unlocks": database.points_unlocks(points),
         "referral_unlocks": database.referral_unlocks(refs),
-        "entitled_character_ids": database.evaluate_unlocks(device_id),
+        # Anonymous devices: compute entitlement only, never write
+        # unlock rows from a GET (read-only boundary).
+        "entitled_character_ids": database.evaluate_unlocks(
+            device_id, grant=_is_registered(device_id)),
         "unlocked_character_ids": database.unlocked_character_ids(device_id),
         "thresholds": {"points": [100, 300], "referrals": [1, 10, 30, 40, 50]},
     }

@@ -53,7 +53,12 @@ def build_reply_context(device_id: str, character_id: str) -> str:
         )
 
     persona = database.get_persona(device_id, character_id)
-    summary = persona["summary"] or (
+    # Historical isolation: a summary distilled from crisis content
+    # by an older version must not re-enter LLM context.
+    summary = persona["summary"]
+    if crisis.contains_crisis_content(summary):
+        summary = ""
+    summary = summary or (
         f"我是{char['name']}，我们才刚刚认识，我正在慢慢了解你。"
     )
     traits = persona["traits"]
@@ -79,7 +84,8 @@ def build_reply_context(device_id: str, character_id: str) -> str:
             lines.append(f"- {who}：{lt['text'][:120]}")
         parts.append("最近的信件（节选）：\n" + "\n".join(lines))
 
-    memories = database.list_memories(device_id, character_id)[:20]
+    memories = [m for m in database.list_memories(device_id, character_id)
+                if not crisis.contains_crisis_content(m["text"])][:20]
     if memories:
         lines = []
         for m in memories:
@@ -98,12 +104,16 @@ def build_reply_context(device_id: str, character_id: str) -> str:
 def build_reply_context_dict(device_id: str, character_id: str) -> dict:
     """Structured version of the same context (for tests / debugging)."""
     persona = database.get_persona(device_id, character_id)
-    memories = database.list_memories(device_id, character_id)[:20]
+    memories = [m for m in database.list_memories(device_id, character_id)
+                if not crisis.contains_crisis_content(m["text"])][:20]
+    summary = persona["summary"]
+    if crisis.contains_crisis_content(summary):
+        summary = ""
     return {
         "character_id": character_id,
         "persona": {
             "stage": persona["relationship_stage"],
-            "summary": persona["summary"],
+            "summary": summary,
             "traits": persona["traits"],
             "interaction_count": persona["interaction_count"],
         },

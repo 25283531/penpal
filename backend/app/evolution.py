@@ -198,7 +198,8 @@ def _rule_based_summary(device_id: str, character_id: str) -> str:
     char = database.get_character(character_id) or {}
     persona = database.get_persona(device_id, character_id)
     letters = database.count_user_letters(device_id, character_id)
-    top = database.list_memories(device_id, character_id)
+    top = [m for m in database.list_memories(device_id, character_id)
+           if not crisis.contains_crisis_content(m["text"])]
     text = (
         f"我是{char.get('name', '你的笔友')}，{char.get('occupation', '')}。"
         f"我们已经通过 {letters} 封信认识了，现在是{persona['relationship_stage']}的关系。"
@@ -319,7 +320,8 @@ def run_consolidation(device_id: str, character_id: str, force: bool = False) ->
         insight = False
         if has_events:
             try:
-                memories = database.list_memories(device_id, character_id)[:10]
+                memories = [m for m in database.list_memories(device_id, character_id)
+                            if not crisis.contains_crisis_content(m["text"])][:10]
                 system, user = _consolidation_prompt(events, memories)
                 raw = chat_complete(system, user, max_tokens=800, temperature=0.7)
                 data = _clean_llm_output(raw)

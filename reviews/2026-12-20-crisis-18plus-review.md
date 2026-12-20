@@ -117,3 +117,18 @@
 - 后端全量 pytest：**135 passed**（上轮 122，新增 13），2 warnings（既有弃用警告）。
 - App：check_strings.py 全过；单元测试/编译因无 Java/Android SDK 未跑（见上）。
 - 未合 main、未部署、未真机验证。
+
+## 第三轮（第二家第二轮复核 2 项 P1 + P2 收口）
+
+基点 a6d182c（其后 e5d68da 为 CI 工作流加单元测试步骤；GitHub Actions run 50610233063 已跑通 testDebugUnitTest + assembleDebug，App 编译残余已清）。第一家第二轮复核无 P0/P1，仅 2 个轻微 P2，其中 ErrorMessages 映射一项本轮顺带修（见下）。
+
+- **P1-A 事务原子性**：已修。新增 `database.claim_and_create_reply`：条件领取（status='in_transit'+rowcount）、可选聚合计数（`_record_violation`）、回信插入（`_insert_reply_letter`）在同一连接同一事务内提交，任一步失败整体回滚、原信保持 in_transit 可重试。危机路径（`deliver_crisis_reply`）与普通 LLM 回信路径均改用之；`mark_letter_replied`/`create_reply_letter`/`record_violation` 保留兼容。测试：模拟插入阶段 encrypt 抛错，危机与普通两路均断言原信仍 in_transit、无回信、计数未增，重试成功且只一封回信/只记一次。
+- **P1-B 历史危机记忆隔离**：已修。新增 `crisis.contains_crisis_content`（detect_crisis 或 is_crisis_template 命中）；`build_reply_context` 与 `build_reply_context_dict` 过滤含危机内容的 memories、persona summary 命中则不放入（回退默认句/空）；`run_consolidation` 传给 `_consolidation_prompt` 的现存 memories 同样过滤；`_rule_based_summary` 取 top memory 前也过滤，避免历史危机内容被写回 summary。测试：预置含危机内容的 memory 与 persona summary，断言回信上下文（字符串与 dict 版）及 consolidation prompt 均不含其文本，普通 memory 不受影响。
+- **P2 GET /unlocks 匿名副作用**：已修。`evaluate_unlocks(device_id, grant=...)`，匿名设备 grant=False 只计算 entitled 不写 unlocks 表（与只读边界一致且不改变接口形态）；已注册照常落库。测试：带 100 积分的旧匿名设备 GET /unlocks 返回 entitled 且 unlocks 表零写入。
+- **P2 ErrorMessages 映射**（第一家）：新增 ErrorKey.BIRTH_DATE_INVALID→err_birth_date_invalid、BIRTH_DATE_FUTURE→err_birth_date_future，错误码映射与 DETAIL_RULES（英文 detail 与后端中文 detail）一并补；check_strings.py 全过（ErrorKey 48 项全映射）。
+- **产品边界（本轮不做，明确记录）**：匿名用户无信件输入入口，危机资源展示依赖注册用户发信路径（成功/被拒两路弹窗）；不另设匿名公共求助入口。CRISIS_REGION 是部署地区配置，单部署服务单一地区；跨地区用户所在地识别列为后续产品项。
+
+### 本轮测试
+- 后端全量 pytest：**139 passed**（上轮 135，新增 4），2 warnings（既有弃用警告）。
+- App：check_strings.py 全过；Kotlin 改动经 GitHub Actions 工作流验证（见提交后 CI）。
+- 未合 main、未部署、未真机验证。

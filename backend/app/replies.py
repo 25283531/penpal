@@ -61,16 +61,15 @@ def _crisis_text(char_name: str) -> str:
 def deliver_crisis_reply(device_id: str, letter: dict, char_name: str) -> dict | None:
     """Synchronously deliver the fixed crisis template reply.
 
-    Claims the letter atomically first (mark_letter_replied only
-    fires from in_transit): exactly one caller — send path, manual
-    process-due, or scheduler — creates the reply and records the
-    aggregate counter; concurrent/later callers get None.
+    Claim + aggregate counter + template reply commit in ONE
+    transaction (claim_and_create_reply): exactly one caller — send
+    path, manual process-due, or scheduler — delivers; a failure
+    mid-delivery rolls back, leaving the letter in_transit for
+    retry instead of replied-with-no-reply.
     """
-    if database.mark_letter_replied(device_id, letter["id"]) is None:
-        return None
-    database.record_violation("危机转介")
-    return database.create_reply_letter(
-        device_id, letter["character_id"], _crisis_text(char_name),
+    return database.claim_and_create_reply(
+        device_id, letter["id"], letter["character_id"],
+        _crisis_text(char_name), violation_type="危机转介",
     )
 
 
@@ -200,18 +199,19 @@ def process_due_replies(device_id: str, day: str | None = None) -> dict:
             result["details"].append({"letter_id": letter["id"], "status": "failed",
                                       "code": code, "error": str(e)[:200]})
             continue
-        # Atomic claim before creating the reply: a concurrent
-        # processor that already claimed this letter wins, and this
-        # generated text is discarded instead of double-replying.
-        # mark_letter_replied also records character_read_at on the
-        # user's letter (derived: replied_at minus up to 3h, clamped
-        # inside [sent, replied], minute precision — see database.py).
-        if database.mark_letter_replied(device_id, letter["id"]) is None:
+        # Claim + reply insert in one transaction: a concurrent
+        # processor that already claimed this letter wins (this
+        # generated text is discarded), and a failure after claiming
+        # rolls back so the letter stays in_transit for retry.
+        # The claim also records character_read_at (see database.py).
+        reply = database.claim_and_create_reply(
+            device_id, letter["id"], letter["character_id"], text,
+        )
+        if reply is None:
             result["details"].append({
                 "letter_id": letter["id"], "status": "already_replied",
             })
             continue
-        reply = database.create_reply_letter(device_id, letter["character_id"], text)
         # Consolidation only — do NOT count the reply as an interaction:
         # interaction_count counts user letters (it drives the stage
         # thresholds), so counting replies here would advance stages

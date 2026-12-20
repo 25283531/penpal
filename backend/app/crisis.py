@@ -134,6 +134,18 @@ def crisis_resources(region: str | None = None) -> list[dict[str, str]]:
     return CRISIS_RESOURCES.get(key, _GENERIC_RESOURCES)
 
 
+def contains_crisis_content(text: str | None) -> bool:
+    """True if stored text carries crisis expression or our template.
+
+    Used to keep HISTORICAL crisis content (memories / persona
+    summary distilled by older versions) out of later LLM context
+    and consolidation prompts, same isolation as new crisis letters.
+    """
+    if not text:
+        return False
+    return detect_crisis(text) or is_crisis_template(text)
+
+
 def is_crisis_template(text: str) -> bool:
     """True for our own fixed crisis template reply (AI direction).
 

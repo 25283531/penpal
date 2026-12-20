@@ -284,3 +284,122 @@ def test_anonymous_read_only_permission_matrix():
                     json={"referred_device_id": "crisis-anon-2"},
                     headers=_auth(tok))
     assert r.status_code == 201, r.text
+
+
+# ---------- round 3: transaction atomicity + historical isolation ----------
+
+def test_crisis_reply_rolls_back_on_insert_failure_then_retries():
+    """Claim+count+insert are one transaction: a failure after the
+    claim must leave the letter in_transit and the counter untouched,
+    and a retry delivers exactly one reply, counted once."""
+    from app import replies as replies_mod
+    tok, device_id = _registered("crisis7@example.com")
+    before = _crisis_count()
+    # Queue a crisis letter without the synchronous send-path reply:
+    # insert directly as an old queued letter would exist.
+    letter = database.create_user_letter(
+        device_id, "P01", CRISIS_LETTER, date.today().isoformat(), False)
+    real_encrypt = database.encrypt_text
+    calls = {"n": 0}
+
+    def flaky_encrypt(text):
+        calls["n"] += 1
+        raise RuntimeError("simulated insert failure")
+
+    with patch.object(database, "encrypt_text", side_effect=flaky_encrypt):
+        with pytest.raises(RuntimeError):
+            replies_mod.deliver_crisis_reply(device_id, letter, "林澈")
+    # Rolled back: still in_transit, no reply, counter unchanged.
+    after = database.get_letter(device_id, letter["id"])
+    assert after["status"] == "in_transit"
+    thread = database.list_thread(device_id, "P01")
+    assert [l for l in thread if l["direction"] == "ai"] == []
+    assert _crisis_count() == before
+    # Retry succeeds: one reply, counted once; repeat is a no-op.
+    reply = replies_mod.deliver_crisis_reply(device_id, letter, "林澈")
+    assert reply is not None and "12356" in reply["text"]
+    assert replies_mod.deliver_crisis_reply(device_id, letter, "林澈") is None
+    thread = database.list_thread(device_id, "P01")
+    assert len([l for l in thread if l["direction"] == "ai"]) == 1
+    assert _crisis_count() == before + 1
+
+
+def test_normal_reply_rolls_back_on_insert_failure_then_retries():
+    tok, device_id = _registered("crisis8@example.com")
+    assert _send(tok, SAD_LETTER).status_code == 201
+    fake = "我是林澈，谢谢你愿意把这些写给我。睡不好又压力大，换谁都会累。"
+    with patch("app.replies.generate_reply_text", return_value=fake), \
+            patch.object(database, "encrypt_text",
+                         side_effect=RuntimeError("simulated insert failure")):
+        with pytest.raises(RuntimeError):
+            client.post("/api/v1/letters/process-due",
+                        json={"date": "2999-01-01"}, headers=_auth(tok))
+    # Failure surfaces but the letter must remain retryable.
+    thread = database.list_thread(device_id, "P01")
+    user_letter = [l for l in thread if l["direction"] == "user"][0]
+    assert user_letter["status"] == "in_transit"
+    assert [l for l in thread if l["direction"] == "ai"] == []
+    with patch("app.replies.generate_reply_text", return_value=fake):
+        r = client.post("/api/v1/letters/process-due",
+                        json={"date": "2999-01-01"}, headers=_auth(tok))
+    assert r.status_code == 200 and r.json()["replied"] == 1
+    thread = database.list_thread(device_id, "P01")
+    assert len([l for l in thread if l["direction"] == "ai"]) == 1
+
+
+def test_historical_crisis_memory_and_summary_never_enter_llm():
+    """Memories/summary distilled from crisis content by an older
+    version must be filtered from reply context AND consolidation."""
+    from app.context import build_reply_context_dict
+    tok, device_id = _registered("crisis9@example.com")
+    database.create_memory(device_id, "P01", "note",
+                           "他曾经说想自杀，觉得活着没意思", importance=0.99)
+    database.create_memory(device_id, "P01", "note",
+                           "他喜欢在阳台种薄荷", importance=0.9)
+    database.update_persona(device_id, "P01", {
+        "summary": "我是林澈。他说过想自杀，我很担心他。"})
+    ctx = build_reply_context(device_id, "P01")
+    assert "想自杀" not in ctx and "活着没意思" not in ctx
+    assert "薄荷" in ctx  # ordinary memory unaffected
+    ctxd = build_reply_context_dict(device_id, "P01")
+    assert "想自杀" not in (ctxd["persona"]["summary"] or "")
+    assert all("想自杀" not in m["text"] for m in ctxd["memories"])
+    # Consolidation prompt: seed a normal letter so it runs, capture prompt.
+    assert _send(tok, SAD_LETTER).status_code == 201
+    captured = {}
+
+    def fake_chat(system, user, **kw):
+        captured["user"] = user
+        return '{"memories": [], "persona_summary": ""}'
+
+    with patch("app.evolution.chat_complete", side_effect=fake_chat):
+        out = evolution.run_consolidation(device_id, "P01", force=True)
+    assert out["status"] == "done"
+    assert "想自杀" not in captured["user"]
+    assert "薄荷" in captured["user"]
+
+
+def test_anonymous_unlocks_get_writes_nothing():
+    r = client.post("/api/v1/auth/device", json={"device_id": "crisis-anon-3"})
+    anon = _auth(r.json()["token"])
+    # Legacy anonymous device with accumulated points (100 = 1 unlock).
+    conn = sqlite3.connect(str(settings.DB_PATH))
+    try:
+        conn.execute(
+            "INSERT INTO point_events (device_id, kind, points, ref_id, date,"
+            " created_at) VALUES ('crisis-anon-3', 'write', 100, 'legacy',"
+            " date('now'), datetime('now'))")
+        conn.commit()
+    finally:
+        conn.close()
+    r = client.get("/api/v1/unlocks", headers=anon)
+    assert r.status_code == 200, r.text
+    assert r.json()["entitled_character_ids"]  # computed, not granted
+    conn = sqlite3.connect(str(settings.DB_PATH))
+    try:
+        n = conn.execute(
+            "SELECT COUNT(*) FROM unlocks WHERE device_id = 'crisis-anon-3'"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert n == 0
