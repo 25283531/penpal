@@ -114,21 +114,24 @@ def detect_crisis(text: str) -> bool:
     return any(p in clean for p in _CRISIS_PHRASES_EN)
 
 
+# Generic fallback for regions without a verified resource list:
+# no specific numbers (never show another region's hotlines), and
+# no error either -- a configuration gap must not surface to the
+# user as an irrelevant error message in the app.
+_GENERIC_RESOURCES = [
+    {"name": "当地心理援助热线", "number": "以当地公布的号码为准",
+     "note": "如有立即危险，请先拨当地紧急电话"},
+]
+
+
 def crisis_resources(region: str | None = None) -> list[dict[str, str]]:
     """Resource list for the deployment region (default from env).
 
-    Unknown region raises instead of silently falling back to CN:
-    showing another country's hotlines to a person in crisis is
-    worse than a loud configuration error at deploy time. Deployment
-    MUST set CRISIS_REGION explicitly to a supported region.
+    Unknown/unconfigured region returns the generic fallback above
+    instead of another region's numbers or an error.
     """
     key = (region or settings.CRISIS_REGION or "CN").upper()
-    if key not in CRISIS_RESOURCES:
-        raise ValueError(
-            f"unknown CRISIS_REGION {key!r}; supported: "
-            + ", ".join(sorted(CRISIS_RESOURCES))
-        )
-    return CRISIS_RESOURCES[key]
+    return CRISIS_RESOURCES.get(key, _GENERIC_RESOURCES)
 
 
 def is_crisis_template(text: str) -> bool:
@@ -137,7 +140,9 @@ def is_crisis_template(text: str) -> bool:
     Used to keep the template itself out of later LLM context /
     memory consolidation, same as the user's crisis letter.
     """
-    return "全国统一心理援助热线" in text or "Suicide and Crisis Lifeline" in text
+    return ("全国统一心理援助热线" in text
+            or "Suicide and Crisis Lifeline" in text
+            or "当地心理援助热线" in text)
 
 
 def crisis_reply_text(character_name: str, region: str | None = None) -> str:

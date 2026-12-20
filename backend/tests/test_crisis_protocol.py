@@ -250,9 +250,14 @@ def test_crisis_reply_idempotent_under_repeat_processing():
     assert database.mark_letter_replied(device_id, user_letter["id"]) is None
 
 
-def test_unknown_crisis_region_raises():
-    with pytest.raises(ValueError):
-        crisis.crisis_resources("XX")
+def test_unknown_crisis_region_generic_fallback():
+    # Unconfigured region: no error surfaced to the user, and never
+    # another region's numbers -- generic local guidance only.
+    generic = crisis.crisis_resources("XX")
+    assert generic and "当地" in generic[0]["name"]
+    text = crisis.crisis_reply_text("林澈", region="XX")
+    assert "12356" not in text and "988" not in text
+    assert crisis.is_crisis_template(text)
     assert crisis.crisis_resources("CN")[0]["number"] == "12356"
     assert "服务时间以当地公布为准" in crisis.crisis_reply_text("林澈")
     assert "当地紧急电话" in crisis.crisis_reply_text("林澈")

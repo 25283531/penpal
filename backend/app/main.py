@@ -72,9 +72,6 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    # Fail loud at startup on an unsupported CRISIS_REGION instead of
-    # silently showing another region's hotlines (see crisis.py).
-    crisis.crisis_resources()
     database.init_db()
     # Reply scheduler (Bug 1 fix): in-process daemon thread, first pass
     # immediately (clears the backlog of already-due letters), then
