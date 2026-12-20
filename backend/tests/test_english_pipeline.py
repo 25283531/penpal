@@ -555,3 +555,32 @@ def test_english_length_limit_explicit():
     assert ok
     ok, problems = validate_reply("I " + "word " * 1600, language="en")
     assert not ok and any("at most 6000" in p for p in problems)
+
+
+def test_context_build_does_not_count_recall():
+    """Recall is registered exactly once, by replies.py after the
+    reply is generated (with cited_ids). Building the context must
+    not touch recall_count / last_recalled_at / importance, or every
+    reply double-counts."""
+    from app.context import build_reply_context_with_memories
+
+    device_id = "mem-recall-once-device"
+    m = database.create_memory(
+        device_id, "US01", "note",
+        "moved to a new city for work and misses old friends",
+        importance=0.6)
+    _ctx, injected = build_reply_context_with_memories(
+        device_id, "US01",
+        query_text="I moved to a new city for work and miss my friends")
+    assert m["id"] in [x["id"] for x in injected]
+    after_build = database.list_memories(device_id, "US01")[0]
+    assert after_build["recall_count"] == 0
+    assert after_build["last_recalled_at"] is None
+    assert after_build["importance"] == 0.6
+    # The single post-reply registration counts once; cited gains
+    # importance.
+    evolution.register_recall(
+        device_id, "US01", [m["id"]], cited_ids=[m["id"]])
+    after_reply = database.list_memories(device_id, "US01")[0]
+    assert after_reply["recall_count"] == 1
+    assert after_reply["importance"] > 0.6

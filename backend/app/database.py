@@ -1376,11 +1376,7 @@ def list_subscriptions(device_id: str) -> list[dict]:
     return [_subscription_row(r) for r in rows]
 
 
-def update_subscription(subscription_id: int, **fields) -> dict | None:
-    """Partial update from a store notification (RTDN / Apple Server
-    Notifications). Only status / expires_at / auto_renew /
-    product_id / tier and the Apple notification idempotency fields
-    may change; identity fields never do."""
+def _validate_subscription_update(fields: dict) -> None:
     allowed = {"status", "expires_at", "auto_renew", "product_id", "tier",
                "last_notification_uuid", "last_notification_signed_date"}
     unknown = set(fields) - allowed
@@ -1390,6 +1386,14 @@ def update_subscription(subscription_id: int, **fields) -> dict | None:
         raise ValueError(f"unknown subscription status: {fields['status']}")
     if "tier" in fields and fields["tier"] not in SUBSCRIPTION_TIERS:
         raise ValueError(f"unknown tier: {fields['tier']}")
+
+
+def update_subscription(subscription_id: int, **fields) -> dict | None:
+    """Partial update from a store notification (RTDN / Apple Server
+    Notifications). Only status / expires_at / auto_renew /
+    product_id / tier and the Apple notification idempotency fields
+    may change; identity fields never do."""
+    _validate_subscription_update(fields)
     if not fields:
         with connect() as conn:
             row = conn.execute(
@@ -1410,6 +1414,75 @@ def update_subscription(subscription_id: int, **fields) -> dict | None:
             f"UPDATE subscriptions SET {', '.join(sets)} WHERE id = ?",
             values,
         )
+        row = conn.execute(
+            "SELECT * FROM subscriptions WHERE id = ?", (subscription_id,),
+        ).fetchone()
+    return _subscription_row(row)
+
+
+def update_subscription_if_newer_notification(
+    subscription_id: int, signed_date: int, **fields,
+) -> dict | None:
+    """Atomic compare-and-set apply of an Apple Server Notification.
+
+    The ordering check lives in the UPDATE's WHERE clause, not in a
+    Python read-then-judge: the row is updated only when no
+    notification has been applied yet or this one's signedDate is
+    STRICTLY greater than the last applied signedDate. An equal
+    signedDate (same UUID redelivery, or a different UUID signed in
+    the same millisecond) never applies — first writer wins, the
+    rest are stale/duplicate. Two concurrent notifications therefore
+    cannot interleave read/check/write: whichever UPDATE lands second
+    re-evaluates the WHERE against the winner's signedDate, so an
+    older EXPIRED can never overwrite a newer DID_RENEW.
+
+    fields must carry last_notification_uuid and
+    last_notification_signed_date == signed_date, so the UUID record
+    and the state change commit in the same statement/transaction.
+
+    expires_at monotonic guard, also in SQL (the Python-side check it
+    replaces read a possibly-stale row): expires_at never moves
+    backwards, except refunded/revoked which legitimately end
+    entitlement now. expires_at values are UTC ISO-8601 strings, so
+    lexicographic comparison is chronological.
+
+    Returns the updated row, or None when no row matched (stale or
+    duplicate — caller must not change state/entitlement)."""
+    _validate_subscription_update(fields)
+    if fields.get("last_notification_signed_date") != signed_date:
+        raise ValueError(
+            "last_notification_signed_date must equal signed_date")
+    if not fields.get("last_notification_uuid"):
+        raise ValueError("last_notification_uuid is required")
+    sets = []
+    values = []
+    for key, value in fields.items():
+        if key == "expires_at":
+            sets.append(
+                "expires_at = CASE"
+                " WHEN ? IN ('refunded', 'revoked') THEN ?"
+                " WHEN expires_at IS NULL THEN ?"
+                " WHEN ? >= expires_at THEN ?"
+                " ELSE expires_at END")
+            values.extend([fields.get("status"), value, value,
+                           value, value])
+        else:
+            sets.append(f"{key} = ?")
+            values.append(
+                (1 if value else 0) if key == "auto_renew" else value)
+    sets.append("updated_at = ?")
+    values.append(_now_iso())
+    values.extend([subscription_id, signed_date])
+    with connect() as conn:
+        cur = conn.execute(
+            f"UPDATE subscriptions SET {', '.join(sets)}"
+            " WHERE id = ?"
+            " AND (last_notification_signed_date IS NULL"
+            "      OR last_notification_signed_date < ?)",
+            values,
+        )
+        if cur.rowcount == 0:
+            return None
         row = conn.execute(
             "SELECT * FROM subscriptions WHERE id = ?", (subscription_id,),
         ).fetchone()

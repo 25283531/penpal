@@ -10,11 +10,12 @@ they used to be duplicated here, wasting ~30% of input tokens and
 diluting the interaction constraint.
 
 Memory selection is keyword-overlap based (no embeddings / vector
-DB): English word tokens, Chinese character bigrams. Injection
-registers a recall touch but does NOT raise importance; only
-memories the generated reply actually cites gain importance (see
-database.touch_memories and replies.py), which stops the old
-saturation where the same top-20 all pinned at 1.0.
+DB): English word tokens, Chinese character bigrams. Building the
+context registers nothing: replies.py registers the recall exactly
+once after the reply is generated, and only memories the reply
+actually cites gain importance (see database.touch_memories and
+replies.py), which stops the old saturation where the same top-20
+all pinned at 1.0.
 
 Labels follow the incoming letter's language so an English reply is
 not steered by a wall of Chinese scaffolding.
@@ -23,7 +24,7 @@ import math
 import re
 from datetime import date
 
-from . import crisis, database, evolution
+from . import crisis, database
 from .lang import EN, detect_language
 
 MEMORY_INJECT_LIMIT = 12
@@ -274,10 +275,11 @@ def build_reply_context_with_memories(
                       if english else
                       "关于这位笔友的记忆（对方自述，未核实；自然引用，不要逐条复述）：\n")
             parts.append(header + "\n".join(lines))
-            # Injection touch only — no importance change until the
-            # reply is generated and citations are known.
-            evolution.register_recall(
-                device_id, character_id, [m["id"] for m in memories])
+            # No recall registration here: replies.py registers the
+            # recall exactly once after the reply is generated, with
+            # cited_ids so only cited memories gain importance.
+            # Registering at injection too double-counted recall_count
+            # (and touched last_recalled_at) for every reply.
 
     insights = [m for m in memories if m["kind"] == "insight"]
     if insights:

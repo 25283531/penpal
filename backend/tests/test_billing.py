@@ -1122,3 +1122,145 @@ def test_apple_notification_idempotent_and_ordered(monkeypatch):
     assert sub["last_notification_uuid"] == \
         "00000000-0000-0000-0000-0000000000b3"
     assert sub["last_notification_signed_date"] == now_ms + 3000
+
+
+def test_apple_notification_same_signed_date_different_uuid_is_stale(
+        monkeypatch):
+    """Strictly-greater policy: an equal signedDate never applies,
+    even under a different UUID (first writer wins)."""
+    tok, device_id, leaf, inter, leaf_key = _seed_apple_sub(
+        monkeypatch, "billing-sec-a5@example.com", "1000000000000015")
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    signed = _apple_notification_payload(
+        _apple_txn(original_id="1000000000000015", expires=_future(60)),
+        leaf, inter, leaf_key, notification_type="DID_RENEW",
+        uuid="00000000-0000-0000-0000-0000000000c1",
+        signed_date=now_ms + 2000)
+    r = _post_apple_notification(signed)
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "active"
+    # Same signedDate, different UUID, opposite outcome: stale.
+    signed_equal = _apple_notification_payload(
+        _apple_txn(original_id="1000000000000015", expires=_future(-1)),
+        leaf, inter, leaf_key, notification_type="EXPIRED",
+        uuid="00000000-0000-0000-0000-0000000000c2",
+        signed_date=now_ms + 2000)
+    r = _post_apple_notification(signed_equal)
+    assert r.status_code == 200, r.text
+    assert r.json()["ignored"] == "stale_notification"
+    ent = _entitlement(tok)
+    assert ent["status"] == "active"
+    assert ent["tier"] == "premium"
+    sub = database.list_subscriptions(device_id)[0]
+    assert sub["last_notification_uuid"] == \
+        "00000000-0000-0000-0000-0000000000c1"
+    assert sub["last_notification_signed_date"] == now_ms + 2000
+
+
+def test_apple_notification_cas_semantics(monkeypatch):
+    """Direct CAS contract: newer applies, older/equal return None
+    and change nothing; expires_at never moves backwards except on
+    refund."""
+    _tok, device_id, _leaf, _inter, _key = _seed_apple_sub(
+        monkeypatch, "billing-sec-a6@example.com", "1000000000000016")
+    sub = database.list_subscriptions(device_id)[0]
+    far = _future(400).isoformat()  # beyond the seeded +365d expiry
+    near = _future(10).isoformat()
+    past = _future(-1).isoformat()
+
+    def cas(signed_date, uuid, status, expires_at):
+        return database.update_subscription_if_newer_notification(
+            sub["id"], signed_date, status=status,
+            expires_at=expires_at, auto_renew=status == "active",
+            product_id=sub["product_id"], tier=sub["tier"],
+            last_notification_uuid=uuid,
+            last_notification_signed_date=signed_date)
+
+    # Newer DID_RENEW (signedDate=200) applies first.
+    updated = cas(200, "uuid-renew", "active", far)
+    assert updated["status"] == "active"
+    assert updated["expires_at"] == far
+    # Older EXPIRED (signedDate=100) must not roll it back.
+    assert cas(100, "uuid-expired-old", "expired", past) is None
+    # Equal signedDate, different UUID: stale, first writer wins.
+    assert cas(200, "uuid-expired-equal", "expired", past) is None
+    row = database.list_subscriptions(device_id)[0]
+    assert row["status"] == "active"
+    assert row["expires_at"] == far
+    assert row["last_notification_uuid"] == "uuid-renew"
+    assert row["last_notification_signed_date"] == 200
+    # Newer signedDate but earlier expires_at: status applies,
+    # expiry is monotonic and stays at the later date.
+    updated = cas(300, "uuid-renew-2", "active", near)
+    assert updated["status"] == "active"
+    assert updated["expires_at"] == far
+    # Refund is exempt from the monotonic guard.
+    updated = cas(400, "uuid-refund", "refunded", past)
+    assert updated["status"] == "refunded"
+    assert updated["expires_at"] == past
+
+
+def test_apple_notifications_concurrent_newer_wins(monkeypatch):
+    """Two notifications in flight at once (Barrier-synchronised
+    threads calling the handler entry): a DID_RENEW signed at T+2000
+    and an EXPIRED signed at T+1000. Whichever lands first, the final
+    state must be the renewal — the older EXPIRED can never
+    overwrite it. A concurrent exact redelivery likewise applies
+    exactly once."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    for round_no in range(3):
+        original_id = f"100000000000010{round_no}"
+        tok, device_id, leaf, inter, leaf_key = _seed_apple_sub(
+            monkeypatch, f"billing-sec-a7-{round_no}@example.com",
+            original_id)
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        renew_uuid = f"00000000-0000-0000-0000-0000000000d{round_no}"
+        signed_renew = _apple_notification_payload(
+            _apple_txn(original_id=original_id, expires=_future(60)),
+            leaf, inter, leaf_key, notification_type="DID_RENEW",
+            uuid=renew_uuid, signed_date=now_ms + 2000)
+        signed_expired = _apple_notification_payload(
+            _apple_txn(original_id=original_id, expires=_future(-1)),
+            leaf, inter, leaf_key, notification_type="EXPIRED",
+            uuid=f"00000000-0000-0000-0000-0000000000e{round_no}",
+            signed_date=now_ms + 1000)
+        barrier = threading.Barrier(2)
+
+        def deliver(signed):
+            barrier.wait(timeout=10)
+            return billing.apple_notifications(
+                billing.AppleNotificationIn(signedPayload=signed))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(
+                deliver, [signed_renew, signed_expired]))
+        # Renewal always applies; expiry either landed first (then
+        # was overwritten) or was rejected as stale.
+        assert results[0] == {"ok": True, "status": "active"}, results
+        assert results[1] in (
+            {"ok": True, "status": "expired"},
+            {"ok": True, "ignored": "stale_notification"},
+        ), results
+        ent = _entitlement(tok)
+        assert ent["status"] == "active"
+        assert ent["tier"] == "premium"
+        sub = database.list_subscriptions(device_id)[0]
+        assert sub["last_notification_uuid"] == renew_uuid
+        assert sub["last_notification_signed_date"] == now_ms + 2000
+
+        # Concurrent exact redelivery of a newer notification:
+        # exactly one applies, the other is the duplicate.
+        signed_newer = _apple_notification_payload(
+            _apple_txn(original_id=original_id, expires=_future(90)),
+            leaf, inter, leaf_key, notification_type="DID_RENEW",
+            uuid=f"00000000-0000-0000-0000-0000000000f{round_no}",
+            signed_date=now_ms + 3000)
+        barrier = threading.Barrier(2)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(
+                deliver, [signed_newer, signed_newer]))
+        assert sorted(
+            r.get("status") or r.get("ignored") for r in results
+        ) == ["active", "duplicate_notification"], results

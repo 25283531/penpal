@@ -208,9 +208,18 @@ def _apply_subscription(device_id: str, **fields) -> dict:
     return entitlement(device_id)
 
 
-def _apply_notification_update(sub: dict, **fields) -> dict:
-    updated = database.update_subscription(sub["id"], **fields)
-    _sync_plan_cache(sub["device_id"])
+def _apply_notification_update(
+    sub: dict, signed_date: int, **fields,
+) -> dict | None:
+    """Apply via the database CAS (see
+    database.update_subscription_if_newer_notification). Returns
+    None when the notification lost the ordering race (stale or
+    duplicate) — then nothing changed, so the plan cache is left
+    alone too."""
+    updated = database.update_subscription_if_newer_notification(
+        sub["id"], signed_date, **fields)
+    if updated is not None:
+        _sync_plan_cache(sub["device_id"])
     return updated
 
 
@@ -1168,13 +1177,18 @@ def apple_notifications(body: AppleNotificationIn):
     BILLING_ENVIRONMENT; missing/empty never passes.
 
     Idempotency/ordering: each applied notification records its
-    notificationUUID + signedDate on the subscription row. A
-    redelivery of the same UUID is acknowledged without
-    re-applying, and a notification whose signedDate is older than
-    the last applied one is stale — an out-of-order EXPIRED can
-    never overwrite a newer DID_RENEW. Unknown original
-    transaction ids are acknowledged (the client's verify call
-    creates the row and binds the device)."""
+    notificationUUID + signedDate on the subscription row, in the
+    same UPDATE as the state change. Ordering is enforced by an
+    atomic database compare-and-set (signedDate must be strictly
+    greater than the last applied one), not by the read below — the
+    read is only a fast path for the common duplicate/stale answer.
+    An equal signedDate never applies: same UUID = duplicate, a
+    different UUID signed in the same millisecond = stale (first
+    writer wins). An out-of-order EXPIRED can therefore never
+    overwrite a newer DID_RENEW, even when both are in flight
+    concurrently. Unknown original transaction ids are acknowledged
+    (the client's verify call creates the row and binds the
+    device)."""
     bundle_id = _require_apple_bundle_id()
     payload = _verify_apple_jws(body.signedPayload)
     notification_type = payload.get("notificationType") or ""
@@ -1219,12 +1233,15 @@ def apple_notifications(body: AppleNotificationIn):
     if sub is None:
         logger.info("Apple notification for unknown transaction; ignoring")
         return {"ok": True, "ignored": "unknown_transaction"}
+    # Fast path only: this read may already be stale under
+    # concurrency. The authoritative check is the CAS in
+    # _apply_notification_update; losing it is handled below.
     if sub.get("last_notification_uuid") == str(notification_uuid):
         return {"ok": True, "ignored": "duplicate_notification"}
     last_signed_date = sub.get("last_notification_signed_date")
-    if last_signed_date is not None and signed_date < last_signed_date:
+    if last_signed_date is not None and signed_date <= last_signed_date:
         logger.info(
-            "Apple notification %s is stale (signedDate %s < %s); "
+            "Apple notification %s is stale (signedDate %s <= %s); "
             "ignoring", notification_type, signed_date, last_signed_date,
         )
         return {"ok": True, "ignored": "stale_notification"}
@@ -1244,17 +1261,12 @@ def apple_notifications(body: AppleNotificationIn):
         fields["auto_renew"] = auto_renew
     if status == "refunded" and not transaction.get("revocationDate"):
         fields["expires_at"] = datetime.now(timezone.utc).isoformat()
-    # Monotonic expiry guard: a late-arriving older event (different
-    # UUID, signedDate not older) must not move expires_at backwards
-    # and cut off a renewed subscription. Refunds/revocations are
-    # exempt — they legitimately end entitlement now.
-    if status not in ("refunded", "revoked"):
-        new_exp = _parse_dt(fields.get("expires_at"))
-        old_exp = _parse_dt(sub.get("expires_at"))
-        if new_exp is not None and old_exp is not None and new_exp < old_exp:
-            fields["expires_at"] = sub["expires_at"]
-    _apply_notification_update(
+    # Atomic CAS apply. The expires_at monotonic guard (never move
+    # expiry backwards and cut off a renewed subscription; refunds
+    # exempt) is inside the same UPDATE — see database.py.
+    updated = _apply_notification_update(
         sub,
+        int(signed_date),
         status=fields["status"],
         expires_at=fields["expires_at"],
         auto_renew=fields["auto_renew"],
@@ -1263,6 +1275,21 @@ def apple_notifications(body: AppleNotificationIn):
         last_notification_uuid=str(notification_uuid),
         last_notification_signed_date=int(signed_date),
     )
+    if updated is None:
+        # Lost the ordering race: a concurrent notification with a
+        # newer (or equal) signedDate landed first. State and
+        # entitlement are untouched; classify for the response.
+        current = database.get_subscription_by_original_transaction_id(
+            "apple", str(original_id))
+        if current and current.get("last_notification_uuid") == \
+                str(notification_uuid):
+            return {"ok": True, "ignored": "duplicate_notification"}
+        logger.info(
+            "Apple notification %s lost ordering race "
+            "(signedDate %s); ignoring",
+            notification_type, signed_date,
+        )
+        return {"ok": True, "ignored": "stale_notification"}
     return {"ok": True, "status": status}
 
 
