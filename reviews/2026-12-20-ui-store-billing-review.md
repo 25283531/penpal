@@ -41,8 +41,8 @@ Apple：POST /billing/apple/verify（App Store Server API 或客户端 JWS 全�
 
 ## 测试证据
 
-- 后端全量 pytest **208 passed**（新增 test_billing 21：验单开通+ack、token 哈希、过期降级、未配置 503 三路、跨设备 409、无直接改计划路径、RTDN 取消/退款/过期/密钥/回查、grace/on_hold、合并迁移、Apple 验单/通知真实验签/坏签名 401/无根证书 503、鉴权 401；商店 HTTP 全 mock，零真实调用）
-- check_strings ALL CHECKS PASSED（zh/en 各 274 keys，新增订阅 33 key）
+- 后端全量 pytest **221 passed**（含人物集更换后）（新增 test_billing 21：验单开通+ack、token 哈希、过期降级、未配置 503 三路、跨设备 409、无直接改计划路径、RTDN 取消/退款/过期/密钥/回查、grace/on_hold、合并迁移、Apple 验单/通知真实验签/坏签名 401/无根证书 503、鉴权 401；商店 HTTP 全 mock，零真实调用）
+- check_strings ALL CHECKS PASSED（zh/en 各 276 keys，新增订阅 33 key）
 - App 本地 Gradle 被沙箱拦截，替代验编：kotlinc 对真实 billing 7.1.1 AAR 编译通过、全 36 个 Kotlin 源类型检查 0 错误、aapt2 资源 link 通过；以 CI 单元测试+APK 为准（见分支 Actions）
 - admin JS node --check 通过；新端点临时环境验证：未登录 401、无表空聚合、聚合数字与隐私（无 device_id/密钥回显）正确
 
