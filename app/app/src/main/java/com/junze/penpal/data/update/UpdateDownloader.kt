@@ -1,7 +1,7 @@
 package com.junze.penpal.data.update
 
 import android.content.Context
-import com.junze.penpal.data.api.CertificatePins
+import com.junze.penpal.data.api.HttpClients
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -87,7 +87,7 @@ class UpdateDownloader(
         const val APK_FILE_NAME = "penpal-update.apk"
         private const val BUFFER_SIZE = 8192
 
-        private fun defaultClient(): OkHttpClient = CertificatePins.pinnedClientBuilder()
+        private fun defaultClient(): OkHttpClient = HttpClients.sharedClientBuilder()
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
             .build()

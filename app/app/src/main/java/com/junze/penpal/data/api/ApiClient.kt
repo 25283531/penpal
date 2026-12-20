@@ -35,9 +35,9 @@ class ApiClient {
         val logging = HttpLoggingInterceptor().apply {
             level = HttpLoggingInterceptor.Level.BASIC
         }
-        // Pinned to the server's roots (see CertificatePins): the leaf
-        // rotates weekly, the roots do not.
-        val client = CertificatePins.pinnedClientBuilder()
+        // Shared TLS posture (see HttpClients): system CA trust,
+        // no pinning behind the Cloudflare Tunnel edge.
+        val client = HttpClients.sharedClientBuilder()
             .addInterceptor(logging)
             .build()
         return Retrofit.Builder()
