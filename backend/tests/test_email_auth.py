@@ -151,8 +151,8 @@ def test_register_login_happy_path():
     })
     assert r.status_code == 400
 
-    # old anonymous device login still works
-    r = client.post("/api/v1/auth/device", json={"device_id": "m1-legacy-device", "age": 30})
+    # anonymous read-only device auth still works (no age claimed)
+    r = client.post("/api/v1/auth/device", json={"device_id": "m1-legacy-device"})
     assert r.status_code == 200
     tok = r.json()["token"]
     r = client.post("/api/v1/auth/login", headers=_auth(tok))

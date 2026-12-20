@@ -74,7 +74,7 @@ def _wrong_key() -> str:
 
 def test_privacy_text_covers_audit_points():
     text = email_auth.PRIVACY_TEXT
-    assert email_auth.PRIVACY_UPDATED_AT == "2026-11-22"
+    assert email_auth.PRIVACY_UPDATED_AT == "2026-12-20"
     assert len(text) <= 600, f"privacy text too long: {len(text)} chars"
     # purpose of collecting letter content
     assert "慢信服务" in text
@@ -96,6 +96,8 @@ def test_privacy_text_covers_audit_points():
     assert "出生日期加密保存，不会在任何界面原样展示" in text
     assert "虚假年龄" in text and "承担法律责任" in text
     assert "AI 生成" in text and "2000" in text
+    # crisis protocol disclosure
+    assert "危机处理" in text and "12356" in text and "110/120" in text
     # App offline fallback text is the same text as the backend
     app_path = (
         Path(__file__).resolve().parent.parent.parent

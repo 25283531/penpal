@@ -1,26 +1,19 @@
-"""Anonymous device auth has no age gate; the 18+ gate lives only on
-email registration.
+"""Anonymous browsing needs no age; claiming an age is gated 18+.
 
-Run with: /tmp/penpal-venv/bin/python -m pytest backend/tests/ -q
-
-Regression for the fresh-device first-launch failure: the app only
-sends a deviceId to POST /api/v1/auth/device, and the old code
-refused that with 400 age_required, so a brand-new install could
-not get a token at all and the characters page loaded nothing.
-
-Covers:
+Merged semantics (2026-12-20, crisis/18+ branch + main H1-H4):
 - a brand-new anonymous device (no age, no birth_date) gets 200
-  with age NULL / minor_mode off / is_adult NULL, and can then
-  browse the character list;
-- anonymous auth NEVER returns an age error code, whatever age or
-  birth date a (legacy) client sends — missing, 13, 16, under-18
-  birth date, malformed or future birth date;
-- re-authenticating an existing device without age still works
-  (old accounts are never re-gated);
-- [RED LINE] email registration REFUSES the legacy age-only path
-  (H3): an `age` number alone never registers — birth_date is
-  required (400 birth_date_required) — and still refuses under-18s
-  by birth date (400 age_under_18).
+  with age NULL / minor_mode protective-on / is_adult NULL, and
+  can browse the character list read-only (first launch must
+  never fail);
+- a NEW device claiming an age must prove 18+ via birth_date:
+  age-only payloads are refused (400 birth_date_required) and
+  under-18 / malformed / future birth dates are refused with
+  their stable codes — the legacy age-only registration path is
+  closed;
+- re-authenticating an existing unbound device without age
+  still works (old devices are never re-gated);
+- [RED LINE] email registration REFUSES the legacy age-only
+  path (H3) and under-18s by birth date.
 """
 import os
 import tempfile
@@ -39,10 +32,6 @@ from app.main import app  # noqa: E402
 
 database.init_db()  # TestClient without a context manager skips lifespan
 client = TestClient(app)
-
-# Age-class codes that anonymous auth must never return.
-AGE_CODES = {"age_required", "age_invalid", "underage_refused", "age_under_18",
-             "invalid_birth_date", "birth_date_in_future", "birth_date_required"}
 
 
 def _years_ago_iso(n: int, days_offset: int = 0) -> str:
@@ -64,44 +53,43 @@ def test_fresh_anonymous_device_gets_token_without_age():
     body = r.json()
     assert body["token"]
     assert body["age"] is None
-    assert body["minor_mode"] is False
+    # Protective default until 18+ is proven.
+    assert body["minor_mode"] is True
     assert body["is_adult"] is None
-    # Stored row really has NULL age (devices.age is nullable).
     assert database.get_device("anon-fresh-001")["age"] is None
-    # ... and the fresh install can immediately browse characters.
     chars = client.get("/api/v1/characters", headers=_auth(body["token"]))
     assert chars.status_code == 200, chars.text
     assert len(chars.json()) >= 1
 
 
-def test_anonymous_auth_never_returns_age_error_code():
-    bodies = [
-        {"device_id": "anon-nogate-missing"},
-        {"device_id": "anon-nogate-13", "age": 13},
-        {"device_id": "anon-nogate-16", "age": 16},
-        {"device_id": "anon-nogate-30", "age": 30},
-        {"device_id": "anon-nogate-u18", "birth_date": _years_ago_iso(17)},
-        {"device_id": "anon-nogate-u10", "birth_date": _years_ago_iso(10)},
-        {"device_id": "anon-nogate-badbd", "birth_date": "2008/11/22"},
-        {"device_id": "anon-nogate-futurebd",
-         "birth_date": (date.today() + timedelta(days=1)).isoformat()},
-    ]
-    for body in bodies:
-        r = client.post("/api/v1/auth/device", json=body)
-        assert r.status_code == 200, f"{body}: {r.text}"
-        assert r.json().get("code") not in AGE_CODES
-    # Under-18 values are stored (minor mode on), not refused.
-    assert database.get_device("anon-nogate-13")["minor_mode"] == 1
-    assert database.get_device("anon-nogate-u18")["minor_mode"] == 1
-    assert database.get_device("anon-nogate-u18")["age"] == 17
-    # Unusable birth dates are ignored, never stored.
-    assert database.get_device("anon-nogate-badbd")["age"] is None
-    assert database.get_device("anon-nogate-futurebd")["age"] is None
+def test_age_claim_on_new_device_is_gated():
+    # Age-only payloads: refused whatever the declared age.
+    for device_id, age in (("anon-gate-13", 13), ("anon-gate-16", 16),
+                           ("anon-gate-30", 30)):
+        r = client.post("/api/v1/auth/device",
+                        json={"device_id": device_id, "age": age})
+        assert r.status_code == 400, r.text
+        assert r.json()["code"] == "birth_date_required"
+        assert database.get_device(device_id) is None
+    # Under-18 birth date: refused, nothing stored.
+    r = client.post("/api/v1/auth/device", json={
+        "device_id": "anon-gate-u18", "birth_date": _years_ago_iso(17)})
+    assert r.status_code == 400 and r.json()["code"] == "age_under_18"
+    assert database.get_device("anon-gate-u18") is None
+    # Malformed / future birth dates: stable codes, nothing stored.
+    r = client.post("/api/v1/auth/device", json={
+        "device_id": "anon-gate-badbd", "birth_date": "2008/11/22"})
+    assert r.status_code == 400 and r.json()["code"] == "invalid_birth_date"
+    r = client.post("/api/v1/auth/device", json={
+        "device_id": "anon-gate-futurebd",
+        "birth_date": (date.today() + timedelta(days=1)).isoformat()})
+    assert r.status_code == 400
+    assert r.json()["code"] == "birth_date_in_future"
 
 
 def test_existing_device_reauth_without_age_still_works():
-    r = client.post("/api/v1/auth/device",
-                    json={"device_id": "anon-reauth-001", "age": 30})
+    r = client.post("/api/v1/auth/device", json={
+        "device_id": "anon-reauth-001", "birth_date": _years_ago_iso(30)})
     assert r.status_code == 200, r.text
     r = client.post("/api/v1/auth/device", json={"device_id": "anon-reauth-001"})
     assert r.status_code == 200, r.text

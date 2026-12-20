@@ -23,7 +23,7 @@ SQLite + rule-based decay + at most one LLM call per pair per day.
 import json
 from datetime import date, datetime, timedelta, timezone
 
-from . import database
+from . import crisis, database
 from .content_filter import BANNED_WORDS
 from .llm import LLMError, LLMNotConfigured, chat_complete
 
@@ -198,7 +198,8 @@ def _rule_based_summary(device_id: str, character_id: str) -> str:
     char = database.get_character(character_id) or {}
     persona = database.get_persona(device_id, character_id)
     letters = database.count_user_letters(device_id, character_id)
-    top = database.list_memories(device_id, character_id)
+    top = [m for m in database.list_memories(device_id, character_id)
+           if not crisis.contains_crisis_content(m["text"])]
     text = (
         f"我是{char.get('name', '你的笔友')}，{char.get('occupation', '')}。"
         f"我们已经通过 {letters} 封信认识了，现在是{persona['relationship_stage']}的关系。"
@@ -235,7 +236,11 @@ def _apply_llm_consolidation(device_id: str, character_id: str, data: dict) -> d
         if not isinstance(item, dict):
             continue
         text = str(item.get("text") or "").strip()
-        if not text or len(text) > 200 or _banned(text):
+        if (not text or len(text) > 200 or _banned(text)
+                or crisis.contains_crisis_content(text)):
+            # Output-side guard: never persist crisis content the
+            # model generated on its own (defense in depth; input
+            # filtering already keeps crisis letters out).
             continue
         kind = str(item.get("kind") or "note")
         if kind not in database.MEMORY_KINDS:
@@ -262,7 +267,8 @@ def _apply_llm_consolidation(device_id: str, character_id: str, data: dict) -> d
         added += 1
     persona_updated = False
     summary = str(data.get("persona_summary") or "").strip()
-    if summary and len(summary) <= 200 and not _banned(summary):
+    if (summary and len(summary) <= 200 and not _banned(summary)
+            and not crisis.contains_crisis_content(summary)):
         database.update_persona(device_id, character_id, {"summary": summary})
         persona_updated = True
     return {"added": added, "insight": insight_written, "persona_updated": persona_updated}
@@ -296,6 +302,21 @@ def run_consolidation(device_id: str, character_id: str, force: bool = False) ->
     try:
         last_run = database.get_consolidation_last_run(device_id, character_id)
         events = database.events_since(device_id, character_id, last_run)
+        # Crisis isolation across rounds: a crisis letter (and our
+        # template reply) must never be distilled into persona
+        # memory by a LATER consolidation. events_since truncates to
+        # 120 chars, so detect on the full text from list_thread.
+        full_text = {lt["id"]: lt["text"]
+                     for lt in database.list_thread(device_id, character_id)}
+        events["letters"] = [
+            lt for lt in events["letters"]
+            if not (
+                (lt["direction"] == "user"
+                 and crisis.detect_crisis(full_text.get(lt["id"], lt["text"])))
+                or (lt["direction"] != "user"
+                    and crisis.is_crisis_template(full_text.get(lt["id"], lt["text"])))
+            )
+        ]
         deduped = _dedupe_memories(device_id, character_id)
         fade = apply_fading(device_id, character_id)
         has_events = bool(events["letters"])
@@ -304,7 +325,8 @@ def run_consolidation(device_id: str, character_id: str, force: bool = False) ->
         insight = False
         if has_events:
             try:
-                memories = database.list_memories(device_id, character_id)[:10]
+                memories = [m for m in database.list_memories(device_id, character_id)
+                            if not crisis.contains_crisis_content(m["text"])][:10]
                 system, user = _consolidation_prompt(events, memories)
                 raw = chat_complete(system, user, max_tokens=800, temperature=0.7)
                 data = _clean_llm_output(raw)

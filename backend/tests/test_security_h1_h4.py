@@ -111,7 +111,7 @@ def _craft_old_token(device_id: str) -> str:
 
 def test_h1_issued_token_is_five_segments_with_30d_expiry():
     r = client.post("/api/v1/auth/device",
-                    json={"device_id": "h1h4-anon-001", "age": 30})
+                    json={"device_id": "h1h4-anon-001", "birth_date": "1990-01-01"})
     assert r.status_code == 200, r.text
     token = r.json()["token"]
     parts = token.split(".")
@@ -124,7 +124,7 @@ def test_h1_issued_token_is_five_segments_with_30d_expiry():
 
 def test_h1_old_three_segment_token_rejected():
     client.post("/api/v1/auth/device",
-                json={"device_id": "h1h4-anon-002", "age": 30})
+                json={"device_id": "h1h4-anon-002", "birth_date": "1990-01-01"})
     old = _craft_old_token("h1h4-anon-002")
     r = client.get("/api/v1/auth/me", headers=_auth(old))
     assert r.status_code == 401, r.text
@@ -133,7 +133,7 @@ def test_h1_old_three_segment_token_rejected():
 
 def test_h1_expired_token_rejected():
     client.post("/api/v1/auth/device",
-                json={"device_id": "h1h4-anon-003", "age": 30})
+                json={"device_id": "h1h4-anon-003", "birth_date": "1990-01-01"})
     version = database.get_device("h1h4-anon-003")["token_version"]
     expired = _craft_token("h1h4-anon-003", int(time.time()) - 60, version)
     r = client.get("/api/v1/auth/me", headers=_auth(expired))
@@ -143,7 +143,7 @@ def test_h1_expired_token_rejected():
 
 def test_h1_wrong_version_token_rejected():
     client.post("/api/v1/auth/device",
-                json={"device_id": "h1h4-anon-004", "age": 30})
+                json={"device_id": "h1h4-anon-004", "birth_date": "1990-01-01"})
     version = database.get_device("h1h4-anon-004")["token_version"]
     forged = _craft_token(
         "h1h4-anon-004", int(time.time()) + 3600, version + 1)
@@ -154,7 +154,7 @@ def test_h1_wrong_version_token_rejected():
 
 def test_h1_logout_revokes_token():
     r = client.post("/api/v1/auth/device",
-                    json={"device_id": "h1h4-anon-005", "age": 30})
+                    json={"device_id": "h1h4-anon-005", "birth_date": "1990-01-01"})
     token = r.json()["token"]
     assert client.get("/api/v1/auth/me", headers=_auth(token)).status_code == 200
     r = client.post("/api/v1/auth/logout", headers=_auth(token))
@@ -165,7 +165,7 @@ def test_h1_logout_revokes_token():
     assert r.json()["code"] == "token_revoked"
     # A fresh /auth/device call issues a new, working token.
     r = client.post("/api/v1/auth/device",
-                    json={"device_id": "h1h4-anon-005", "age": 30})
+                    json={"device_id": "h1h4-anon-005", "birth_date": "1990-01-01"})
     assert r.status_code == 200, r.text
     assert client.get("/api/v1/auth/me",
                        headers=_auth(r.json()["token"])).status_code == 200
@@ -211,7 +211,7 @@ def test_h1_reset_password_revokes_old_token():
 def test_h1_migration_marker_and_bump_are_idempotent():
     # The marker is set by init_db on the shared test DB.
     assert database.get_setting("security.token_version_migrated") == "1"
-    device = database.get_or_create_device("h1h4-migrate-dev", age=30)
+    device = database.get_or_create_device("h1h4-migrate-dev", birth_date="1990-01-01")
     assert device["token_version"] == 0
     # Simulate a pre-migration DB: clear the marker, run again.
     database.set_setting("security.token_version_migrated", "")
@@ -375,7 +375,7 @@ def test_h4_auth_device_refuses_email_bound_device():
 
 def test_h4_auth_device_still_issues_for_anonymous_device():
     r = client.post("/api/v1/auth/device",
-                    json={"device_id": "h1h4-anon-006", "age": 30})
+                    json={"device_id": "h1h4-anon-006", "birth_date": "1990-01-01"})
     assert r.status_code == 200, r.text
     assert r.json()["token"]
     assert client.get("/api/v1/auth/me",

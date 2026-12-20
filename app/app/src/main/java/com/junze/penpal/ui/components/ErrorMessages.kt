@@ -1,6 +1,8 @@
 package com.junze.penpal.ui.components
 
+import com.google.gson.JsonParser
 import com.junze.penpal.R
+import com.junze.penpal.data.api.CrisisResourceDto
 import java.io.IOException
 import retrofit2.HttpException
 
@@ -221,6 +223,11 @@ private val DETAIL_RULES: List<Pair<String, ErrorKey>> = listOf(
     "invalid token" to ErrorKey.SESSION_EXPIRED,
     "unknown device" to ErrorKey.SESSION_EXPIRED,
     "missing bearer token" to ErrorKey.SESSION_EXPIRED,
+    "birth_date is required" to ErrorKey.AGE_INVALID,
+    "birth_date must be YYYY-MM-DD" to ErrorKey.BIRTH_DATE_INVALID,
+    "出生日期格式不正确" to ErrorKey.BIRTH_DATE_INVALID,
+    "birth_date must not be in the future" to ErrorKey.BIRTH_DATE_FUTURE,
+    "出生日期不能是未来日期" to ErrorKey.BIRTH_DATE_FUTURE,
     "age is required" to ErrorKey.AGE_INVALID,
     "age must be" to ErrorKey.AGE_INVALID,
     // Under-18 refusal (400 age_under_18): the registration age gate is
@@ -412,4 +419,40 @@ fun Throwable.errorMapping(): ErrorMapping {
 fun Throwable.userNotice(): Notice {
     val mapping = errorMapping()
     return Notice(mapping.key.resId(), mapping.args)
+}
+
+/**
+ * Notice + crisis hotlines from ONE read of the error body (OkHttp
+ * bodies are single-use). A rejected crisis letter still carries
+ * `crisis_resources` (backend errors.py extra fields); the write
+ * screen shows them in a dialog even though the send failed.
+ */
+fun Throwable.noticeAndCrisisResources(): Pair<Notice, List<CrisisResourceDto>?> {
+    if (this !is HttpException) return userNotice() to null
+    var bodyCode: String? = null
+    var bodyDetail: String? = null
+    var resources: List<CrisisResourceDto>? = null
+    try {
+        val body = response()?.errorBody()?.string()
+        if (!body.isNullOrBlank()) {
+            bodyCode = extractJsonString(body, "code")
+            bodyDetail = extractJsonString(body, "detail")
+            val arr = JsonParser.parseString(body).asJsonObject
+                .getAsJsonArray("crisis_resources")
+            if (arr != null && arr.size() > 0) {
+                resources = arr.map { el ->
+                    val o = el.asJsonObject
+                    CrisisResourceDto(
+                        name = o.get("name")?.asString ?: "",
+                        number = o.get("number")?.asString ?: "",
+                        note = o.get("note")?.takeIf { !it.isJsonNull }?.asString
+                    )
+                }
+            }
+        }
+    } catch (_: Exception) {
+        // Unparseable body: fall through to the status mapping.
+    }
+    val mapping = errorMappingFor(bodyCode, code(), bodyDetail)
+    return Notice(mapping.key.resId(), mapping.args) to resources
 }

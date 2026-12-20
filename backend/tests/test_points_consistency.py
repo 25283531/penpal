@@ -119,7 +119,7 @@ def test_different_identities_hold_different_balances():
     # device (0, anonymous browsing earns no points) vs the registered
     # account (its own balance). The endpoints do not create the split;
     # whichever token the App sends decides the number.
-    r = client.post("/api/v1/auth/device", json={"device_id": "pts-anon-001", "age": 30})
+    r = client.post("/api/v1/auth/device", json={"device_id": "pts-anon-001"})
     assert r.status_code == 200, r.text
     anon_tok = r.json()["token"]
     assert _get_points(anon_tok) == 0

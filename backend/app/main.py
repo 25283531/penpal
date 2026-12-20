@@ -8,16 +8,22 @@ per character (turn-taking); daily send cap per user per day (free/
 member 1, premium 5) — reaching the cap blocks further sends that day
 even to a different character.
 
-Anonymous device auth has NO age gate: a fresh device always gets a
-token (age stored NULL when unknown), so first launch can always
-browse. Email registration takes a birth date (strict YYYY-MM-DD)
-and refuses anyone under 18 on the day of registration
-(age_under_18); a registration without a birth date is refused
-(birth_date_required) — the age number alone never registers. The
-birth date is encrypted at rest and never returned — APIs only ever
-expose an `is_adult` flag. Already-registered accounts are never
-re-gated. Full minor mode is M2). Phase 1 is FREE: everyone is on
-the free tier, no payment is taken; tier checks are enforced anyway.
+Email registration takes a birth date (strict YYYY-MM-DD) and
+refuses anyone under 18 on the day of registration (age_under_18);
+a missing birth date is refused outright (birth_date_required) —
+the legacy age-only registration path is closed for new devices.
+The birth date is encrypted at rest and never returned — APIs only
+ever expose an `is_adult` flag. Anonymous device auth with neither
+age nor birth date creates a read-only browsing device (age NULL);
+the 18+ gate applies at email registration. Already-registered
+accounts are never re-gated. Phase 1 is FREE: everyone is on the
+free tier, no payment is taken; tier checks are enforced anyway.
+
+Crisis protocol (see crisis.py): a user letter with explicit
+self-harm / suicidal expression is expedited to a same-day reply,
+the send response carries crisis resources immediately, and the
+reply is a fixed human-reviewed template with regional hotlines —
+never free-form LLM output. Only an aggregate counter is recorded.
 
 Anonymous browsing is READ-ONLY: an anonymous device can look around
 but cannot send letters (403 anonymous_letter_forbidden) and earns no
@@ -48,7 +54,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 
-from . import admin, database, email_auth, evolution, scheduler
+from . import admin, crisis, database, email_auth, evolution, scheduler
 from .auth import get_current_device, issue_token, verify_token
 from .characters import BY_ID, PHOTO_FILES, public_character
 from .content_filter import validate_user_letter
@@ -59,7 +65,7 @@ from .errors import (
 )
 from .llm import list_llm_providers
 from .membership import PHASE1_FREE, delivery_stage, expected_reply_at, reply_due_date, tier_for
-from .replies import process_due_replies
+from .replies import deliver_crisis_reply, process_due_replies
 
 logger = logging.getLogger(__name__)
 
@@ -131,10 +137,12 @@ def character_photo(character_id: str, filename: str):
 
 class DeviceAuthIn(BaseModel):
     device_id: str = Field(..., min_length=1, max_length=128)
+    # `age` is accepted in the schema only so old clients get a
+    # stable birth_date_required error instead of a 422; an age
+    # number alone never registers a new device.
     age: int | None = Field(None, ge=1, le=120)
-    # New clients send birth_date (18+ gate, wins over age); a
-    # supplied `age` is stored when usable but NEVER gates anonymous
-    # auth — the 18+ gate lives only on email registration.
+    # birth_date (18+ gate, wins over age). Neither age nor
+    # birth_date = anonymous read-only browsing device.
     birth_date: str | None = None
     emergency_contact: str | None = Field(None, max_length=128)
 
@@ -158,10 +166,9 @@ class RegisterIn(BaseModel):
     email: str
     password: str = Field(..., min_length=1, max_length=128)
     age: int | None = Field(None, ge=1, le=120)
-    # Birth date (YYYY-MM-DD, REQUIRED for new registrations): the
-    # 18+ gate is computed from it. `age` is accepted alongside it
-    # but never substitutes for it — an age-only registration is
-    # refused with birth_date_required (H3).
+    # Birth date (YYYY-MM-DD, REQUIRED): the 18+ gate is computed
+    # from it. `age` alone no longer registers (birth_date_required);
+    # the field stays so old clients get that stable code, not a 422.
     birth_date: str | None = None
     captcha_token: str | None = None
     captcha_text: str | None = None
@@ -313,16 +320,16 @@ def _resolve_registration_age(
 ) -> tuple[int | None, str | None, str]:
     """Resolve the effective age for a new registration.
 
-    Returns (age, birth_date_iso, age_source). When `birth_date` is
-    given it wins: strict YYYY-MM-DD, never a future date, and the
-    registrant must be 18+ on the day of registration (whole years —
-    the birthday must already have passed this year). Failures raise
-    ApiError with stable codes (invalid_birth_date /
-    birth_date_in_future / age_under_18). `birth_date` is required by
-    the register endpoint before this is called, so the legacy
-    age-only branch below is unreachable for new registrations and is
-    kept only as a defensive fallback; the old 14+ age gate no longer
-    registers anyone.
+    Returns (age, birth_date_iso, age_source). `birth_date` is
+    REQUIRED for new registration: strict YYYY-MM-DD, never a
+    future date, and the registrant must be 18+ on the day of
+    registration (whole years — the birthday must already have
+    passed this year). Failures raise ApiError with stable codes
+    (birth_date_required / invalid_birth_date /
+    birth_date_in_future / age_under_18). An `age` number without
+    a birth date is refused (birth_date_required) — the legacy
+    age-only path is closed. Anonymous browsing does NOT go
+    through here (see auth_device).
     """
     if birth_date is not None:
         try:
@@ -348,7 +355,10 @@ def _resolve_registration_age(
                 "出生日期格式不正确，请使用 YYYY-MM-DD",
             )
         return effective_age, born.isoformat(), "birth_date"
-    return age, None, "legacy_age"
+    raise ApiError(
+        400, "birth_date_required",
+        "请填写出生日期，必须年满 18 周岁才能注册",
+    )
 
 
 @app.post("/api/v1/auth/device")
@@ -356,39 +366,39 @@ def auth_device(body: DeviceAuthIn):
     device_id = body.device_id.strip()
     # H4: a device already bound to an email account never gets a
     # token from a bare device_id — knowing the id is not proof of
-    # ownership. The owner must use email login instead. Unbound
-    # (anonymous) devices are issued tokens exactly as before.
+    # ownership. The owner must use email login instead.
     if database.get_user_by_device(device_id) is not None:
         raise ApiError(
             403, "device_email_bound",
             "该设备已绑定邮箱账号，请使用邮箱登录",
         )
-    # Anonymous browsing has NO age gate (the 18+ gate lives only on
-    # email registration): a fresh device with no age at all must
-    # always get a token, and a supplied age / birth date can never
-    # fail this call. A birth date sent by an old client is stored
-    # when usable (age derived, minor_mode set) and silently ignored
-    # when it is not (malformed, future, or out of range) — anonymous
-    # auth never returns an age error code in any case.
-    birth_date_iso: str | None = None
-    effective_age = body.age
-    if body.birth_date is not None:
-        try:
-            born = database.parse_birth_date(body.birth_date)
-        except ValueError:
-            born = None
-        if born is not None:
-            derived = database.age_from_birth_date(born)
-            if 1 <= derived <= 120:
-                birth_date_iso = born.isoformat()
-                effective_age = derived
-    try:
+    existing = database.get_device(device_id)
+    if existing is not None:
+        # Already-registered device: never re-gated, whatever the
+        # client sends now.
+        device = existing
+    elif body.birth_date is None and body.age is None:
+        # Anonymous read-only browsing: no age known, no gate here;
+        # the 18+ gate applies at email registration. This device
+        # cannot send letters / earn points (see _is_registered).
         device = database.get_or_create_device(
-            device_id, age=effective_age, emergency_contact=body.emergency_contact,
-            birth_date=birth_date_iso, allow_unknown_age=True,
+            device_id, emergency_contact=body.emergency_contact,
+            allow_unknown_age=True,
         )
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+    else:
+        # New device claiming an age: birth_date 18+ or refusal.
+        # Age-only raises birth_date_required in the resolver.
+        effective_age, birth_date_iso, _source = _resolve_registration_age(
+            body.birth_date, body.age,
+        )
+        try:
+            device = database.get_or_create_device(
+                device_id, age=effective_age,
+                emergency_contact=body.emergency_contact,
+                birth_date=birth_date_iso,
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
     # Anonymous browsing earns no points: only email-registered
     # accounts collect login points (see _is_registered).
     if _is_registered(device_id):
@@ -402,7 +412,9 @@ def auth_device(body: DeviceAuthIn):
         # What the stored row actually carries (a pre-existing device
         # keeps its old state — old accounts are never re-gated).
         "is_adult": device.get("is_adult"),
-        "age_source": "birth_date" if device.get("has_birth_date") else "legacy_age",
+        "age_source": ("birth_date" if device.get("has_birth_date")
+                       else "legacy_age" if device.get("age") is not None
+                       else "unknown"),
     }
 
 
@@ -458,6 +470,20 @@ def _is_registered(device_id: str) -> bool:
     relationships. Registered-but-unverified accounts count as
     registered (verification only gates password change / recovery)."""
     return database.get_user_by_device(device_id) is not None
+
+
+def _require_registered(device_id: str) -> None:
+    """Gate every side-effecting user API behind registration.
+
+    Anonymous devices are read-only browsing: no sending, reading
+    (points), manual reply processing, relationship changes, or
+    referrals. Same error code as the send-letter gate.
+    """
+    if not _is_registered(device_id):
+        raise ApiError(
+            403, "anonymous_letter_forbidden",
+            "发信需要注册邮箱账号，匿名浏览只能看看",
+        )
 
 
 def _resolve_link_device(device_id: str | None, device_token: str | None) -> str | None:
@@ -569,7 +595,9 @@ def auth_register(body: RegisterIn):
         # The birth date itself is never returned — at most the
         # already-adult flag, plus which client path supplied the age.
         "is_adult": device.get("is_adult"),
-        "age_source": "birth_date" if device.get("has_birth_date") else "legacy_age",
+        "age_source": ("birth_date" if device.get("has_birth_date")
+                       else "legacy_age" if device.get("age") is not None
+                       else "unknown"),
         "linked_anonymous_device": linked is not None,
         "migrated": migrated,
     }
@@ -842,6 +870,14 @@ def get_character(character_id: str, device_id: str = Depends(get_current_device
 
 @app.post("/api/v1/letters", status_code=status.HTTP_201_CREATED)
 def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
+    # Crisis detection runs BEFORE every business-rule rejection:
+    # if this letter is refused (anonymous, unanswered letter, daily
+    # cap, locked character, slot limit), the error response still
+    # carries crisis_resources so help information reaches the user.
+    is_crisis = crisis.detect_crisis(body.text)
+    crisis_extra = (
+        {"crisis_resources": crisis.crisis_resources()} if is_crisis else None
+    )
     # Sending needs an email-registered account: anonymous browsing is
     # read-only. Registered-but-unverified accounts CAN send (only
     # password change / recovery require verification).
@@ -849,6 +885,7 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
         raise ApiError(
             403, "anonymous_letter_forbidden",
             "发信需要注册邮箱账号，匿名浏览只能看看",
+            extra=crisis_extra,
         )
     ok, problems = validate_user_letter(body.text)
     if not ok:
@@ -859,13 +896,13 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
             code = "letter_too_long"
         else:
             code = "invalid_letter"
-        raise ApiError(400, code, detail)
+        raise ApiError(400, code, detail, extra=crisis_extra)
     character_id = body.character_id.strip()
     char = database.get_character(character_id)
     if not char:
-        raise ApiError(404, "character_not_found", "character not found")
+        raise ApiError(404, "character_not_found", "character not found", extra=crisis_extra)
     if character_id not in database.unlocked_character_ids(device_id):
-        raise ApiError(403, "character_locked", "character is locked; unlock it first")
+        raise ApiError(403, "character_locked", "character is locked; unlock it first", extra=crisis_extra)
     device, tier = _device_plan(device_id)
 
     # 1. Turn-taking: one outstanding letter per character (checked
@@ -875,12 +912,14 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
         raise ApiError(
             409, "unanswered_letter",
             "this character has an unanswered letter; wait for the reply before writing again",
+            extra=crisis_extra,
         )
     # 2. Daily send cap (per user per day, not per character).
     if database.count_today_sends(device_id) >= tier["daily_send_cap"]:
         raise ApiError(
             429, "daily_send_limit",
             f"daily send limit reached ({tier['daily_send_cap']} letter(s) per day for the {device['plan']} plan)",
+            extra=crisis_extra,
         )
     # 3. Relationship must be active (auto-start if a slot is free).
     rel = database.get_relationship(device_id, character_id)
@@ -891,17 +930,35 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
             # start_relationship only raises for the slot limit; the
             # handler would infer the same code, but attach it
             # explicitly so the code never depends on message text.
-            raise ApiError(409, "active_character_limit", str(e)) from e
+            raise ApiError(409, "active_character_limit", str(e), extra=crisis_extra) from e
 
     is_first = database.count_user_letters(device_id, character_id) == 0
-    due = reply_due_date(date.today(), device["plan"], is_first)
+    # Crisis protocol: explicit self-harm / suicidal expression gets
+    # the fixed template reply SYNCHRONOUSLY below (no waiting for
+    # the hourly scheduler), and the resources are also returned in
+    # THIS response. The aggregate counter is recorded once, inside
+    # deliver_crisis_reply's atomic claim.
+    due = date.today() if is_crisis else reply_due_date(
+        date.today(), device["plan"], is_first,
+    )
     letter = database.create_user_letter(
         device_id, character_id, body.text.strip(), due.isoformat(), is_first,
     )
     database.award_point(device_id, "write", ref_id=str(letter["id"]))
     database.mark_referral_successful(device_id)
     evolution.after_interaction(device_id, character_id, event="letter")
-    return _public_letter(letter, device["plan"])
+    if is_crisis:
+        # Synchronous template reply: the user sees hotlines in the
+        # thread immediately, not up to an hour later when the
+        # scheduler next runs. process_due_replies remains as the
+        # fallback for letters queued before this shipped, and the
+        # atomic claim prevents any double reply / double count.
+        deliver_crisis_reply(device_id, letter, char["name"])
+        letter = database.get_letter(device_id, letter["id"]) or letter
+    result = _public_letter(letter, device["plan"])
+    if is_crisis:
+        result["crisis_resources"] = crisis.crisis_resources()
+    return result
 
 
 def _thread_visible(device_id: str, character_id: str) -> None:
@@ -950,6 +1007,7 @@ def get_letter(letter_id: int, device_id: str = Depends(get_current_device)):
 
 @app.post("/api/v1/letters/{letter_id}/read")
 def read_letter(letter_id: int, device_id: str = Depends(get_current_device)):
+    _require_registered(device_id)
     letter = database.get_letter(device_id, letter_id)
     if not letter:
         raise ApiError(404, "letter_not_found", "letter not found")
@@ -971,6 +1029,9 @@ def read_letter(letter_id: int, device_id: str = Depends(get_current_device)):
 
 @app.post("/api/v1/letters/process-due")
 def process_due(body: ProcessDueIn | None = None, device_id: str = Depends(get_current_device)):
+    # User-device endpoint (not admin): anonymous read-only devices
+    # have no letters to process and must not trigger generation.
+    _require_registered(device_id)
     day = (body.date if body else None) or date.today().isoformat()
     try:
         date.fromisoformat(day)
@@ -988,6 +1049,7 @@ def list_relationships(device_id: str = Depends(get_current_device)):
 
 @app.post("/api/v1/relationships/{character_id}/end")
 def end_relationship(character_id: str, device_id: str = Depends(get_current_device)):
+    _require_registered(device_id)
     rel = database.end_relationship(device_id, character_id)
     if not rel:
         raise ApiError(404, "relationship_not_found", "relationship not found")
@@ -1000,6 +1062,7 @@ def end_relationship(character_id: str, device_id: str = Depends(get_current_dev
 
 @app.post("/api/v1/relationships/{character_id}/reconnect")
 def reconnect_relationship(character_id: str, device_id: str = Depends(get_current_device)):
+    _require_registered(device_id)
     device, tier = _device_plan(device_id)
     try:
         rel = database.reconnect_relationship(
@@ -1034,7 +1097,10 @@ def get_unlocks(device_id: str = Depends(get_current_device)):
         "referral_count": refs,
         "points_unlocks": database.points_unlocks(points),
         "referral_unlocks": database.referral_unlocks(refs),
-        "entitled_character_ids": database.evaluate_unlocks(device_id),
+        # Anonymous devices: compute entitlement only, never write
+        # unlock rows from a GET (read-only boundary).
+        "entitled_character_ids": database.evaluate_unlocks(
+            device_id, grant=_is_registered(device_id)),
         "unlocked_character_ids": database.unlocked_character_ids(device_id),
         "thresholds": {"points": [100, 300], "referrals": [1, 10, 30, 40, 50]},
     }
@@ -1042,6 +1108,7 @@ def get_unlocks(device_id: str = Depends(get_current_device)):
 
 @app.post("/api/v1/referrals", status_code=status.HTTP_201_CREATED)
 def record_referral(body: ReferralIn, device_id: str = Depends(get_current_device)):
+    _require_registered(device_id)
     try:
         return database.record_referral(device_id, body.referred_device_id.strip())
     except ValueError as e:

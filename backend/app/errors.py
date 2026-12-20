@@ -50,9 +50,11 @@ ERROR_CODES: dict[str, str] = {
     "invalid_date": "date must be YYYY-MM-DD",
     "self_referral": "cannot refer yourself",
     # device auth
-    "age_required": "age is required at registration",
+    "birth_date_required": "new registration requires a birth date (18+ gate); age-only registration is closed",
+    # legacy codes, kept for old clients / old responses; no longer emitted
+    "age_required": "age is required at registration (legacy, no longer emitted)",
     "age_invalid": "age must be an integer between 1 and 120",
-    "underage_refused": "users under 14 are refused registration",
+    "underage_refused": "users under 14 are refused registration (legacy, no longer emitted)",
     "age_under_18": "user is under 18; registration refused",
     "birth_date_required": "birth date is required at registration",
     "invalid_birth_date": "birth date must be YYYY-MM-DD",
@@ -143,6 +145,7 @@ _DETAIL_RULES: list[tuple[str, str]] = [
     ("unknown device", "unknown_device"),
     ("missing bearer token", "missing_token"),
     ("该设备已绑定邮箱账号", "device_email_bound"),
+    ("birth_date is required", "birth_date_required"),
     ("age is required", "age_required"),
     ("age must be", "age_invalid"),
     ("users under 14", "underage_refused"),
@@ -226,9 +229,13 @@ class ApiError(HTTPException):
     """
 
     def __init__(self, status_code: int, code: str, detail: str,
-                 headers: dict | None = None):
+                 headers: dict | None = None, extra: dict | None = None):
         super().__init__(status_code=status_code, detail=detail, headers=headers)
         self.code = code
+        # Extra top-level fields merged into the error body (e.g.
+        # crisis_resources on a rejected crisis letter, so help
+        # information reaches the user even when the send is refused).
+        self.extra = extra or {}
 
 
 def code_for_exception(exc: HTTPException) -> str:
@@ -247,9 +254,11 @@ async def http_exception_handler(request: Request, exc: HTTPException) -> JSONRe
     """Replace FastAPI's default handler: same ``detail`` + status,
     plus a top-level ``code``. Original headers (e.g. Retry-After)
     are preserved."""
+    content = {"detail": exc.detail, "code": code_for_exception(exc)}
+    content.update(getattr(exc, "extra", None) or {})
     return JSONResponse(
         status_code=exc.status_code,
-        content={"detail": exc.detail, "code": code_for_exception(exc)},
+        content=content,
         headers=getattr(exc, "headers", None),
     )
 

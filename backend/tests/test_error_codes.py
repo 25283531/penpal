@@ -26,8 +26,8 @@ def _auth(token: str) -> dict:
     return {"Authorization": f"Bearer {token}"}
 
 
-def _new_device(device_id: str, age: int = 30) -> str:
-    r = client.post("/api/v1/auth/device", json={"device_id": device_id, "age": age})
+def _new_device(device_id: str) -> str:
+    r = client.post("/api/v1/auth/device", json={"device_id": device_id, "birth_date": "1990-01-01"})
     assert r.status_code == 200, r.text
     return r.json()["token"]
 
@@ -136,14 +136,13 @@ def test_auth_codes():
     r = client.get("/api/v1/characters", headers=_auth("bogus.token.here"))
     assert r.status_code == 401, r.text
     assert r.json()["code"] == "invalid_token"
-    # Anonymous device auth has no age gate: no age at all, or an
-    # under-14 age, both succeed with 200 and no age error code.
-    r = client.post("/api/v1/auth/device", json={"device_id": "err-age-001"})
-    assert r.status_code == 200, r.text
-    assert r.json()["age"] is None
+    # age-only new-device registration is closed: stable code
+    # birth_date_required, whatever the declared age.
+    r = client.post("/api/v1/auth/device",
+                    json={"device_id": "err-age-001", "age": 30})
+    assert r.status_code == 400 and r.json()["code"] == "birth_date_required"
     r = client.post("/api/v1/auth/device", json={"device_id": "err-age-002", "age": 13})
-    assert r.status_code == 200, r.text
-    assert r.json()["minor_mode"] is True
+    assert r.status_code == 400 and r.json()["code"] == "birth_date_required"
 
 
 def test_email_auth_codes():

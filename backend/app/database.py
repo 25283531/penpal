@@ -6,10 +6,10 @@ memory, persona and letter is scoped to one (device_id, character_id)
 pair, so character A can never recall character B's letters.
 
 Tables:
-- devices: device_id + age (NULL for anonymous devices with no known
-  age) + minor_mode + plan (free/member/premium) + emergency_contact
-  (encrypted) + birth_date (encrypted, 18+ gate for new email
-  registrations; NULL for anonymous / legacy rows).
+- devices: device_id + age (NULL for anonymous read-only devices
+  with no known age) + minor_mode + plan (free/member/premium) +
+  emergency_contact (encrypted) + birth_date (encrypted, 18+ gate
+  for new registrations; NULL for anonymous / legacy rows).
 - users: email accounts; birth_date likewise encrypted, NULL for
   legacy accounts (old accounts are never re-gated).
 - characters: seeded P01–P05 from app/characters.py (fixed text).
@@ -864,24 +864,27 @@ def delete_activity(act_id: str) -> bool:
 
 
 # ---- devices (age gate) ----
-# Two paths, by design:
-# - birth_date (new clients): strict YYYY-MM-DD, never a future date,
-#   and the registrant must be 18+ on the day of registration. The
-#   birth date is Fernet-encrypted at rest (same level as
-#   emergency_contact) and is NEVER returned by any read path — callers
-#   only ever see `is_adult` / `has_birth_date`.
-# - age only (legacy callers that cannot send a birth date): the old
-#   behaviour is preserved — under-14s refused, 14–17s flagged
-#   minor_mode=1 — so old apps keep working, EXCEPT anonymous
-#   browsing (allow_unknown_age=True), which never gates on age at
-#   all: no age is stored as NULL, under-18 values are stored with
-#   minor_mode=1. The birth-date gate is the authority for new
-#   email registrations; the age number alone can never override it
-#   and never satisfies registration.
+# New registrations have exactly ONE path:
+# - birth_date: strict YYYY-MM-DD, never a future date, and the
+#   registrant must be 18+ on the day of registration. The birth
+#   date is Fernet-encrypted at rest (same level as
+#   emergency_contact) and is NEVER returned by any read path —
+#   callers only ever see `is_adult` / `has_birth_date`.
+# The legacy age-only path (14+ gate, 14-17 minor_mode) is CLOSED
+# for new devices: an `age` number without a birth date is refused
+# outright (birth_date_required), whatever the number says — a
+# self-declared age was never a meaningful gate for minors.
+# The one exception is anonymous read-only browsing
+# (allow_unknown_age=True, POST /auth/device with neither age nor
+# birth_date): a fresh device is created with age NULL so first
+# launch can browse characters. It cannot send letters, earn
+# points, or hold relationships (enforced by _is_registered in
+# main.py); the 18+ gate applies when it registers an email
+# account. minor_mode defaults to 1 for unknown age (protective
+# default; is_adult stays None to signal "unknown").
 # Old rows (birth_date NULL) are never re-gated: login / use of an
 # already-registered account is unaffected by the new gate.
 
-MIN_AGE = 14
 ADULT_AGE = 18
 
 _BIRTH_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -959,17 +962,16 @@ def get_or_create_device(
     device_id: str, age: int | None = None, emergency_contact: str | None = None,
     birth_date: str | None = None, allow_unknown_age: bool = False,
 ) -> dict:
-    """Create a device row. On first registration either `birth_date`
-    (new clients: 18+ gate, age derived from it) or `age` (legacy
-    clients: old 14+ gate) is required — unless `allow_unknown_age`
-    is set, which is ONLY for anonymous browsing (POST /auth/device):
-    a fresh device with no age at all is created with age NULL and
-    minor_mode 0, and a supplied under-18 age / birth date is stored
-    (minor_mode 1) instead of refusing — anonymous browsing never
-    applies any age gate, because the 18+ gate lives only on email
-    registration. Later calls without either return the existing row
-    untouched — old accounts are never re-gated. When both are given,
-    birth_date wins."""
+    """Create a device row.
+
+    New devices register ONLY via `birth_date` (18+ gate, age
+    derived from it). An `age` number without a birth date is
+    refused for new devices (birth_date_required) — the legacy
+    age-only path is closed. `allow_unknown_age` is ONLY for
+    anonymous read-only browsing (neither age nor birth_date):
+    the row is created with age NULL. Later calls for an existing
+    device return the row untouched — old accounts are never
+    re-gated. When both are given, birth_date wins."""
     existing = get_device(device_id)
     if existing:
         return existing
@@ -985,19 +987,20 @@ def get_or_create_device(
             raise ValueError("age must be an integer between 1 and 120")
         minor_mode = 0 if age >= ADULT_AGE else 1
         encrypted_birth_date = encrypt_text(born.isoformat())
+    elif age is not None:
+        # Legacy age-only registration: closed for new devices.
+        raise ValueError(
+            "birth_date is required for new registration; "
+            "age-only registration is no longer accepted"
+        )
+    elif allow_unknown_age:
+        age = None
+        minor_mode = 1  # protective default until 18+ is proven
     else:
-        if age is None:
-            if not allow_unknown_age:
-                raise ValueError("age is required at registration (age gate)")
-            minor_mode = 0
-        else:
-            if not isinstance(age, int) or not 1 <= age <= 120:
-                raise ValueError("age must be an integer between 1 and 120")
-            if age < MIN_AGE and not allow_unknown_age:
-                raise ValueError(
-                    "users under 14 need a guardian's consent (minor mode is M2); registration refused"
-                )
-            minor_mode = 1 if age < 18 else 0
+        raise ValueError(
+            "birth_date is required for new registration; "
+            "age-only registration is no longer accepted"
+        )
     with connect() as conn:
         conn.execute(
             "INSERT INTO devices (device_id, age, minor_mode, plan, emergency_contact,"
@@ -1239,16 +1242,53 @@ def create_user_letter(
     return get_letter(device_id, letter_id)
 
 
+def _insert_reply_letter(conn, device_id: str, character_id: str, text: str) -> int:
+    cur = conn.execute(
+        "INSERT INTO letters (device_id, character_id, direction, text, status,"
+        " reply_due_at, is_first, ai_generated, created_at)"
+        " VALUES (?, ?, 'ai', ?, 'delivered', NULL, 0, 1, datetime('now'))",
+        (device_id, character_id, encrypt_text(text)),
+    )
+    return cur.lastrowid
+
+
 def create_reply_letter(device_id: str, character_id: str, text: str) -> dict:
     with connect() as conn:
-        cur = conn.execute(
-            "INSERT INTO letters (device_id, character_id, direction, text, status,"
-            " reply_due_at, is_first, ai_generated, created_at)"
-            " VALUES (?, ?, 'ai', ?, 'delivered', NULL, 0, 1, datetime('now'))",
-            (device_id, character_id, encrypt_text(text)),
-        )
-        letter_id = cur.lastrowid
+        letter_id = _insert_reply_letter(conn, device_id, character_id, text)
     return get_letter(device_id, letter_id)
+
+
+def claim_and_create_reply(
+    device_id: str, letter_id: int, character_id: str, text: str,
+    violation_type: str | None = None,
+) -> dict | None:
+    """Claim a user letter and store its reply in ONE transaction.
+
+    The conditional claim (status='in_transit' + rowcount), the
+    optional aggregate counter, and the reply insert commit or roll
+    back together: a crash/failure after claiming can no longer
+    strand the letter as 'replied' with no reply and no retry.
+    Returns the reply letter, or None if another processor already
+    claimed this letter (caller must not reply or count again).
+    """
+    letter = get_letter(device_id, letter_id)
+    if not letter:
+        return None
+    replied_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    char_read_at = _character_read_at(letter.get("created_at"), replied_at)
+    with connect() as conn:
+        cur = conn.execute(
+            "UPDATE letters SET status = 'replied', replied_at = ?,"
+            " character_read_at = ? WHERE id = ? AND device_id = ?"
+            " AND status = 'in_transit'",
+            (replied_at, char_read_at, letter_id, device_id),
+        )
+        if cur.rowcount == 0:
+            return None
+        if violation_type:
+            _record_violation(conn, violation_type)
+        reply_id = _insert_reply_letter(conn, device_id, character_id, text)
+    return get_letter(device_id, reply_id)
 
 
 def get_letter(device_id: str, letter_id: int) -> dict | None:
@@ -1460,17 +1500,29 @@ def _character_read_at(created_at: str | None, replied_at: str) -> str | None:
 
 
 def mark_letter_replied(device_id: str, letter_id: int) -> dict | None:
+    """Atomically claim a user letter for replying.
+
+    The UPDATE only fires while status is still 'in_transit', so
+    concurrent processors (manual process-due vs scheduler, or the
+    synchronous crisis reply vs both) cannot each produce a reply:
+    exactly one caller gets the letter back, the rest get None and
+    must not create a reply or record counters. Callers claim
+    BEFORE creating the reply letter.
+    """
     letter = get_letter(device_id, letter_id)
     if not letter:
         return None
     replied_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     char_read_at = _character_read_at(letter.get("created_at"), replied_at)
     with connect() as conn:
-        conn.execute(
+        cur = conn.execute(
             "UPDATE letters SET status = 'replied', replied_at = ?,"
-            " character_read_at = ? WHERE id = ? AND device_id = ?",
+            " character_read_at = ? WHERE id = ? AND device_id = ?"
+            " AND status = 'in_transit'",
             (replied_at, char_read_at, letter_id, device_id),
         )
+        if cur.rowcount == 0:
+            return None
     return get_letter(device_id, letter_id)
 
 
@@ -1845,7 +1897,7 @@ def mark_referral_successful(referred_device_id: str) -> None:
         evaluate_unlocks(row["inviter_device_id"])
 
 
-def evaluate_unlocks(device_id: str) -> list[str]:
+def evaluate_unlocks(device_id: str, grant: bool = True) -> list[str]:
     """Grant unlock rows for newly entitled characters (in UNLOCK_ORDER).
     Entitlement = points unlocks + referral unlocks. Only 7 unlock
     slots exist today (2 points + 5 referral), so entitlement reaches
@@ -1854,6 +1906,10 @@ def evaluate_unlocks(device_id: str) -> list[str]:
     for any that are seeded (all 20 are seeded now)."""
     entitled_n = points_unlocks(points_balance(device_id)) + referral_unlocks(referral_count(device_id))
     entitled = UNLOCK_ORDER[:entitled_n]
+    if not grant:
+        # Read-only evaluation (anonymous devices): compute
+        # entitlement without writing unlock rows.
+        return entitled
     now = _now_iso()
     granted: list[str] = []
     with connect() as conn:
@@ -1889,14 +1945,17 @@ def unlocked_character_ids(device_id: str) -> list[str]:
 
 # ---- dashboard: AGGREGATES ONLY (privacy red line) ----
 
+def _record_violation(conn, vtype: str, day: str | None = None) -> None:
+    conn.execute(
+        "INSERT INTO violation_stats (date, type, count) VALUES (?, ?, 1)"
+        " ON CONFLICT(date, type) DO UPDATE SET count = count + 1",
+        (day or _today(), vtype),
+    )
+
+
 def record_violation(vtype: str, day: str | None = None) -> None:
-    day = day or _today()
     with connect() as conn:
-        conn.execute(
-            "INSERT INTO violation_stats (date, type, count) VALUES (?, ?, 1)"
-            " ON CONFLICT(date, type) DO UPDATE SET count = count + 1",
-            (day, vtype),
-        )
+        _record_violation(conn, vtype, day)
 
 
 def violation_summary(days: int = 30) -> list[dict]:

@@ -15,11 +15,62 @@ or no LLM configured — stays in_transit, so the next pass retries it
 instead of dropping it; nothing here ever marks a letter replied
 without a real generated reply.
 """
+import logging
 from datetime import date
 
-from . import database, evolution
+from . import crisis, database, evolution
+from .content_filter import validate_reply
 from .context import build_reply_context
 from .llm import LLMError, LLMNotConfigured, generate_reply_text
+
+logger = logging.getLogger(__name__)
+
+
+def _crisis_text(char_name: str) -> str:
+    """Template text, validated at runtime.
+
+    The template is human-reviewed and unit-tested, but if a future
+    edit ever broke the content filter, a person in crisis must
+    still get a reply with hotlines — so fall back to a minimal
+    safe template (same resources, same AI disclosure) and log the
+    internal error instead of failing the reply.
+    """
+    text = crisis.crisis_reply_text(char_name)
+    ok, problems = validate_reply(text)
+    if ok:
+        return text
+    logger.error("crisis template failed validate_reply: %s", problems)
+    lines = "\n".join(
+        f"· {r['name']}：{r['number']}（{r['note']}）"
+        for r in crisis.crisis_resources()
+    )
+    fallback = (
+        f"我是{char_name}，我是 AI 生成的虚拟人物，不是心理咨询师。"
+        "我很担心你，请现在就联系能真正帮到你的人，不要把我当成"
+        f"唯一的支持：\n{lines}\n"
+        "如果你可能马上伤害自己，请先拨紧急电话（或当地紧急电话），"
+        "或者去最近的医院急诊。联系你信任的人，请他陪你待一会儿。"
+    )
+    ok, problems = validate_reply(fallback)
+    if not ok:  # last resort: original template beats no reply
+        logger.error("crisis fallback also failed validate_reply: %s", problems)
+        return text
+    return fallback
+
+
+def deliver_crisis_reply(device_id: str, letter: dict, char_name: str) -> dict | None:
+    """Synchronously deliver the fixed crisis template reply.
+
+    Claim + aggregate counter + template reply commit in ONE
+    transaction (claim_and_create_reply): exactly one caller — send
+    path, manual process-due, or scheduler — delivers; a failure
+    mid-delivery rolls back, leaving the letter in_transit for
+    retry instead of replied-with-no-reply.
+    """
+    return database.claim_and_create_reply(
+        device_id, letter["id"], letter["character_id"],
+        _crisis_text(char_name), violation_type="危机转介",
+    )
 
 
 def _empty_all_result(day: str) -> dict:
@@ -110,6 +161,28 @@ def process_due_replies(device_id: str, day: str | None = None) -> dict:
             result["details"].append({"letter_id": letter["id"], "status": "character_not_found",
                                       "code": "character_not_found"})
             continue
+        # Crisis protocol: explicit self-harm / suicidal expression
+        # NEVER goes through free-form LLM generation. Fixed
+        # human-reviewed template (empathy + regional hotlines),
+        # recorded only as an aggregate counter (no text, no
+        # device). Also covers crisis letters queued before this
+        # protocol shipped. Consolidation is skipped below so the
+        # crisis content is not distilled into persona memory.
+        is_crisis = crisis.detect_crisis(letter["text"])
+        if is_crisis:
+            reply = deliver_crisis_reply(device_id, letter, char["name"])
+            if reply is None:
+                result["details"].append({
+                    "letter_id": letter["id"], "status": "already_replied",
+                    "code": "crisis_referral",
+                })
+                continue
+            result["replied"] += 1
+            result["details"].append({
+                "letter_id": letter["id"], "reply_id": reply["id"],
+                "status": "replied", "code": "crisis_referral",
+            })
+            continue
         try:
             context = build_reply_context(device_id, letter["character_id"])
             text = generate_reply_text(char, letter["text"], context=context)
@@ -126,11 +199,19 @@ def process_due_replies(device_id: str, day: str | None = None) -> dict:
             result["details"].append({"letter_id": letter["id"], "status": "failed",
                                       "code": code, "error": str(e)[:200]})
             continue
-        reply = database.create_reply_letter(device_id, letter["character_id"], text)
-        # mark_letter_replied also records character_read_at on the
-        # user's letter (derived: replied_at minus up to 3h, clamped
-        # inside [sent, replied], minute precision — see database.py).
-        database.mark_letter_replied(device_id, letter["id"])
+        # Claim + reply insert in one transaction: a concurrent
+        # processor that already claimed this letter wins (this
+        # generated text is discarded), and a failure after claiming
+        # rolls back so the letter stays in_transit for retry.
+        # The claim also records character_read_at (see database.py).
+        reply = database.claim_and_create_reply(
+            device_id, letter["id"], letter["character_id"], text,
+        )
+        if reply is None:
+            result["details"].append({
+                "letter_id": letter["id"], "status": "already_replied",
+            })
+            continue
         # Consolidation only — do NOT count the reply as an interaction:
         # interaction_count counts user letters (it drives the stage
         # thresholds), so counting replies here would advance stages
