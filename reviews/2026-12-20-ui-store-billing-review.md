@@ -103,3 +103,42 @@ Apple：POST /billing/apple/verify（App Store Server API 或客户端 JWS 全�
 - 后端全量 pytest 282 passed（合并后复跑见分支提交）；check_strings 全过（299 keys）。
 - CI 手动触发 Android+Backend，见分支 Actions 最新 run。
 - 残余：英文种子译写未经逐字审、繁体危机模板仍简体、供应商英文质量未盲评、商店真机验单未做、proration 未做。
+
+## 追加：第二轮复核修复（A9 并发 + C 组补齐，2026-12-20 夜）
+
+第一家复核通过（无 P0/P1）；第二家 REQUEST CHANGES：A9 并发竞态未过、C1/C2/C3 部分完成、C5 未做、D2/D3 待补。本轮三条修复线合并回本分支：fix2/a9-atomic b4b984a、fix2/ari-golden b529153、fix2/tier-ci 65ed8e9。
+
+### A9 并发缺口（已修）
+旧实现读行判断与 UPDATE 分离，并发下旧 EXPIRED 可覆盖新 DID_RENEW。改为数据库原子 compare-and-set：`update_subscription_if_newer_notification` 执行 `UPDATE ... WHERE id=? AND (last_notification_signed_date IS NULL OR last_notification_signed_date < ?)`，rowcount=0 即 stale/duplicate 不改任何状态；UUID 记录与状态变更同一条 UPDATE/同一事务；expires_at 单调保护进 SQL CASE（退款豁免）。策略：严格大于才应用，相等永不应用（同 UUID=duplicate、不同 UUID 同毫秒=stale，先写者胜）。
+
+### 逐项验收对照（A1–A9 / B1–B7 / C1–C5）
+| 编号 | 结果 | 证据（测试/代码） |
+|---|---|---|
+| A1 RTDN 未配置认证 | 已修 | 缺密钥 503、错密钥 401；test_rtdn_shared_secret_enforced |
+| A2 伪造退款通知 | 已修 | voided 先权威回查；test_rtdn_forged_voided_does_not_revoke |
+| A3 回查失败 | 已修 | 5xx 重试、不 fallthrough、DB 不变；test_rtdn_refetch_failure_is_5xx_and_keeps_state |
+| A4 Apple JWS 链 | 已修 | len>=2、WWDR OID、CA/issuer 校验、异常映射 401；test_apple_jws_chain_shape_enforced、test_apple_jws_hostile_key_types_never_500 |
+| A5 bundleId | 已修 | 必配+双层强相等；test_apple_bundle_id_enforced |
+| A6 匿名验单 | 已修 | 服务端 403 不写库 + App BillingGate 四处硬门；test_anonymous_cannot_verify、BillingGateTest |
+| A7 Apple 环境隔离 | 已修 | 默认 production 拒 Sandbox；test_apple_sandbox_rejected_in_production |
+| A8 Google testPurchase | 已修 | 生产拒绝不写库；test_google_test_purchase_rejected_in_production |
+| A9 通知幂等顺序 | 已修（第二轮） | 原子 CAS；test_apple_notifications_concurrent_newer_wins（Barrier 双线程 3 轮）、test_apple_notification_cas_semantics、test_apple_notification_same_signed_date_different_uuid_is_stale、test_apple_notification_idempotent_and_ordered |
+| B1 英文过滤器 | 已修 | 英文查 I/my/me；test_english_reply_passes_filter、test_english_letter_gets_english_reply_e2e |
+| B2 语言决策双语 | 已修 | 主体占比判定+双语模板+21 人 *_en+英文危机模板；test_detect_language、test_all_characters_have_english_fields、test_english_crisis_letter_gets_english_template |
+| B3 记忆防饱和 | 已修 | 相关性排序+探索位+引用才加分；test_memory_importance_does_not_saturate、test_relevance_selection_and_exploration_slot |
+| B4 记忆管理 | 已修 | API+App 入口、越权 404；test_memory_api_crud_and_cross_device_rejection、test_memory_disable_all_switch |
+| B5 summary 防漂移 | 已修 | 身份卡增量+规则版不覆盖 LLM 版；test_rule_summary_never_overwrites_llm_summary、test_consolidation_prompt_identity_card_and_anti_pollution |
+| B6 供应商切换 | 已修 | test_chat_complete_fails_over、test_generate_reply_fails_over_on_timeout、test_all_providers_down_raises_llm_error |
+| B7 英文长度/过滤/危机 | 已修 | 英文 6000 非空白字符/中文 2000；test_english_length_limit_explicit、test_english_banned_content_blocked、test_crisis_detection_expanded |
+| C1 Ari 上下文标题 | 已修（第二轮） | context.py 按 is_ai_persona 分支【身份定稿】/[Fixed identity]；test_ari_context_fixed_identity_heading_both_languages |
+| C2 Ari 蒸馏提示词 | 已修（第二轮） | CONSOLIDATION_SYSTEM_ARI/_EN 中英专属；test_ari_consolidation_prompt_dedicated_both_languages |
+| C3 黄金档案覆盖 | 已修（第二轮） | 35/35 字段×21 人全覆盖（主档案 8 字段逐字+附录 26 字段精确+id），未覆盖：无；test_all_21_characters_match_dossier_verbatim、test_all_21_characters_match_appendix_exactly、test_seed_field_coverage_is_complete |
+| C4 国内删除一次性迁移 | 已修 | 版本标记+备份+事务验证，DDL 抽常量 |
+| C5 换档入口 | 已修（第二轮） | 已付费禁用全部档位/周期入口+商店管理说明文案（sub_manage_in_store 中英）；BillingGate.isSubscribeButtonEnabled 纯函数+4 个单元测试 |
+
+### D 组
+- D2：check_strings 已加入 Backend workflow（pytest 前执行，命令与本地一致 `python3 app/check_strings.py`；push/PR paths 补 app/**，只改字符串也触发）。
+- D3：本节即逐项对照；A9 并发缺口与修法已记录。
+- 顺手：recall_count 重复计数已去掉 context.py 注入阶段 register_recall（test_context_build_does_not_count_recall）。
+- 验证：后端全量 pytest 290 passed；check_strings 全过（300 keys）；CI 以新 HEAD 的 Android+Backend run 为准。
+- 残余不变：proration/linkedPurchaseToken 真换档未做（入口已禁用防误触）、商店真机验单未做、繁体危机模板仍简体、英文种子未逐字审。
