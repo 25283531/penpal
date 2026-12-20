@@ -252,8 +252,11 @@ def test_old_db_missing_locked_rows_regains_them_on_startup(tmp_path):
                 "DELETE FROM characters WHERE id NOT IN (%s)"
                 % ",".join("?" * len(DEFAULT_UNLOCKED)),
                 DEFAULT_UNLOCKED)
+            # Simulate a pre-photos DB row: pending status triggers the
+            # seed backfill (motto + final photo URLs) on next startup.
             conn.execute(
-                "UPDATE characters SET motto = ? WHERE id = 'US01'",
+                "UPDATE characters SET motto = ?, photo_status = 'pending',"
+                " photo_url = NULL WHERE id = 'US01'",
                 ("sentinel-motto-keep-me",))
         assert database.get_character("US02") is None
         database.init_db()  # startup seed on the old DB

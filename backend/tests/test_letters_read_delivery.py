@@ -124,13 +124,13 @@ def test_character_detail_fields_complete():
             assert isinstance(c["city"], str) and c["city"], cid
         assert isinstance(c["hobbies"], list) and len(c["hobbies"]) >= 3, cid
         assert isinstance(c["motto"], str) and len(c["motto"]) >= 10, cid
-        # Photos all pending placeholders (no real photo files yet).
-        assert c["photo_url"] is None, cid
-        assert c["photo_status"] == "pending", cid
-        assert isinstance(c["photos"], list) and len(c["photos"]) == 3, cid
+        # Final photos ready.
+        assert c["photo_url"] == f"/static/photos/{cid}/avatar.jpg", cid
+        assert c["photo_status"] == "ready", cid
+        assert isinstance(c["photos"], list) and len(c["photos"]) == (2 if cid=="AI01" else 3), cid
         for p in c["photos"]:
-            assert p["photo_url"] is None, cid
-            assert p["is_placeholder"] is True, cid
+            assert p["photo_url"], cid
+            assert p["is_placeholder"] is False, cid
             assert p["label"] == "AI 生成 · 虚拟人物", cid
     # detail endpoint returns the same fields
     r = client.get("/api/v1/characters/US01", headers=_auth(tok))
