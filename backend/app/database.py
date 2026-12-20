@@ -48,6 +48,35 @@ from .characters import BY_ID, CHARACTERS, UNLOCK_ORDER, placeholder_photos
 from .config import settings
 from .crypto import decrypt_or_keep, encrypt_text, is_encrypted
 
+CHARACTERS_TABLE_SQL = """CREATE TABLE characters (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    age INTEGER,
+    gender TEXT NOT NULL,
+    occupation TEXT NOT NULL,
+    appearance TEXT NOT NULL,
+    personality TEXT NOT NULL,
+    hobbies TEXT NOT NULL,
+    writing_style TEXT NOT NULL,
+    interaction_personality TEXT,
+    work_content TEXT,
+    visual_color TEXT,
+    region_weights TEXT,
+    is_ai_persona INTEGER NOT NULL DEFAULT 0,
+    topics TEXT NOT NULL,
+    boundaries TEXT NOT NULL,
+    life_history TEXT NOT NULL,
+    photo_prompt TEXT NOT NULL,
+    photo_url TEXT,
+    photo_status TEXT NOT NULL DEFAULT 'pending',
+    city TEXT,
+    motto TEXT,
+    photos TEXT,
+    candid_photos TEXT,
+    relationship TEXT NOT NULL DEFAULT '知己',
+    unlocked_by_default INTEGER NOT NULL DEFAULT 1
+)"""
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS devices (
     device_id TEXT PRIMARY KEY,
@@ -384,6 +413,7 @@ def init_db() -> None:
     _migrate_columns()
     _migrate_character_age_nullable()
     _migrate_token_versions()
+    _migrate_remove_domestic_characters()
     _seed_characters()
     _migrate_encryption()
     _seed_content()
@@ -438,9 +468,7 @@ def _migrate_character_age_nullable() -> None:
             return
         names = [c[1] for c in cols]
         conn.execute("ALTER TABLE characters RENAME TO characters_old")
-        conn.executescript(SCHEMA.split("CREATE TABLE IF NOT EXISTS relationships")[0]
-                           .split("CREATE TABLE IF NOT EXISTS characters")[1]
-                           .join(["CREATE TABLE characters", ""]))
+        conn.execute(CHARACTERS_TABLE_SQL)
         common = [n for n in names]
         conn.execute(
             f"INSERT INTO characters ({','.join(common)})"
@@ -463,6 +491,62 @@ def _migrate_token_versions() -> None:
     set_setting("security.token_version_migrated", "1")
 
 
+DOMESTIC_REMOVAL_MIGRATION = "migration.domestic_characters_removed_v1"
+
+
+def _backup_db_before_migration() -> Path:
+    """Snapshot the SQLite DB (online backup API) before a destructive
+    one-time migration. Returns the backup path."""
+    backup_dir = settings.DATA_DIR / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    dest = backup_dir / f"pre-domestic-removal-{stamp}.db"
+    src = sqlite3.connect(str(settings.DB_PATH))
+    try:
+        dst = sqlite3.connect(str(dest))
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+    finally:
+        src.close()
+    return dest
+
+
+def _migrate_remove_domestic_characters() -> None:
+    """One-time versioned migration (2026-12-20 user decision): delete
+    domestic P01-P20 and dependent per-character data; overseas 21 are
+    the only character set. Runs exactly once (settings marker);
+    backs up the DB first when old rows actually exist; the delete is
+    a single transaction so a failure leaves no half-deleted state.
+    Ordinary startup seeding no longer purges anything."""
+    if get_setting(DOMESTIC_REMOVAL_MIGRATION, "") == "1":
+        return
+    keep = [c["id"] for c in CHARACTERS]
+    marks = ",".join("?" * len(keep))
+    with connect() as conn:
+        old = conn.execute(
+            f"SELECT COUNT(*) FROM characters WHERE id NOT IN ({marks})",
+            keep).fetchone()[0]
+    if old:
+        _backup_db_before_migration()
+        with connect() as conn:
+            for table in ("letters", "memories", "persona",
+                          "relationships", "unlocks"):
+                conn.execute(
+                    f"DELETE FROM {table} WHERE character_id NOT IN ({marks})",
+                    keep)
+            conn.execute(
+                f"DELETE FROM characters WHERE id NOT IN ({marks})", keep)
+            remaining = conn.execute(
+                f"SELECT COUNT(*) FROM characters WHERE id NOT IN ({marks})",
+                keep).fetchone()[0]
+            if remaining:
+                raise RuntimeError(
+                    "domestic character migration verification failed")
+    set_setting(DOMESTIC_REMOVAL_MIGRATION, "1")
+
+
 def _seed_characters() -> None:
     """Seed all 20 characters from app/characters.py (fixed text).
     Idempotent: existing rows are left alone so a future edit of the
@@ -475,18 +559,6 @@ def _seed_characters() -> None:
     old DB that only has P01–P05 (INSERT OR IGNORE adds the missing
     rows; the P01–P05 rows are untouched)."""
     with connect() as conn:
-        # 2026-12-20 user decision: domestic P01-P20 deleted, overseas
-        # 21 are the only character set. Purge old rows and their
-        # dependent per-character data so no orphan threads remain.
-        keep = [c["id"] for c in CHARACTERS]
-        marks = ",".join("?" * len(keep))
-        for table in ("letters", "memories", "persona", "relationships",
-                      "unlocks"):
-            conn.execute(
-                f"DELETE FROM {table} WHERE character_id NOT IN ({marks})",
-                keep)
-        conn.execute(
-            f"DELETE FROM characters WHERE id NOT IN ({marks})", keep)
         for c in CHARACTERS:
             conn.execute(
                 "INSERT OR IGNORE INTO characters"

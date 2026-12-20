@@ -45,7 +45,8 @@ def build_reply_context(device_id: str, character_id: str) -> str:
             f"性格：{char['personality']}爱好：{'、'.join(char['hobbies'])}。"
             f"写信风格：{char['writing_style']}"
         )
-    parts.append(f"【人生经历（定稿）】{char['life_history']}")
+    title = "身份定稿" if char.get("is_ai_persona") else "人生经历（定稿）"
+    parts.append(f"【{title}】{char['life_history']}")
     # Long-term interaction constraint: how this character behaves in
     # every letter, not just a profile blurb. Admin-editable; seed
     # value is the fallback (see database._decode_character).

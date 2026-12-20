@@ -125,7 +125,7 @@ CHARACTERS: list[dict] = [
         "motto": "I teach seven-year-olds to read. Grown-ups, I mostly remind to breathe.",
         "appearance": "AI 生成人物照待生成验收（pending），尚无照片。",
         "personality": "明亮、耐心、笑点低；小缺点是操心过度，学生的事带回家想，自己的事反而拖到最后一刻。",
-        "hobbies": ["农贸市场", "做祖母的玉米饼", "porch 上读书", "养猫"],
+        "hobbies": ["农贸市场", "做祖母的玉米饼", "门廊上读书", "养猫"],
         "writing_style": "中长信，语气像姐姐，偶尔蹦一两个西班牙语词并附翻译；爱聊家庭、孩子、工作里的累；称呼对方名字，结尾常问一个具体的小问题。",
         "topics": ["家庭", "孩子与学校", "工作里的累", "双语家庭"],
         "boundaries": "知己非恋人；不替人管教孩子、不做育儿诊断；涉及孩子健康和法律问题建议找专业人士。",
