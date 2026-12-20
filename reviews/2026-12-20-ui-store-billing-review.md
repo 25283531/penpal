@@ -70,3 +70,36 @@ Apple：POST /billing/apple/verify（App Store Server API 或客户端 JWS 全�
 - `is_ai_persona` 标记（种子+DB 列+public 暴露），age 可空（新 schema 可空，旧库表重建迁移）；context 与 llm 对 Ari 走专属分支：明确 AI、无年龄性别地理、不编造人生，上下文不出现 None/0 岁；人类提示不变。App：Ari 卡「AI 知己」角标+蓝灰独立边框、详情单图不显示空轮播、不显示年龄。
 - 记忆诚实条款写入 Ari 系统提示与档案/种子边界：只用当前对话可见信息与用户明确授权且系统实际提供的长期记忆；不得声称记得无法访问的历史；记忆不可用坦诚说明；用户可查看/修改/要求停止使用相关记忆。测试断言提示文本含此约束。
 - 关系进阶深度门槛：阶段不再只按信件数。默契需 ≥7 封且深度分 ≥2，知己需 ≥15 封且深度分 ≥3；深度分来自用户信件平均长度、话题多样性、主动分享标记、长期记忆条数（危机信不参与）。普通日常短信再多也停在熟悉，不自动升级为亲密关系。stage_for(count) 无深度参数时保留计数参考表（测试/阈值展示），生产 record_interaction 传真实深度分。取舍：深度信号是粗粒度启发式而非用户反馈 UI；用户反馈入口（关系感受）留作后续产品项，文档注明。
+
+## 追加：双核查 + 英文管线审计修复批次（2026-12-20 晚）
+
+基点 56e5b34，四条修复线合并回本分支：fix/billing-security 17a000e、fix/p2-migration-fixture 98e0a92、fix/english-pipeline 9bd6c17、fix/app-anon-memory-ui 0ac1536，另验收补充提交。
+
+### 收费安全（两家意见并集）
+| 项 | 修法 |
+|---|---|
+| RTDN fail-closed | GOOGLE_PLAY_RTDN_SECRET 未配置 503；voided 一律权威回查后才改状态；回查失败 5xx 触发 Pub/Sub 重试，删除通知体 fallthrough |
+| Apple JWS 链 | len>=2、WWDR OID 无条件、BasicConstraints CA 校验、issuer/subject 衔接、异常全映射 401 |
+| bundleId 强制 | APPLE_BUNDLE_ID 必配，data 与 transaction bundleId 都必须相等，空值不放行 |
+| 匿名 verify | google/apple verify 要求已注册，匿名 403 billing_registration_required；App 客户端前置拦截（BillingGate，匿名不拉起 launchBillingFlow，购买/恢复/自动重验四处硬门） |
+| Apple 环境隔离 | BILLING_ENVIRONMENT=production 默认拒绝非 Production（验单+通知两层 environment）；sandbox 显式配置才允许 |
+| Google testPurchase | 生产拒绝授予权益，sandbox 显式允许 |
+| Apple 通知幂等顺序 | notificationUUID 幂等 + signedDate 单调保护 + expires_at 不回退（退款除外），旧 EXPIRED 不覆盖新 DID_RENEW |
+
+部署注意：上线前必须配 GOOGLE_PLAY_RTDN_SECRET 且 Pub/Sub push 带 X-RTDN-Secret 头或 ?secret=，Google 服务账号凭证必配，否则 RTDN 全 503 重试不更新。
+
+### 英文管线（审计 P0/P1）
+- content_filter 语言适配：英文不查汉字「我」，英文违禁表补齐，中文短语级语境化（Clara 星座讨论不误杀）。
+- 语言决策：按主体语言占比判定（英文信夹汉字不误判、中文信夹英文不误判，测试覆盖）；双语全模板提示词；21 人种子英文字段齐（*_en，API ?lang=en）；蒸馏按信件语言；危机英文模板+短语扩充；英文上限明确 6000 非空白字符（≈1200 词，测试断言），中文 2000。
+- 记忆饱和：相关性+重要性+新近度排序、探索位、引用才加分；记忆管理 API（查看/修改/删除/停用，device 作用域越权 404）+ App 记忆管理入口（Me 页→列表/删除确认/停用开关）。
+- persona 防漂移：蒸馏含身份卡增量更新、规则版不覆盖 LLM 版、Ari 独立摘要无永久记忆承诺；context Ari 标题为【身份定稿】（llm.py），context 已去重不再重复人物设定。
+- 供应商故障切换：默认家失败自动切其他已配置家并计数。
+
+### P2
+- 迁移 SQL 抽 CHARACTERS_TABLE_SQL 常量；国内人物删除改一次性版本化迁移（标记+执行前自动备份 SQLite+事务+验证，普通启动不再清理）。
+- 人物黄金比对：docs/characters-intl.md 定稿 fixture + 逐字段断言测试（已抓出一处 porch/门廊不一致并修正种子）。
+
+### 验证
+- 后端全量 pytest 282 passed（合并后复跑见分支提交）；check_strings 全过（299 keys）。
+- CI 手动触发 Android+Backend，见分支 Actions 最新 run。
+- 残余：英文种子译写未经逐字审、繁体危机模板仍简体、供应商英文质量未盲评、商店真机验单未做、proration 未做。
