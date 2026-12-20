@@ -4,9 +4,8 @@ The domestic P01-P20 cast is deleted. The new cast is 21 characters:
 US01-US06, UK01-UK03, CA01-CA03, AU01-AU03, SG01-SG02, TW01-TW02,
 HK01, plus AI01 (Ari, explicitly an AI: no age, abstract avatar
 pending). Six are unlocked by default (US01, UK01, CA01, AU01, SG01,
-AI01); the other 15 unlock in UNLOCK_ORDER. Every photo is pending
-(photo_url None, placeholder slots) — no photo file exists yet, so
-nothing here asserts a photo URL serves 200.
+AI01); the other 15 unlock in UNLOCK_ORDER. Photos are final/ready (accepted 2026-12-20); files ship in
+the image under app/static/photos/<id>/.
 
 Region ordering: each human carries region_weights (own region is the
 top weight 2, a secondary region is 1); Ari is global. The list
@@ -76,7 +75,7 @@ def test_seed_is_21_intl_characters_in_archive_order():
     assert sorted(DEFAULT_UNLOCKED + UNLOCK_ORDER) == sorted(ARCHIVE_ORDER)
 
 
-def test_seed_fields_complete_and_photos_all_pending():
+def test_seed_fields_complete_and_photos_all_ready():
     life_histories = set()
     for cid in ARCHIVE_ORDER:
         c = BY_ID[cid]
@@ -90,14 +89,14 @@ def test_seed_fields_complete_and_photos_all_pending():
         life_histories.add(c["life_history"])
         assert c["is_ai"] is True, cid
         assert c["unlocked_by_default"] is (cid in DEFAULT_UNLOCKED), cid
-        # All photos pending: no URL, placeholder slots only.
-        assert c["photo_url"] is None, cid
-        assert c["photo_status"] == "pending", cid
+        # Final photos ready: avatar URL + life/work slots, labelled AI.
+        assert c["photo_url"] == f"/static/photos/{cid}/avatar.jpg", cid
+        assert c["photo_status"] == "ready", cid
         photos = c.get("photos") or []
-        assert len(photos) == 3, cid
-        for p in photos + (c.get("candid_photos") or []):
-            assert p["photo_url"] is None, cid
-            assert p["is_placeholder"] is True, cid
+        assert len(photos) == (2 if cid == "AI01" else 3), cid
+        for p in photos:
+            assert p["photo_url"].startswith(f"/static/photos/{cid}/"), cid
+            assert p["is_placeholder"] is False, cid
         if cid == "AI01":
             continue
         assert isinstance(c["age"], int) and c["age"] >= 18, cid

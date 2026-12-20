@@ -15,8 +15,10 @@ relative. The 20 humans are fictional adults (27–63), labelled
 (no gender, no age, no fixed location), labelled “AI 数字知己”, and
 must never pretend to be human or invent a personal life.
 
-Photos are PENDING for all 21: `photo_url` is None, `photo_status`
-is "pending", `photos` are placeholders and `candid_photos` is [].
+Photos are FINAL for all 21 (accepted 2026-12-20): files ship in
+the image at app/static/photos/<id>/{avatar,life1,life2,life3}.jpg
+(AI01 Ari: abstract avatar/life1/life2 only, no work photo),
+`photo_status` is "ready".
 `photo_prompt` only records where the generation prompt lives
 (《笔友海外人物形象生成包》, the archive appendix, or Ari's abstract-
 avatar prompt). Never claim a photo has been generated or accepted
@@ -31,10 +33,8 @@ every region sees all 21 characters.
 
 CHARACTER_IDS = ["US01", "US02", "US03", "US04", "US05", "US06", "UK01", "UK02", "UK03", "CA01", "CA02", "CA03", "AU01", "AU02", "AU03", "SG01", "SG02", "TW01", "TW02", "HK01", "AI01"]
 
-# Legacy compatibility only: main.py may still reference PHOTO_FILES.
-# No photo files are shipped for this character set (all pending);
-# do not build photo URLs from this until photos are generated and
-# accepted, at which point photo_url/photo_status change per character.
+# Photo files shipped in the image (final, accepted 2026-12-20).
+# work photo is stored as life3.jpg; Ari has no life3.
 PHOTO_FILES = ("avatar.jpg", "life1.jpg", "life2.jpg", "life3.jpg",
                "candid1.jpg", "candid2.jpg")
 
@@ -53,6 +53,24 @@ def placeholder_photos() -> list[dict]:
             "scene": scene,
         }
         for scene in PHOTO_SCENES
+    ]
+
+
+def final_photos(character_id: str) -> list[dict]:
+    """Accepted final photos (2026-12-20). Humans: life1/life2/work
+    (stored life3.jpg); Ari: two abstract images, no work photo."""
+    label = "AI 数字知己" if character_id == "AI01" else "AI 生成 · 虚拟人物"
+    slots = [("life1.jpg", "主生活照"), ("life2.jpg", "日常场景")]
+    if character_id != "AI01":
+        slots.append(("life3.jpg", "工作场景"))
+    return [
+        {
+            "photo_url": f"/static/photos/{character_id}/{fn}",
+            "is_placeholder": False,
+            "label": label,
+            "scene": scene,
+        }
+        for fn, scene in slots
     ]
 
 
@@ -896,6 +914,17 @@ for _c in CHARACTERS:
     _c.update(_EN_FIELDS[_c["id"]])
 del _c
 
+# Final accepted photos (2026-12-20) override the pending seed values.
+for _c in CHARACTERS:
+    _c["photo_url"] = f"/static/photos/{_c['id']}/avatar.jpg"
+    _c["photo_status"] = "ready"
+    _c["photos"] = final_photos(_c["id"])
+    _c["appearance"] = (
+        "抽象头像（深蓝灰底、暖光），不用真人照片。"
+        if _c["id"] == "AI01"
+        else "AI 生成人物照（定版），虚拟人物。"
+    )
+del _c
 
 BY_ID: dict[str, dict] = {c["id"]: c for c in CHARACTERS}
 
@@ -906,9 +935,8 @@ UNLOCK_ORDER = ["US02", "US03", "US04", "US05", "US06", "UK02", "UK03", "CA02", 
 def public_character(c: dict, lang: str | None = None) -> dict:
     """What the app may show for a character. No internal fields.
 
-    `age` may be None (AI01 Ari). Photos stay honestly pending:
-    photo_url None / photo_status "pending" / placeholder slots until
-    real generated photos are accepted.
+    `age` may be None (AI01 Ari). Photos are final (ready) with
+    /static/photos/<id>/... URLs; every photo is labelled AI.
 
     Bilingual: the *_en seed fields are always included (dual-field),
     and lang="en" additionally swaps the primary occupation / city /
