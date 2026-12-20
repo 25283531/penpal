@@ -61,6 +61,8 @@ import com.junze.penpal.ui.letters.WriteLetterScreen
 import com.junze.penpal.ui.letters.WriteLetterViewModel
 import com.junze.penpal.ui.components.LocaleHelper
 import com.junze.penpal.ui.me.MeScreen
+import com.junze.penpal.ui.memory.MemoryScreen
+import com.junze.penpal.ui.memory.MemoryViewModel
 import com.junze.penpal.ui.me.MeViewModel
 import com.junze.penpal.ui.update.AppUpdateViewModel
 import com.junze.penpal.ui.update.UpdateDialog
@@ -494,7 +496,17 @@ private fun MainScaffold(app: PenpalApp, onLanguageChange: (String) -> Unit) {
                     onSubscriptionClick = {
                         navController.navigate(Routes.SUBSCRIPTION)
                     },
+                    onMemoryClick = { navController.navigate(Routes.MEMORY) },
                     onLanguageChange = onLanguageChange
+                )
+            }
+            composable(Routes.MEMORY) {
+                val vm: MemoryViewModel = viewModel(
+                    factory = vmFactory { MemoryViewModel(app.repository) }
+                )
+                MemoryScreen(
+                    viewModel = vm,
+                    onBack = { navController.popBackStack() }
                 )
             }
             composable(Routes.ACCOUNT) {

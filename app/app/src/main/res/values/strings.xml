@@ -296,4 +296,29 @@
     <string name="sub_register_first">订阅权益绑定邮箱账号，请先注册或登录</string>
     <string name="me_subscription_entry">订阅会员</string>
     <string name="me_subscription_hint">回信每天到达；高级会员可同时与 5 位笔友交往</string>
+
+    <!-- Memory management (B4): per-pen-pal memories, delete, stop-all. -->
+    <string name="me_memory_entry">记忆管理</string>
+    <string name="me_memory_hint">查看、删除笔友记住的事，或停用记忆</string>
+    <string name="memory_title">记忆管理</string>
+    <string name="memory_intro">笔友会记住信里重要的事，写回信时会用上。你可以逐条删除，也可以停用某位笔友的全部记忆。</string>
+    <string name="memory_pick_character">选择笔友</string>
+    <string name="memory_no_characters">暂时没有可选择的笔友</string>
+    <string name="memory_loading">正在加载记忆…</string>
+    <string name="memory_empty">这位笔友还没有记住任何事</string>
+    <string name="memory_disable_all">停用全部记忆</string>
+    <string name="memory_disable_all_hint">停用后，这位笔友写回信时不会用上已有记忆，也不会再记新的。已有记忆仍保留在这里，可逐条删除。</string>
+    <string name="memory_item_disabled">已停用</string>
+    <string name="memory_item_faded">已淡忘</string>
+    <string name="memory_created_at">%1$s 记下</string>
+    <string name="memory_delete">删除</string>
+    <string name="memory_delete_title">删除这条记忆？</string>
+    <string name="memory_delete_body">删除后这位笔友不会再记得这件事，此操作无法撤销。</string>
+    <string name="memory_deleted">已删除这条记忆</string>
+    <string name="memory_settings_saved">记忆设置已保存</string>
+    <string name="memory_kind_milestone">重要时刻</string>
+    <string name="memory_kind_progress">近况</string>
+    <string name="memory_kind_note">记事</string>
+    <string name="memory_kind_emotion">心情</string>
+    <string name="memory_kind_insight">对你的了解</string>
 </resources>

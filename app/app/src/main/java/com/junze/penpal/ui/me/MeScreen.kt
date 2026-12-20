@@ -198,6 +198,7 @@ fun MeScreen(
     onAccountClick: () -> Unit,
     onPrivacyClick: () -> Unit,
     onSubscriptionClick: () -> Unit = {},
+    onMemoryClick: () -> Unit = {},
     onLanguageChange: (String) -> Unit = {}
 ) {
     val membership by viewModel.membership.collectAsState()
@@ -427,6 +428,43 @@ fun MeScreen(
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
+                    }
+                }
+            }
+
+            // ---- Memory management (B4) ----
+            // What each pen pal remembers: view per pen pal, delete
+            // single memories, or stop all memory use for them.
+            item {
+                PaperCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    containerColor = MaterialTheme.colorScheme.surface
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onMemoryClick)
+                            .padding(PenpalSpacing.card),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.me_memory_entry),
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = stringResource(R.string.me_memory_hint),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Icon(
+                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }

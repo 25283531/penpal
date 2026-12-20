@@ -44,6 +44,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.junze.penpal.R
 import com.junze.penpal.data.billing.BillingEvent
+import com.junze.penpal.data.billing.BillingGate
 import com.junze.penpal.data.billing.BillingManager
 import com.junze.penpal.data.billing.BillingProducts
 import com.junze.penpal.data.billing.formattedPrice
@@ -85,6 +86,7 @@ class SubscriptionViewModel(
                         BillingEvent.AlreadyOwned -> R.string.sub_purchase_already_owned
                         is BillingEvent.Failed -> R.string.sub_purchase_failed
                         BillingEvent.VerifyFailed -> R.string.sub_verify_failed
+                        BillingEvent.RegistrationRequired -> R.string.sub_register_first
                     }
                 )
             }
@@ -167,6 +169,20 @@ fun SubscriptionScreen(
         noticeText?.let {
             snackbarHostState.showSnackbar(it)
             viewModel.clearNotice()
+        }
+    }
+
+    // A6: a subscribe tap from an anonymous / signed-out user goes
+    // to registration, never to the Play sheet. BillingManager
+    // re-checks the same gate before launchBillingFlow, so this
+    // routing is guidance, not the only line of defence.
+    val onSubscribeTap: (String) -> Unit = { productId ->
+        when (BillingGate.purchaseAction(isRegistered)) {
+            BillingGate.PurchaseAction.REGISTER_FIRST -> onRegisterClick()
+            BillingGate.PurchaseAction.LAUNCH_PURCHASE ->
+                context.findActivity()?.let { activity ->
+                    viewModel.subscribe(activity, productId)
+                }
         }
     }
 
@@ -271,12 +287,8 @@ fun SubscriptionScreen(
                     monthlyPrice = products[BillingProducts.MEMBER_MONTHLY]?.formattedPrice(),
                     yearlyPrice = products[BillingProducts.MEMBER_YEARLY]?.formattedPrice(),
                     currentProductId = entitlement?.takeIf { it.isPaid }?.productId,
-                    purchaseEnabled = isRegistered,
-                    onSubscribe = { productId ->
-                        context.findActivity()?.let { activity ->
-                            viewModel.subscribe(activity, productId)
-                        }
-                    }
+                    isRegistered = isRegistered,
+                    onSubscribe = onSubscribeTap
                 )
             }
 
@@ -290,19 +302,24 @@ fun SubscriptionScreen(
                     monthlyPrice = products[BillingProducts.PREMIUM_MONTHLY]?.formattedPrice(),
                     yearlyPrice = products[BillingProducts.PREMIUM_YEARLY]?.formattedPrice(),
                     currentProductId = entitlement?.takeIf { it.isPaid }?.productId,
-                    purchaseEnabled = isRegistered,
-                    onSubscribe = { productId ->
-                        context.findActivity()?.let { activity ->
-                            viewModel.subscribe(activity, productId)
-                        }
-                    }
+                    isRegistered = isRegistered,
+                    onSubscribe = onSubscribeTap
                 )
             }
 
             // ---- Restore + auto-renew terms ----
             item {
                 OutlinedButton(
-                    onClick = { viewModel.restore() },
+                    // A6: restore binds to the signed-in account, so
+                    // an anonymous tap guides to registration too.
+                    onClick = {
+                        when (BillingGate.purchaseAction(isRegistered)) {
+                            BillingGate.PurchaseAction.REGISTER_FIRST ->
+                                onRegisterClick()
+                            BillingGate.PurchaseAction.LAUNCH_PURCHASE ->
+                                viewModel.restore()
+                        }
+                    },
                     enabled = !restoring,
                     modifier = Modifier.fillMaxWidth().height(48.dp)
                 ) {
@@ -370,7 +387,7 @@ private fun TierCard(
     monthlyPrice: String?,
     yearlyPrice: String?,
     currentProductId: String?,
-    purchaseEnabled: Boolean,
+    isRegistered: Boolean,
     onSubscribe: (String) -> Unit
 ) {
     PaperCard(modifier = Modifier.fillMaxWidth()) {
@@ -403,7 +420,7 @@ private fun TierCard(
                     stringResource(R.string.sub_price_per_month, it)
                 },
                 isCurrent = currentProductId == monthlyProductId,
-                enabled = purchaseEnabled,
+                isRegistered = isRegistered,
                 onSubscribe = { onSubscribe(monthlyProductId) }
             )
             Spacer(modifier = Modifier.height(PenpalSpacing.tight))
@@ -413,7 +430,7 @@ private fun TierCard(
                     stringResource(R.string.sub_price_per_year, it)
                 },
                 isCurrent = currentProductId == yearlyProductId,
-                enabled = purchaseEnabled,
+                isRegistered = isRegistered,
                 onSubscribe = { onSubscribe(yearlyProductId) }
             )
         }
@@ -426,7 +443,7 @@ private fun PriceRow(
     /** Play's formatted price, or null when Play returned none. */
     priceText: String?,
     isCurrent: Boolean,
-    enabled: Boolean,
+    isRegistered: Boolean,
     onSubscribe: () -> Unit
 ) {
     Row(
@@ -452,8 +469,11 @@ private fun PriceRow(
         }
         Button(
             onClick = onSubscribe,
-            // No Play price -> no purchase. Never sell at a guessed price.
-            enabled = enabled && priceText != null && !isCurrent
+            // Registered: no Play price -> no purchase (never sell at
+            // a guessed price). Anonymous: the tap stays live so it
+            // can guide to registration (A6) instead of dead-ending
+            // on a disabled button; it never launches Play.
+            enabled = !isCurrent && (!isRegistered || priceText != null)
         ) {
             Text(
                 text = stringResource(

@@ -4,10 +4,12 @@ import com.google.gson.annotations.SerializedName
 import okhttp3.ResponseBody
 import retrofit2.Response
 import retrofit2.http.Body
+import retrofit2.http.DELETE
 import retrofit2.http.GET
 import retrofit2.http.Header
 import retrofit2.http.PATCH
 import retrofit2.http.POST
+import retrofit2.http.PUT
 import retrofit2.http.Path
 import retrofit2.http.Query
 
@@ -434,6 +436,59 @@ data class EntitlementDto(
         get() = entitled == true && (plan == "member" || plan == "premium")
 }
 
+// ---------- Memory management (B4) ----------
+
+/**
+ * One long-term memory a pen pal holds about the user, as returned
+ * inside GET /api/v1/memories?character_id=... (backend
+ * _public_memory in main.py). [kind]: "milestone" | "progress" |
+ * "note" | "emotion" | "insight". [faded] / [disabled] memories are
+ * included in the list, flagged — the management page shows them
+ * so the user can still delete them. Fields are nullable where the
+ * backend may omit them, so an older answer degrades gracefully.
+ */
+data class MemoryDto(
+    val id: Int,
+    val characterId: String? = null,
+    val kind: String? = null,
+    val text: String = "",
+    val importance: Double? = null,
+    val emotion: String? = null,
+    val recallCount: Int? = null,
+    val faded: Boolean? = null,
+    val disabled: Boolean? = null,
+    val createdAt: String? = null,
+    val updatedAt: String? = null
+)
+
+/** GET /api/v1/memories?character_id=... : the character's memories
+ * plus the stop-all switch ([disabledAll]). */
+data class MemoryListResponse(
+    val characterId: String? = null,
+    val disabledAll: Boolean = false,
+    val memories: List<MemoryDto> = emptyList()
+)
+
+/** DELETE /api/v1/memories/{id} -> {"deleted": true, "id": N}. */
+data class DeleteMemoryResponse(
+    val deleted: Boolean? = null,
+    val id: Int? = null
+)
+
+/** PUT /api/v1/memories/settings body (backend MemorySettingsIn):
+ * stop / resume ALL memory use for one character. Serialised as
+ * character_id / disabled_all by the naming policy in ApiClient. */
+data class MemorySettingsRequest(
+    val characterId: String,
+    val disabledAll: Boolean
+)
+
+/** PUT /api/v1/memories/settings -> {"character_id", "disabled_all"}. */
+data class MemorySettingsResponse(
+    val characterId: String? = null,
+    val disabledAll: Boolean = false
+)
+
 // ---------- Messages / activities (exist in M0, fetch-on-open) ----------
 
 data class MessageDto(
@@ -604,6 +659,30 @@ interface ApiService {
     suspend fun getEntitlement(
         @Header("Authorization") token: String
     ): EntitlementDto
+
+    // ---- Memory management (B4) ----
+
+    /** All of this account's memories for one character (including
+     * faded / user-disabled, flagged) + the stop-all switch. */
+    @GET("memories")
+    suspend fun getMemories(
+        @Header("Authorization") token: String,
+        @Query("character_id") characterId: String
+    ): MemoryListResponse
+
+    /** Delete one memory by id (404 when it is not this account's). */
+    @DELETE("memories/{id}")
+    suspend fun deleteMemory(
+        @Header("Authorization") token: String,
+        @Path("id") id: Int
+    ): DeleteMemoryResponse
+
+    /** Stop (or resume) all memory use for one character. */
+    @PUT("memories/settings")
+    suspend fun putMemorySettings(
+        @Header("Authorization") token: String,
+        @Body request: MemorySettingsRequest
+    ): MemorySettingsResponse
 
     // ---- Messages / activities ----
 
