@@ -142,3 +142,20 @@ Apple：POST /billing/apple/verify（App Store Server API 或客户端 JWS 全�
 - 顺手：recall_count 重复计数已去掉 context.py 注入阶段 register_recall（test_context_build_does_not_count_recall）。
 - 验证：后端全量 pytest 290 passed；check_strings 全过（300 keys）；CI 以新 HEAD 的 Android+Backend run 为准。
 - 残余不变：proration/linkedPurchaseToken 真换档未做（入口已禁用防误触）、商店真机验单未做、繁体危机模板仍简体、英文种子未逐字审。
+
+## 追加：第三轮修复（A9 devices.plan 缓存同步竞态，2026-12-20 夜）
+
+第二家第二轮复核：A9 CAS 本身 PASS，但 devices.plan 缓存同步读写分离——旧线程算出 free 后新线程写 premium、旧线程再写回 free，订阅记录正确但缓存错误，A9 不完全通过。
+
+### 修法
+
+- 缓存同步收进订阅写事务：billing 不再传预计算档位，改传 `_plan_resolver`（`_entitlement_from_rows` 的档位派生，单一逻辑源）；`database._sync_plan_cache_in_txn` 在同一连接事务内读最新订阅行、重算、写 devices.plan 后才提交。CAS 路径 rowcount=0（stale/duplicate）不触缓存。
+- 全部写路径覆盖：Apple 通知（CAS）、Google verify / RTDN / Apple verify（upsert）均走同一机制；upsert 另加 `BEGIN IMMEDIATE`，修同类竞态的另一面——并发首写同一 purchase 的 read-then-insert UNIQUE 碰撞。
+- 旧的独立缓存同步函数 `_sync_device_plan_from_subscription`（接受预计算 plan）已删除；resolver 必须是 app.billing 自有函数，外部 resolver 在事务内被拒且整笔回滚（test_no_direct_plan_flip_path）。
+
+### 测试证据
+
+- test_plan_cache_sync_is_inside_cas_transaction：可控屏障把 EXPIRED 线程停在 CAS 事务内（CAS 已落地、缓存未写），断言 DID_RENEW 被写锁挡住无法交错；放行后最终 entitlement premium/active 且 devices.plan == premium。
+- test_apple_notifications_concurrent_newer_wins 补断言 devices.plan == premium。
+- test_plan_cache_consistent_under_concurrent_upserts：verify/RTDN 路径双线程交替 active/expired 共 20 写，最终 devices.plan 与 current_tier 一致。
+- 验证：后端全量 pytest 292 passed；check_strings 全过（300 keys）；CI 以新 HEAD 的 Android+Backend run 为准。

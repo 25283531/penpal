@@ -242,12 +242,28 @@ def test_subscription_cannot_move_to_another_device(monkeypatch):
 
 
 def test_no_direct_plan_flip_path():
-    # The old set_device_plan grant path is gone, and the cache sync
-    # refuses callers outside app.billing.
+    # The old set_device_plan grant path is gone, and so is the
+    # standalone cache sync that took a precomputed plan: the cache
+    # is now written only inside the subscription write transaction,
+    # via a resolver that must be app.billing's own tier derivation.
     assert not hasattr(database, "set_device_plan")
+    assert not hasattr(database, "_sync_device_plan_from_subscription")
     tok, device_id = _registered("billing-g8@example.com")
+
+    def foreign_resolver(rows):
+        return "premium"
+
     with pytest.raises(PermissionError):
-        database._sync_device_plan_from_subscription(device_id, "premium")
+        database.upsert_subscription(
+            device_id=device_id, platform="google",
+            product_id="penpal_premium_monthly", tier="premium",
+            purchase_token_hash="foreign-resolver-token",
+            original_transaction_id=None, status="active",
+            expires_at=_future(30).isoformat(), auto_renew=True,
+            plan_resolver=foreign_resolver)
+    # Refused inside the transaction: nothing was written at all.
+    assert database.list_subscriptions(device_id) == []
+    assert database.get_device(device_id)["plan"] == "free"
     assert _entitlement(tok)["tier"] == "free"
 
 
@@ -1246,6 +1262,9 @@ def test_apple_notifications_concurrent_newer_wins(monkeypatch):
         ent = _entitlement(tok)
         assert ent["status"] == "active"
         assert ent["tier"] == "premium"
+        # The devices.plan CACHE must agree too — not just the
+        # subscription record (A9 cache race).
+        assert database.get_device(device_id)["plan"] == "premium"
         sub = database.list_subscriptions(device_id)[0]
         assert sub["last_notification_uuid"] == renew_uuid
         assert sub["last_notification_signed_date"] == now_ms + 2000
@@ -1264,3 +1283,102 @@ def test_apple_notifications_concurrent_newer_wins(monkeypatch):
         assert sorted(
             r.get("status") or r.get("ignored") for r in results
         ) == ["active", "duplicate_notification"], results
+
+
+def test_plan_cache_sync_is_inside_cas_transaction(monkeypatch):
+    """Controlled interleave of the A9 cache race: the EXPIRED
+    notification's CAS has applied and it is about to sync the plan
+    cache (tier would be free) when the newer DID_RENEW arrives.
+    Because cache recompute+write happen inside the CAS transaction,
+    the renewal cannot slip in between and then be overwritten by
+    the older thread's stale free — it waits for the transaction,
+    applies after, and the final cache is premium."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    tok, device_id, leaf, inter, leaf_key = _seed_apple_sub(
+        monkeypatch, "billing-sec-a8@example.com", "1000000000000017")
+    assert database.get_device(device_id)["plan"] == "premium"
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    signed_expired = _apple_notification_payload(
+        _apple_txn(original_id="1000000000000017", expires=_future(-1)),
+        leaf, inter, leaf_key, notification_type="EXPIRED",
+        uuid="00000000-0000-0000-0000-0000000000a8",
+        signed_date=now_ms + 1000)
+    signed_renew = _apple_notification_payload(
+        _apple_txn(original_id="1000000000000017", expires=_future(60)),
+        leaf, inter, leaf_key, notification_type="DID_RENEW",
+        uuid="00000000-0000-0000-0000-0000000000a9",
+        signed_date=now_ms + 2000)
+
+    real_sync = database._sync_plan_cache_in_txn
+    expired_inside_txn = threading.Event()
+    release_expired = threading.Event()
+    first = {"done": False}
+
+    def pausing_sync(conn, dev_id, resolver):
+        # Pause only the first (EXPIRED) sync, mid-transaction,
+        # after its CAS UPDATE has landed.
+        if not first["done"]:
+            first["done"] = True
+            expired_inside_txn.set()
+            assert release_expired.wait(timeout=10)
+        return real_sync(conn, dev_id, resolver)
+
+    monkeypatch.setattr(
+        database, "_sync_plan_cache_in_txn", pausing_sync)
+
+    def deliver(signed):
+        return billing.apple_notifications(
+            billing.AppleNotificationIn(signedPayload=signed))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        expired_future = pool.submit(deliver, signed_expired)
+        assert expired_inside_txn.wait(timeout=10)
+        renew_future = pool.submit(deliver, signed_renew)
+        # The renewal must be blocked behind the EXPIRED
+        # transaction's write lock, not interleaving with it.
+        with pytest.raises(Exception):
+            renew_future.result(timeout=0.5)
+        release_expired.set()
+        assert expired_future.result(timeout=10) == {
+            "ok": True, "status": "expired"}
+        assert renew_future.result(timeout=10) == {
+            "ok": True, "status": "active"}
+
+    ent = _entitlement(tok)
+    assert ent["tier"] == "premium"
+    assert ent["status"] == "active"
+    assert database.get_device(device_id)["plan"] == "premium"
+
+
+def test_plan_cache_consistent_under_concurrent_upserts(monkeypatch):
+    """Same race class on the verify/RTDN path (_apply_subscription
+    -> upsert): concurrent writes alternating entitled/expired must
+    never leave devices.plan disagreeing with the final subscription
+    state, whichever write lands last."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    _tok, device_id = _registered("billing-sec-a9@example.com")
+    barrier = threading.Barrier(2)
+
+    def apply(status, expires):
+        barrier.wait(timeout=10)
+        for _ in range(10):
+            billing._apply_subscription(
+                device_id, platform="google",
+                product_id="penpal_premium_monthly", tier="premium",
+                purchase_token_hash="cache-race-token",
+                original_transaction_id=None, status=status,
+                expires_at=expires, auto_renew=status == "active")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(apply, "active", _future(30).isoformat()),
+            pool.submit(apply, "expired", _future(-1).isoformat()),
+        ]
+        for f in futures:
+            f.result(timeout=30)
+    assert database.get_device(device_id)["plan"] == \
+        billing.current_tier(device_id)

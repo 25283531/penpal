@@ -143,13 +143,15 @@ def _is_entitled(sub: dict, now: datetime) -> bool:
     return expires is not None and expires > now
 
 
-def entitlement(device_id: str, now: datetime | None = None) -> dict:
-    """Real subscription state for a device. Tier is the best
-    unexpired active/grace/canceled subscription, else free. When
-    nothing is entitled, the most recently updated subscription (if
-    any) still describes status/expiry for display."""
+def _entitlement_from_rows(
+    subs: list[dict], now: datetime | None = None,
+) -> dict:
+    """Entitlement derivation over subscription rows (most recently
+    updated first). Split from entitlement() so the devices.plan
+    cache sync can run this exact logic over rows read inside the
+    write transaction — one derivation, no SQL re-implementation
+    to drift from it."""
     now = now or datetime.now(timezone.utc)
-    subs = database.list_subscriptions(device_id)
     entitled = [s for s in subs if _is_entitled(s, now)]
     if entitled:
         best = max(
@@ -180,23 +182,40 @@ def entitlement(device_id: str, now: datetime | None = None) -> dict:
     }
 
 
+def entitlement(device_id: str, now: datetime | None = None) -> dict:
+    """Real subscription state for a device. Tier is the best
+    unexpired active/grace/canceled subscription, else free. When
+    nothing is entitled, the most recently updated subscription (if
+    any) still describes status/expiry for display."""
+    return _entitlement_from_rows(
+        database.list_subscriptions(device_id), now=now)
+
+
+def _plan_resolver(rows: list[dict]) -> str:
+    """Tier for the devices.plan cache, computed by database.py
+    inside the subscription write transaction from in-transaction
+    rows (see database._sync_plan_cache_in_txn). Passing this
+    function — not a precomputed tier — is what closes the A9
+    cache race: no tier is ever computed outside the transaction
+    that writes it."""
+    return _entitlement_from_rows(rows)["tier"]
+
+
 def current_tier(device_id: str, now: datetime | None = None) -> str:
     """The tier a device is actually entitled to right now, derived
     from the subscriptions table — never from devices.plan."""
     return entitlement(device_id, now=now)["tier"]
 
 
-def _sync_plan_cache(device_id: str) -> None:
-    database._sync_device_plan_from_subscription(
-        device_id, current_tier(device_id),
-    )
-
-
 def _apply_subscription(device_id: str, **fields) -> dict:
     """Write a store-verified subscription and mirror the resulting
-    tier into the devices.plan cache. The only write path."""
+    tier into the devices.plan cache. The only write path. The
+    cache recompute happens inside the upsert transaction (via
+    _plan_resolver), so concurrent verify/RTDN/notification writes
+    cannot leave a stale cached plan."""
     try:
-        database.upsert_subscription(device_id=device_id, **fields)
+        database.upsert_subscription(
+            device_id=device_id, plan_resolver=_plan_resolver, **fields)
     except ValueError as e:
         if "bound to another device" in str(e):
             raise ApiError(
@@ -204,7 +223,6 @@ def _apply_subscription(device_id: str, **fields) -> dict:
                 "subscription is bound to another device",
             ) from e
         raise
-    _sync_plan_cache(device_id)
     return entitlement(device_id)
 
 
@@ -215,12 +233,11 @@ def _apply_notification_update(
     database.update_subscription_if_newer_notification). Returns
     None when the notification lost the ordering race (stale or
     duplicate) — then nothing changed, so the plan cache is left
-    alone too."""
-    updated = database.update_subscription_if_newer_notification(
-        sub["id"], signed_date, **fields)
-    if updated is not None:
-        _sync_plan_cache(sub["device_id"])
-    return updated
+    alone too. On success the plan cache is recomputed and written
+    inside the CAS transaction itself, never synced afterwards
+    from a tier computed outside it."""
+    return database.update_subscription_if_newer_notification(
+        sub["id"], signed_date, plan_resolver=_plan_resolver, **fields)
 
 
 def _token_hash(purchase_token: str) -> str:

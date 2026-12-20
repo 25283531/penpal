@@ -1232,31 +1232,45 @@ def bump_token_version(device_id: str) -> int:
     return row["token_version"] if row else 0
 
 
-def _sync_device_plan_from_subscription(device_id: str, plan: str) -> dict:
-    """Sync the devices.plan CACHE from the subscription table.
+def _sync_plan_cache_in_txn(conn, device_id: str, plan_resolver) -> str:
+    """Mirror the subscription-derived tier into the devices.plan
+    CACHE, inside the caller's open write transaction.
+
+    The plan is recomputed by plan_resolver from subscription rows
+    read on THIS connection — i.e. the state as of this transaction,
+    including the write that triggered the sync — and written to
+    devices.plan before commit. Subscription write + cache recompute
+    + cache write are therefore atomic against other writers: a
+    concurrent notification/verify cannot interleave between
+    "compute tier" and "write cache" and leave a stale plan behind
+    (the A9 cache race: old thread computes free, new thread writes
+    premium, old thread writes free back).
 
     This is NOT an entitlement-granting path: entitlement is derived
     from the subscriptions table by billing.current_tier(), and this
-    function only mirrors that result into devices.plan for display /
-    legacy readers. It must only be called from app/billing.py after
-    a store verification (verify endpoint, RTDN, Apple notification);
-    the caller check below enforces that so no other code path can
-    flip a device to a paid plan without a verified purchase.
+    only mirrors that result for display / legacy readers. The
+    resolver must be app.billing's own tier derivation, so no other
+    code path can flip a device to a paid plan without a verified
+    purchase.
     """
-    import inspect
-
-    caller = inspect.currentframe().f_back
-    caller_module = caller.f_globals.get("__name__", "") if caller else ""
-    if caller_module != "app.billing":
+    if getattr(plan_resolver, "__module__", "") != "app.billing":
         raise PermissionError(
             "devices.plan may only be synced by app.billing after "
             "store verification; entitlement comes from subscriptions"
         )
+    rows = conn.execute(
+        "SELECT * FROM subscriptions WHERE device_id = ?"
+        " ORDER BY updated_at DESC, id DESC",
+        (device_id,),
+    ).fetchall()
+    plan = plan_resolver([_subscription_row(r) for r in rows])
     if plan not in ("free", "member", "premium"):
         raise ValueError(f"unknown plan: {plan}")
-    with connect() as conn:
-        conn.execute("UPDATE devices SET plan = ? WHERE device_id = ?", (plan, device_id))
-    return get_device(device_id)
+    conn.execute(
+        "UPDATE devices SET plan = ? WHERE device_id = ?",
+        (plan, device_id),
+    )
+    return plan
 
 
 # ---- subscriptions (store billing) ----
@@ -1280,6 +1294,7 @@ def upsert_subscription(
     *, device_id: str, platform: str, product_id: str, tier: str,
     purchase_token_hash: str | None, original_transaction_id: str | None,
     status: str, expires_at: str | None, auto_renew: bool,
+    plan_resolver=None,
 ) -> dict:
     """Insert or update the subscription row for one store purchase.
 
@@ -1298,6 +1313,14 @@ def upsert_subscription(
         raise ValueError(f"unknown subscription status: {status}")
     now = _now_iso()
     with connect() as conn:
+        # BEGIN IMMEDIATE takes the write lock before the
+        # read-then-insert/update below, so two concurrent first
+        # writes of the same purchase (e.g. verify + RTDN racing)
+        # serialise instead of both reading "no row" and colliding
+        # on the UNIQUE identity index. It also means the plan-cache
+        # recompute at the end reads a state no other writer can
+        # change mid-transaction.
+        conn.execute("BEGIN IMMEDIATE")
         existing = None
         if purchase_token_hash:
             existing = conn.execute(
@@ -1341,6 +1364,11 @@ def upsert_subscription(
         row = conn.execute(
             "SELECT * FROM subscriptions WHERE id = ?", (row_id,),
         ).fetchone()
+        if plan_resolver is not None:
+            # Same transaction as the upsert: the devices.plan cache
+            # is recomputed from in-transaction rows, never from a
+            # tier computed outside the write (A9 cache race).
+            _sync_plan_cache_in_txn(conn, device_id, plan_resolver)
     return _subscription_row(row)
 
 
@@ -1421,7 +1449,8 @@ def update_subscription(subscription_id: int, **fields) -> dict | None:
 
 
 def update_subscription_if_newer_notification(
-    subscription_id: int, signed_date: int, **fields,
+    subscription_id: int, signed_date: int, plan_resolver=None,
+    **fields,
 ) -> dict | None:
     """Atomic compare-and-set apply of an Apple Server Notification.
 
@@ -1445,6 +1474,12 @@ def update_subscription_if_newer_notification(
     backwards, except refunded/revoked which legitimately end
     entitlement now. expires_at values are UTC ISO-8601 strings, so
     lexicographic comparison is chronological.
+
+    When plan_resolver is given and the CAS applies, the
+    devices.plan cache is recomputed from in-transaction rows and
+    written in the SAME transaction (see _sync_plan_cache_in_txn);
+    a stale/duplicate notification (rowcount 0) touches neither the
+    subscription nor the cache.
 
     Returns the updated row, or None when no row matched (stale or
     duplicate — caller must not change state/entitlement)."""
@@ -1486,6 +1521,9 @@ def update_subscription_if_newer_notification(
         row = conn.execute(
             "SELECT * FROM subscriptions WHERE id = ?", (subscription_id,),
         ).fetchone()
+        if plan_resolver is not None:
+            _sync_plan_cache_in_txn(
+                conn, row["device_id"], plan_resolver)
     return _subscription_row(row)
 
 
