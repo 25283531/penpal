@@ -2156,20 +2156,6 @@ class LetterDetailViewModel(
      * the server allows the next letter only when no user letter for
      * this character is still in_transit (409 unanswered_letter). */
     fun thread(characterId: String) = repository.lettersForCharacter(characterId)
-
-    /** Member early-open by choice (P2). On success the cached row is
-     * replaced and unlocks refresh; the caller reloads the detail. */
-    fun openCharacter(characterId: String, onOpened: () -> Unit = {}) {
-        viewModelScope.launch {
-            repository.openCharacter(characterId)
-                .onSuccess {
-                    _notice.value = Notice(R.string.character_opened)
-                    repository.getUnlocks().onSuccess { _unlocks.value = it }
-                    onOpened()
-                }
-                .onFailure { _notice.value = it.userNotice() }
-        }
-    }
 }
 
 /**
