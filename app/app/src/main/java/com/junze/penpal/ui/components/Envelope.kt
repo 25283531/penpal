@@ -40,7 +40,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.junze.penpal.R
 import com.junze.penpal.data.api.LetterDto
-import com.junze.penpal.ui.theme.HandwrittenStyle
+import com.junze.penpal.ui.theme.characterHandStyle
+import com.junze.penpal.ui.theme.userHandStyle
 import com.junze.penpal.ui.theme.PostmarkIndigo
 import com.junze.penpal.ui.theme.WaxSeal
 import com.junze.penpal.ui.theme.stampColorForCountry
@@ -463,9 +464,19 @@ fun EnvelopeCard(
                             overflow = TextOverflow.Ellipsis
                         )
                         Spacer(modifier = Modifier.height(14.dp))
+                        // Addressee in the sender's hand: a received
+                        // envelope was addressed by the character, a
+                        // sent one by the user.
                         Text(
                             text = stringResource(R.string.envelope_to, addressee),
-                            style = HandwrittenStyle,
+                            style = if (received) {
+                                characterHandStyle(
+                                    letter.characterId, addressee, sizeSp = 22,
+                                    bold = unread
+                                )
+                            } else {
+                                userHandStyle(addressee, sizeSp = 22)
+                            },
                             fontWeight = if (unread) FontWeight.Bold else FontWeight.Medium,
                             color = MaterialTheme.colorScheme.onSurface,
                             maxLines = 1,
@@ -474,7 +485,7 @@ fun EnvelopeCard(
                         if (!received && city.isNotBlank()) {
                             Text(
                                 text = city,
-                                style = HandwrittenStyle.copy(fontSize = 16.sp),
+                                style = userHandStyle(city, sizeSp = 17),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis

@@ -25,6 +25,7 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -74,6 +75,7 @@ import com.junze.penpal.ui.subscription.SubscriptionViewModel
 import com.junze.penpal.ui.privacy.PrivacyViewModel
 import com.junze.penpal.ui.components.Notice
 import com.junze.penpal.ui.nav.Routes
+import com.junze.penpal.ui.theme.LocalCharacterFontsEnabled
 import com.junze.penpal.ui.theme.PenpalTheme
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
@@ -314,7 +316,12 @@ private fun MainScaffold(app: PenpalApp, onLanguageChange: (String) -> Unit) {
     }
 
     val goTab: (String) -> Unit = { route -> navigateToTab(navController, route) }
+    val characterFontsEnabled by app.settings.characterFontsEnabled
+        .collectAsState(initial = true)
 
+    CompositionLocalProvider(
+        LocalCharacterFontsEnabled provides characterFontsEnabled
+    ) {
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         bottomBar = {
@@ -570,4 +577,5 @@ private fun MainScaffold(app: PenpalApp, onLanguageChange: (String) -> Unit) {
             else -> Unit
         }
     }
+    } // CompositionLocalProvider
 }

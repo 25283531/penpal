@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import com.junze.penpal.data.local.LetterTextCrypto
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.UUID
@@ -71,6 +72,58 @@ class SettingsStore(context: Context) {
     val language: Flow<String> = store.data.map { prefs ->
         prefs[KEY_LANGUAGE] ?: LANGUAGE_DEFAULT
     }
+
+    /** Per-character handwriting fonts (P1 §7). Default on; off =
+     * every salutation/signature/envelope in the unified voice. */
+    val characterFontsEnabled: Flow<Boolean> = store.data.map { prefs ->
+        prefs[KEY_CHARACTER_FONTS] ?: true
+    }
+
+    suspend fun saveCharacterFontsEnabled(enabled: Boolean) {
+        store.edit { it[KEY_CHARACTER_FONTS] = enabled }
+    }
+
+    /** Reduce motion (P1 §5.2): the posting animation becomes a
+     * short fade. The system animator-duration setting is honoured
+     * separately in the UI; either one alone reduces motion. */
+    val reduceMotion: Flow<Boolean> = store.data.map { prefs ->
+        prefs[KEY_REDUCE_MOTION] ?: false
+    }
+
+    suspend fun saveReduceMotion(enabled: Boolean) {
+        store.edit { it[KEY_REDUCE_MOTION] = enabled }
+    }
+
+    /**
+     * Unsent letter draft for one character (P1 §5.1), so leaving
+     * the write page by accident never loses a letter. Stored
+     * encrypted with the same Keystore cipher as cached letter text
+     * (audit H5: letter text never sits in plaintext) — a draft is
+     * the most private text in the app. Decrypt failure (key gone /
+     * corrupt) reads as no draft, never as garbage. Cleared on a
+     * successful send; a failed send keeps it for the retry.
+     */
+    fun draftLetter(characterId: String): Flow<String?> = store.data.map { prefs ->
+        prefs[draftKey(characterId)]?.let { encoded ->
+            runCatching { LetterTextCrypto.decrypt(encoded) }.getOrNull()
+        }
+    }
+
+    suspend fun saveDraftLetter(characterId: String, text: String) {
+        if (text.isBlank()) {
+            clearDraftLetter(characterId)
+            return
+        }
+        val encoded = runCatching { LetterTextCrypto.encrypt(text) }.getOrNull() ?: return
+        store.edit { it[draftKey(characterId)] = encoded }
+    }
+
+    suspend fun clearDraftLetter(characterId: String) {
+        store.edit { it.remove(draftKey(characterId)) }
+    }
+
+    private fun draftKey(characterId: String) =
+        stringPreferencesKey("draft_letter_" + characterId)
 
     /**
      * Date (yyyy-MM-dd) of the last automatic update check that got a
@@ -162,5 +215,7 @@ class SettingsStore(context: Context) {
         private val KEY_LANGUAGE = stringPreferencesKey("language")
         private val KEY_LAST_AUTO_UPDATE_CHECK_DATE =
             stringPreferencesKey("last_auto_update_check_date")
+        private val KEY_CHARACTER_FONTS = booleanPreferencesKey("character_fonts_enabled")
+        private val KEY_REDUCE_MOTION = booleanPreferencesKey("reduce_motion")
     }
 }

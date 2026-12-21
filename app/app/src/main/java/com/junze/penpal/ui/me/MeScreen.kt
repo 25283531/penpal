@@ -29,6 +29,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -75,7 +76,7 @@ import kotlinx.coroutines.launch
 
 class MeViewModel(
     private val repository: PenpalRepository,
-    settings: SettingsStore
+    private val settings: SettingsStore
 ) : ViewModel() {
 
     /** Null = no email account on this device. */
@@ -92,6 +93,22 @@ class MeViewModel(
     /** App language ("zh" default, "en"); drives the language switch UI. */
     val language: StateFlow<String> = settings.language
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), LocaleHelper.LANGUAGE_ZH)
+
+    /** Per-character handwriting on/off (P1 §7 accessibility fallback). */
+    val characterFontsEnabled: StateFlow<Boolean> = settings.characterFontsEnabled
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), true)
+
+    fun setCharacterFontsEnabled(enabled: Boolean) {
+        viewModelScope.launch { settings.saveCharacterFontsEnabled(enabled) }
+    }
+
+    /** Reduce motion: posting animation becomes a short fade. */
+    val reduceMotion: StateFlow<Boolean> = settings.reduceMotion
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+
+    fun setReduceMotion(enabled: Boolean) {
+        viewModelScope.launch { settings.saveReduceMotion(enabled) }
+    }
 
     private val _membership = MutableStateFlow<MembershipStatusDto?>(null)
     val membership: StateFlow<MembershipStatusDto?> = _membership
@@ -200,6 +217,8 @@ fun MeScreen(
     val emailVerified by viewModel.emailVerified.collectAsState()
     val displayName by viewModel.displayName.collectAsState()
     val language by viewModel.language.collectAsState()
+    val characterFontsEnabled by viewModel.characterFontsEnabled.collectAsState()
+    val reduceMotion by viewModel.reduceMotion.collectAsState()
 
     val snackbarHostState = remember { SnackbarHostState() }
     val noticeText = notice?.let { stringResource(it.resId, *it.args.toTypedArray()) }
@@ -532,6 +551,20 @@ fun MeScreen(
                             }
                         }
                         Divider(color = MaterialTheme.colorScheme.outlineVariant)
+                        SwitchRow(
+                            title = stringResource(R.string.me_character_fonts),
+                            subtitle = stringResource(R.string.me_character_fonts_hint),
+                            checked = characterFontsEnabled,
+                            onCheckedChange = { viewModel.setCharacterFontsEnabled(it) }
+                        )
+                        Divider(color = MaterialTheme.colorScheme.outlineVariant)
+                        SwitchRow(
+                            title = stringResource(R.string.me_reduce_motion),
+                            subtitle = stringResource(R.string.me_reduce_motion_hint),
+                            checked = reduceMotion,
+                            onCheckedChange = { viewModel.setReduceMotion(it) }
+                        )
+                        Divider(color = MaterialTheme.colorScheme.outlineVariant)
                         val updateBusy = updateState is UpdateUiState.Checking ||
                             updateState is UpdateUiState.Downloading
                         EntryRow(
@@ -602,6 +635,37 @@ fun MeScreen(
                 }
             }
         }
+    }
+}
+
+/** One settings switch row (title + hint + switch). */
+@Composable
+private fun SwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 8.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }
 
