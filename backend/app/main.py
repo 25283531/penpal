@@ -132,14 +132,19 @@ PHOTOS_DIR = Path(__file__).resolve().parent / "static" / "photos"
 # URL handed out when that layer is open for the requesting user
 # (enclosed with a reply, or grandfathered by reply count). Guessing
 # /static/photos/US01/life3.jpg no longer bypasses the layering.
-_PHOTO_URL_TTL_SECONDS = 30 * 24 * 3600
-_photo_secret_cache: str | None = None
+_PHOTO_URL_TTL_DAYS = 7
+_photo_secret_cache: bytes | None = None
 
 
-def _photo_secret() -> str:
+def _photo_secret() -> bytes:
+    """Domain-separated subkey: HMAC(jwt_secret, label), never the
+    raw JWT secret itself, so a photo-URL leak cannot be turned
+    into token forgery (review 2026-12-21 P1)."""
     global _photo_secret_cache
     if _photo_secret_cache is None:
-        _photo_secret_cache = database.get_or_create_jwt_secret()
+        _photo_secret_cache = hmac.new(
+            database.get_or_create_jwt_secret().encode(),
+            b"photo-url-signing", hashlib.sha256).digest()
     return _photo_secret_cache
 
 
@@ -149,9 +154,9 @@ def _sign_photo_url(path: str) -> str:
         return path
     # Day-rounded expiry: the same signed URL all day, so image
     # caches hit across refreshes instead of re-downloading.
-    exp = (int(time.time()) // 86400 + 30) * 86400
+    exp = (int(time.time()) // 86400 + _PHOTO_URL_TTL_DAYS) * 86400
     sig = hmac.new(
-        _photo_secret().encode(), f"{path}:{exp}".encode(),
+        _photo_secret(), f"{path}:{exp}".encode(),
         hashlib.sha256,
     ).hexdigest()[:32]
     return f"{path}?exp={exp}&sig={sig}"
@@ -163,7 +168,7 @@ def _photo_signature_valid(character_id: str, filename: str,
         return False
     path = f"/static/photos/{character_id}/{filename}"
     expected = hmac.new(
-        _photo_secret().encode(), f"{path}:{exp}".encode(),
+        _photo_secret(), f"{path}:{exp}".encode(),
         hashlib.sha256,
     ).hexdigest()[:32]
     return hmac.compare_digest(expected, sig)
@@ -1449,12 +1454,15 @@ def get_unlocks(device_id: str = Depends(get_current_device)):
 def open_character(character_id: str,
                    device_id: str = Depends(get_current_device)):
     """Member early-open by choice (P2): a member (or premium) may
-    open any locked pen pal immediately instead of waiting for the
-    points queue. The grant is permanent. Free accounts get the
-    explicit member_required_for_early_open code — their paths are
-    points (15 tiers cover everyone) and referrals. Opening is the
-    communication right only; how many relationships run at once is
-    still max_active_characters."""
+    open a locked pen pal immediately instead of waiting for the
+    points queue. Member choice opens are capped per rolling
+    30 days and re-lock after expiry unless written to — one
+    month of member must not permanently buy out the roster
+    (review 2026-12-21 P1). Free accounts get the explicit
+    member_required_for_early_open code — their paths are points
+    (15 tiers cover everyone) and referrals. Opening is the
+    communication right only; how many relationships run at once
+    is still max_active_characters."""
     _require_registered(device_id)
     char = database.get_character(character_id)
     if not char:
@@ -1465,6 +1473,13 @@ def open_character(character_id: str,
             403, "member_required_for_early_open",
             "early opening a pen pal by choice needs a membership; "
             "points and referrals also open pen pals")
+    if plan == "member" and character_id not in database.unlocked_character_ids(device_id, plan):
+        if (database.member_choice_opens_last_30d(device_id)
+                >= database.MEMBER_CHOICE_OPENS_PER_30D):
+            raise ApiError(
+                403, "member_choice_quota_exceeded",
+                "member early-open quota for this period is used up; "
+                "points and referrals also open pen pals")
     database.grant_unlock(
         device_id, character_id,
         "premium_choice" if plan == "premium" else "member_choice")

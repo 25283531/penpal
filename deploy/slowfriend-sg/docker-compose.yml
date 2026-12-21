@@ -12,5 +12,8 @@ services:
     environment:
       DATA_DIR: /app/data
       PORT: "7000"
-      CRISIS_REGION: "CN"
-      BILLING_ENVIRONMENT: "sandbox"
+      # Production-safe defaults: overseas crisis resources and real
+      # store billing. Test deployments opt in explicitly via .env
+      # (CRISIS_REGION=CN / BILLING_ENVIRONMENT=sandbox).
+      CRISIS_REGION: "${CRISIS_REGION:-US}"
+      BILLING_ENVIRONMENT: "${BILLING_ENVIRONMENT:-production}"

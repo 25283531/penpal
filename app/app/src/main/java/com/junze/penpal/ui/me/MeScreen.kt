@@ -768,6 +768,12 @@ fun MeScreen(
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
+                        text = stringResource(R.string.font_licenses),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
                         text = stringResource(R.string.version),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant

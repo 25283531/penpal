@@ -40,6 +40,7 @@ enum class ErrorKey {
     TOO_FREQUENT,
     CHARACTER_LOCKED,
     MEMBER_REQUIRED,
+    MEMBER_CHOICE_QUOTA,
     INVALID_REGION,
     LETTER_EMPTY,
     LETTER_TOO_LONG,
@@ -97,6 +98,7 @@ fun ErrorKey.resId(): Int = when (this) {
     ErrorKey.TOO_FREQUENT -> R.string.err_too_frequent
     ErrorKey.CHARACTER_LOCKED -> R.string.err_character_locked
     ErrorKey.MEMBER_REQUIRED -> R.string.err_member_required
+    ErrorKey.MEMBER_CHOICE_QUOTA -> R.string.err_member_choice_quota
     ErrorKey.INVALID_REGION -> R.string.err_invalid_region
     ErrorKey.LETTER_EMPTY -> R.string.err_letter_empty
     ErrorKey.LETTER_TOO_LONG -> R.string.err_letter_too_long
@@ -160,6 +162,7 @@ private fun keyForCode(code: String): ErrorKey? = when (code) {
     "rate_limited" -> ErrorKey.TOO_FREQUENT
     "character_locked" -> ErrorKey.CHARACTER_LOCKED
     "member_required_for_early_open" -> ErrorKey.MEMBER_REQUIRED
+    "member_choice_quota_exceeded" -> ErrorKey.MEMBER_CHOICE_QUOTA
     "invalid_region" -> ErrorKey.INVALID_REGION
     "letter_empty" -> ErrorKey.LETTER_EMPTY
     "letter_too_long" -> ErrorKey.LETTER_TOO_LONG

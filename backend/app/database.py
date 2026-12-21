@@ -2052,15 +2052,24 @@ def sent_photo_ids(device_id: str, character_id: str) -> list[str]:
 
 
 def reply_counts_by_character(device_id: str) -> dict[str, int]:
-    """Delivered AI replies per character for this user (photo-layer
-    grandfathering + album state)."""
+    """Delivered AI replies per character (photo-layer grandfathering
+    + album state), EXCLUDING crisis template replies: a crisis
+    letter carries no enclosed photo, so it must not advance the
+    album layer either (review 2026-12-21 P2). Crisis replies are
+    identified by template text, same as the migration path."""
+    from . import crisis as _crisis
+    counts: dict[str, int] = {}
     with connect() as conn:
         rows = conn.execute(
-            "SELECT character_id, COUNT(*) AS n FROM letters"
-            " WHERE device_id = ? AND direction = 'ai' GROUP BY character_id",
+            "SELECT character_id, text FROM letters"
+            " WHERE device_id = ? AND direction = 'ai'",
             (device_id,),
         ).fetchall()
-    return {r["character_id"]: r["n"] for r in rows}
+    for r in rows:
+        if _crisis.is_crisis_template(decrypt_or_keep(r["text"] or "")):
+            continue
+        counts[r["character_id"]] = counts.get(r["character_id"], 0) + 1
+    return counts
 
 
 def sent_photos_by_character(device_id: str) -> dict[str, list[str]]:
@@ -2918,6 +2927,26 @@ def unlock_sources(device_id: str) -> dict[str, str]:
     return {r["character_id"]: r["source"] for r in rows}
 
 
+# Member early-open by choice is a subscription benefit, not a
+# one-month buyout of the whole roster (review 2026-12-21 P1):
+# at most this many choice opens per rolling 30 days, and a choice
+# grant only stays open after expiry if the user actually wrote
+# to that pen pal (same never-relock rule as premium).
+MEMBER_CHOICE_OPENS_PER_30D = 3
+CHOICE_UNLOCK_SOURCES = ("member_choice", "premium_choice")
+
+
+def member_choice_opens_last_30d(device_id: str) -> int:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM unlocks WHERE device_id = ?"
+            " AND source = 'member_choice'"
+            " AND created_at >= datetime('now', '-30 days')",
+            (device_id,),
+        ).fetchone()
+    return int(row["n"])
+
+
 def grant_unlock(device_id: str, character_id: str, source: str) -> None:
     """Record a permanent unlock grant (idempotent)."""
     with connect() as conn:
@@ -2938,15 +2967,25 @@ def unlocked_character_ids(device_id: str, plan: str = "free") -> list[str]:
     if plan == "premium":
         return [c["id"] for c in CHARACTERS]
     ids = [c["id"] for c in CHARACTERS if c.get("unlocked_by_default")]
+    communicated = communicated_character_ids(device_id)
     with connect() as conn:
         rows = conn.execute(
-            "SELECT character_id FROM unlocks WHERE device_id = ? ORDER BY character_id",
+            "SELECT character_id, source FROM unlocks"
+            " WHERE device_id = ? ORDER BY character_id",
             (device_id,),
         ).fetchall()
     for r in rows:
+        # Choice grants are subscription-scoped: after expiry they
+        # re-lock unless actually written to (communicated arm
+        # below re-adds those permanently). Points/referral grants
+        # are earned and permanent.
+        if (r["source"] in CHOICE_UNLOCK_SOURCES
+                and plan not in ("member", "premium")
+                and r["character_id"] not in communicated):
+            continue
         if r["character_id"] not in ids:
             ids.append(r["character_id"])
-    for cid in communicated_character_ids(device_id):
+    for cid in communicated:
         if cid not in ids:
             ids.append(cid)
     return ids

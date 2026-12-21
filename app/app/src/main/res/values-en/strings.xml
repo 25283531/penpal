@@ -179,6 +179,7 @@
     <string name="privacy_load_failed">Couldn\'t load the Privacy Policy. Please check your network and try again.</string>
     <string name="about_title">About</string>
     <string name="about_text">Slowfriend · Slow letters + fictional pen pals: pick a fictional confidant, write slowly, and wait slowly for the reply.\nAll characters are AI-generated fictional people, not real people; replies are AI-generated and labelled “AI-generated”.\nLetters are stored encrypted — admins can\'t see any individual user\'s content.</string>
+    <string name="font_licenses">Handwriting fonts: Caveat, Patrick Hand, EB Garamond, Kalam, Ma Shan Zheng (SIL OFL 1.1), Special Elite (Apache 2.0); full licences in assets/licenses</string>
     <string name="version">Version 0.2.2</string>
 
     <!-- In-app update (version.json on Alist, DownloadManager, FileProvider install) -->
@@ -397,5 +398,6 @@
     <string name="me_region_current">Current: %1$s</string>
     <string name="me_region_unset">Not set yet — system region is used</string>
     <string name="err_member_required">Opening early needs a membership; points also open pen pals tier by tier</string>
+    <string name="err_member_choice_quota">Member early-open choices for this period are used up; points also open pen pals tier by tier</string>
     <string name="err_invalid_region">Region format: two-letter country code, province/state up to 64 characters</string>
 </resources>

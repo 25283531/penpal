@@ -13,8 +13,10 @@ Tiers:
 
 Unlock benefits (P2, distinct from the simultaneous-active limit):
   free     pen pals open by points / referrals, in queue order
-  member   may additionally open any locked pen pal early, by choice
-           (can_choose_open) — the grant is permanent
+  member   may additionally open locked pen pals early, by choice
+           (can_choose_open), at most 3 per rolling 30 days; a
+           choice grant re-locks after expiry unless actually
+           written to (never-relock, same as premium)
   premium  every pen pal is open (all_characters_open) while premium;
            anyone actually written to stays open forever after
 Opening a pen pal (communication right) is NOT the same as the

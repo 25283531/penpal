@@ -240,10 +240,11 @@ def test_member_choice_open_and_never_relock():
     assert r.status_code == 200, r.text
     assert r.json()["unlocked"] is True
     assert r.json()["unlock_source"] == "member_choice"
-    # Membership ends: the grant is permanent.
+    # Membership ends without writing: choice grant re-locks
+    # (review 2026-12-21 P1 — no one-month roster buyout).
     _expire(device_id, "member")
     r = client.get("/api/v1/characters/HK01", headers=_auth(tok))
-    assert r.json()["unlocked"] is True
+    assert r.json()["unlocked"] is False
 
 
 def test_premium_all_open_and_communicated_never_relocks():
