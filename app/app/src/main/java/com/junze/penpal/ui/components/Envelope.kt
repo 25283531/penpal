@@ -209,12 +209,12 @@ fun Postmark(
     color: Color,
     tilt: Float,
     modifier: Modifier = Modifier,
-    size: Dp = 66.dp
+    diameter: Dp = 66.dp
 ) {
     val ink = color.copy(alpha = 0.88f)
     Box(
         modifier = modifier
-            .size(size)
+            .size(diameter)
             .rotate(tilt),
         contentAlignment = Alignment.Center
     ) {
@@ -491,7 +491,7 @@ fun EnvelopeCard(
                             bottom = if (received) countryCode else "",
                             color = MaterialTheme.colorScheme.primary,
                             tilt = postmarkTilt(letter.id),
-                            size = 62.dp,
+                            diameter = 62.dp,
                             modifier = Modifier.offset(x = (-34).dp, y = 14.dp)
                         )
                     }
@@ -571,7 +571,7 @@ fun EnvelopeCard(
                         bottom = receivingBottom,
                         color = PostmarkIndigo,
                         tilt = postmarkTilt(letter.id, salt = 1),
-                        size = 56.dp
+                        diameter = 56.dp
                     )
                 }
             }

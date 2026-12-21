@@ -1537,7 +1537,7 @@ fun LetterDetailScreen(
                                 },
                                 color = MaterialTheme.colorScheme.primary,
                                 tilt = postmarkTilt(current.id),
-                                size = 58.dp
+                                diameter = 58.dp
                             )
                         }
                         Spacer(modifier = Modifier.height(PenpalSpacing.tight))
