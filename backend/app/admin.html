@@ -99,6 +99,10 @@
   .bar i{display:block; height:100%; background:var(--seal)}
   .item{border:1px solid var(--line); background:var(--card); padding:16px 20px; margin:10px 0}
   .item b{font-family:var(--serif)}
+  .char-item{display:block}
+  .char-head{display:block; margin-bottom:8px; overflow-wrap:anywhere}
+  .char-item textarea{display:block; width:100%; max-width:none; margin:0}
+  .char-item .btn{margin-top:12px}
   .privacy{
     border-left:2px solid var(--seal); background:rgba(247,232,226,.5);
     padding:14px 18px; font-size:13.5px; color:var(--ink-2); margin:0 0 28px;
@@ -549,9 +553,9 @@ async function loadOps() {
 async function loadCharacters() {
   const chars = await api("/api/v1/admin/characters");
   $("characters-list").innerHTML = chars.map(c =>
-    `<div class="item"><b>${esc(c.id)} · ${esc(c.name)}</b> <span class="muted">${esc(c.occupation || "")}</span>` +
+    `<div class="item char-item"><div class="char-head"><b>${esc(c.id)} · ${esc(c.name)}</b> <span class="muted">${esc(c.occupation || "")}</span></div>` +
     `<textarea id="ip-${esc(c.id)}" rows="2" maxlength="500">${esc(c.interaction_personality)}</textarea>` +
-    `<br><button class="btn" data-ip-save="${esc(c.id)}">保存</button></div>`
+    `<button class="btn" data-ip-save="${esc(c.id)}">保存</button></div>`
   ).join("") || `<p class="muted">暂无人物</p>`;
   document.querySelectorAll("[data-ip-save]").forEach(b => b.addEventListener("click", async () => {
     const id = b.getAttribute("data-ip-save");
