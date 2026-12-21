@@ -220,8 +220,8 @@ fun Postmark(
     ) {
         Canvas(modifier = Modifier.matchParentSize()) {
             val stroke = 1.4.dp.toPx()
-            drawCircle(ink, size.minDimension / 2 - stroke, center, style = Stroke(stroke))
-            drawCircle(ink, size.minDimension / 2 - 5.dp.toPx(), center, style = Stroke(stroke * 0.7f))
+            drawCircle(ink, size.width / 2 - stroke, center, style = Stroke(stroke))
+            drawCircle(ink, size.width / 2 - 5.dp.toPx(), center, style = Stroke(stroke * 0.7f))
         }
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
