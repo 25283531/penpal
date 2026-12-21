@@ -19,7 +19,7 @@ Run with: python -m pytest tests/ -q
 """
 import os
 import tempfile
-from datetime import date
+from datetime import date, timedelta
 from unittest.mock import patch
 
 os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="penpal-linking-test-")
@@ -77,7 +77,10 @@ def _seed_legacy_anon(device_id: str) -> dict:
     database.get_or_create_device(device_id, birth_date="1990-01-01")
     database.start_relationship(device_id, "US01", max_active=1)
     letter = database.create_user_letter(
-        device_id, "US01", "你好，我是老版本的匿名笔友。", date.today().isoformat(), True,
+        # Legacy date-only due = end of that day (review2 P2 unified
+        # semantics), so seed yesterday for an already-due letter.
+        device_id, "US01", "你好，我是老版本的匿名笔友。",
+        (date.today() - timedelta(days=1)).isoformat(), True,
     )
     database.award_point(device_id, "write", ref_id=str(letter["id"]))
     database.award_point(device_id, "login")
@@ -127,6 +130,26 @@ def test_register_migrates_legacy_anon_data_and_retires_device():
     r = client.get("/api/v1/characters", headers=_auth(anon_tok))
     assert r.status_code == 401
     assert r.json()["code"] == "unknown_device"
+
+
+def test_register_with_drifted_device_id_token_wins():
+    # Shipped-client bug: stored device_id drifted from the token's
+    # device (first-launch id race). Registration must not 400
+    # device_mismatch — the verified token identifies the device.
+    anon_id = "drift-token-device"
+    anon_tok = _anon(anon_id)
+    _seed_legacy_anon(anon_id)
+    token, code = _captcha()
+    r = client.post("/api/v1/auth/register", json={
+        "email": "drift@example.com", "password": "password123",
+        "birth_date": "1996-06-15", "display_name": "漂移者",
+        "captcha_token": token, "captcha_text": code,
+        "device_id": "drift-stored-id", "device_token": anon_tok,
+    })
+    assert r.status_code == 200, r.text
+    assert r.json()["linked_anonymous_device"] is True
+    assert r.json()["migrated"]["letters_moved"] == 1
+    assert database.device_exists(anon_id) is False
 
 
 def test_register_without_anon_device_still_mints_email_device():

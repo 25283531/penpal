@@ -99,6 +99,10 @@
   .bar i{display:block; height:100%; background:var(--seal)}
   .item{border:1px solid var(--line); background:var(--card); padding:16px 20px; margin:10px 0}
   .item b{font-family:var(--serif)}
+  .char-item{display:block}
+  .char-head{display:block; margin-bottom:8px; overflow-wrap:anywhere}
+  .char-item textarea{display:block; width:100%; max-width:none; margin:0}
+  .char-item .btn{margin-top:12px}
   .privacy{
     border-left:2px solid var(--seal); background:rgba(247,232,226,.5);
     padding:14px 18px; font-size:13.5px; color:var(--ink-2); margin:0 0 28px;
@@ -289,15 +293,17 @@
         <div id="store-config"><p class="muted">加载中…</p></div>
 
         <h3><span class="no">三</span>邮件配置（验证码邮件）</h3>
-        <p class="muted">发件邮箱只用于发送邮箱验证码和找回密码邮件。默认阿里企业邮箱 smtp.qiye.aliyun.com:465（SSL）。未配置发件邮箱时，验证码接口返回 503，App 无法发送验证码。</p>
+        <p class="muted">发件邮箱只用于发送邮箱验证码和找回密码邮件。阿里企业邮箱 smtp.qiye.aliyun.com:465（SSL），用户名填完整邮箱；Resend 用 smtp.resend.com:465，用户名填 resend、密码填 API key、发件人填 support@slowfriend.app。未配置发件邮箱时，验证码接口返回 503，App 无法发送验证码。</p>
         <label>SMTP 服务器</label>
         <input type="text" id="set-smtp.host" placeholder="smtp.qiye.aliyun.com">
         <label>SMTP 端口</label>
         <input type="number" id="set-smtp.port" min="1" max="65535" placeholder="465">
         <label class="check"><input type="checkbox" id="set-smtp.ssl">使用 SSL（465 端口请勾选；587 端口请取消勾选走 STARTTLS）</label>
-        <label>发件邮箱（用户名）</label>
-        <input type="text" id="set-smtp.user" placeholder="name@example.com" autocomplete="off">
-        <label>邮箱密码 / 客户端安全密码</label>
+        <label>SMTP 用户名</label>
+        <input type="text" id="set-smtp.user" placeholder="阿里企业邮箱填完整邮箱；Resend 填 resend" autocomplete="off">
+        <label>发件人地址（From）</label>
+        <input type="text" id="set-smtp.from" placeholder="support@slowfriend.app（留空则用 SMTP 用户名）" autocomplete="off">
+        <label>邮箱密码 / API key</label>
         <input type="password" id="set-smtp.password" autocomplete="off">
         <br><button class="btn" data-save="smtp">保存邮件配置</button>
 
@@ -529,6 +535,7 @@ async function loadSettings() {
   setVal("set-smtp.port", "smtp.port");
   setVal("set-smtp.ssl", "smtp.ssl", true);
   setVal("set-smtp.user", "smtp.user");
+  setVal("set-smtp.from", "smtp.from");
   setVal("set-smtp.password", "smtp.password");
   setVal("set-memory.evolution_enabled", "memory.evolution_enabled", true);
   setVal("set-memory.reflection_enabled", "memory.reflection_enabled", true);
@@ -549,9 +556,9 @@ async function loadOps() {
 async function loadCharacters() {
   const chars = await api("/api/v1/admin/characters");
   $("characters-list").innerHTML = chars.map(c =>
-    `<div class="item"><b>${esc(c.id)} · ${esc(c.name)}</b> <span class="muted">${esc(c.occupation || "")}</span>` +
+    `<div class="item char-item"><div class="char-head"><b>${esc(c.id)} · ${esc(c.name)}</b> <span class="muted">${esc(c.occupation || "")}</span></div>` +
     `<textarea id="ip-${esc(c.id)}" rows="2" maxlength="500">${esc(c.interaction_personality)}</textarea>` +
-    `<br><button class="btn" data-ip-save="${esc(c.id)}">保存</button></div>`
+    `<button class="btn" data-ip-save="${esc(c.id)}">保存</button></div>`
   ).join("") || `<p class="muted">暂无人物</p>`;
   document.querySelectorAll("[data-ip-save]").forEach(b => b.addEventListener("click", async () => {
     const id = b.getAttribute("data-ip-save");
@@ -683,7 +690,7 @@ document.querySelectorAll("[data-save]").forEach(btn => btn.addEventListener("cl
       keys.push(["set-llm.default_provider", "llm.default_provider"]);
       await saveSettings(keys);
     } else if (tab === "smtp") {
-      await saveSettings([["set-smtp.host", "smtp.host"], ["set-smtp.port", "smtp.port"], ["set-smtp.ssl", "smtp.ssl", true], ["set-smtp.user", "smtp.user"], ["set-smtp.password", "smtp.password"]]);
+      await saveSettings([["set-smtp.host", "smtp.host"], ["set-smtp.port", "smtp.port"], ["set-smtp.ssl", "smtp.ssl", true], ["set-smtp.user", "smtp.user"], ["set-smtp.from", "smtp.from"], ["set-smtp.password", "smtp.password"]]);
     } else if (tab === "memory") {
       await saveSettings([["set-memory.evolution_enabled", "memory.evolution_enabled", true], ["set-memory.reflection_enabled", "memory.reflection_enabled", true], ["set-memory.consolidation_interval_days", "memory.consolidation_interval_days"]]);
     }

@@ -39,6 +39,9 @@ enum class ErrorKey {
     DAILY_LIMIT,
     TOO_FREQUENT,
     CHARACTER_LOCKED,
+    MEMBER_REQUIRED,
+    MEMBER_CHOICE_QUOTA,
+    INVALID_REGION,
     LETTER_EMPTY,
     LETTER_TOO_LONG,
     LETTER_INVALID,
@@ -94,6 +97,9 @@ fun ErrorKey.resId(): Int = when (this) {
     ErrorKey.DAILY_LIMIT -> R.string.err_daily_limit
     ErrorKey.TOO_FREQUENT -> R.string.err_too_frequent
     ErrorKey.CHARACTER_LOCKED -> R.string.err_character_locked
+    ErrorKey.MEMBER_REQUIRED -> R.string.err_member_required
+    ErrorKey.MEMBER_CHOICE_QUOTA -> R.string.err_member_choice_quota
+    ErrorKey.INVALID_REGION -> R.string.err_invalid_region
     ErrorKey.LETTER_EMPTY -> R.string.err_letter_empty
     ErrorKey.LETTER_TOO_LONG -> R.string.err_letter_too_long
     ErrorKey.LETTER_INVALID -> R.string.err_letter_invalid
@@ -155,6 +161,9 @@ private fun keyForCode(code: String): ErrorKey? = when (code) {
     "daily_send_limit" -> ErrorKey.DAILY_LIMIT
     "rate_limited" -> ErrorKey.TOO_FREQUENT
     "character_locked" -> ErrorKey.CHARACTER_LOCKED
+    "member_required_for_early_open" -> ErrorKey.MEMBER_REQUIRED
+    "member_choice_quota_exceeded" -> ErrorKey.MEMBER_CHOICE_QUOTA
+    "invalid_region" -> ErrorKey.INVALID_REGION
     "letter_empty" -> ErrorKey.LETTER_EMPTY
     "letter_too_long" -> ErrorKey.LETTER_TOO_LONG
     "invalid_letter" -> ErrorKey.LETTER_INVALID

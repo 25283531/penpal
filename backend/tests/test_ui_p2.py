@@ -1,0 +1,322 @@
+"""Slowfriend UI P2 backend: enclosed photos, layered visibility,
+unlock paths (points cover all 15 / member choice / premium all /
+never re-lock), postmark region, signed photo URLs.
+
+Reply generation is driven through database.create_reply_letter /
+claim_and_create_reply directly (the same insert path the scheduler
+uses), so no LLM is needed.
+"""
+import hashlib
+import os
+import tempfile
+from datetime import datetime, timedelta, timezone
+
+os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="penpal-p2-test-")
+os.environ["JWT_SECRET"] = "test-secret"
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+from app import billing, database  # noqa: E402
+from app.characters import UNLOCK_ORDER  # noqa: E402
+from app.main import app  # noqa: E402
+
+database.init_db()
+client = TestClient(app)
+
+
+def _auth(token):
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _registered(email):
+    from app import email_auth
+
+    token, code, _png = email_auth.create_captcha()
+    r = client.post("/api/v1/auth/register", json={
+        "email": email, "password": "password123",
+        "birth_date": "1996-06-15", "display_name": "阿辉",
+        "captcha_token": token, "captcha_text": code,
+    })
+    assert r.status_code == 200, r.text
+    return r.json()["token"], r.json()["device_id"]
+
+
+def _subscribe(device_id, tier):
+    database.upsert_subscription(
+        device_id=device_id, platform="google",
+        product_id=f"penpal_{tier}_monthly", tier=tier,
+        purchase_token_hash=hashlib.sha256(
+            f"p2-{device_id}-{tier}".encode()).hexdigest(),
+        original_transaction_id=None, status="active",
+        expires_at=(datetime.now(timezone.utc)
+                    + timedelta(days=30)).isoformat(),
+        auto_renew=True,
+    )
+    assert billing.current_tier(device_id) == tier
+
+
+def _expire(device_id, tier):
+    database.upsert_subscription(
+        device_id=device_id, platform="google",
+        product_id=f"penpal_{tier}_monthly", tier=tier,
+        purchase_token_hash=hashlib.sha256(
+            f"p2-{device_id}-{tier}".encode()).hexdigest(),
+        original_transaction_id=None, status="expired",
+        expires_at=(datetime.now(timezone.utc)
+                    - timedelta(days=1)).isoformat(),
+        auto_renew=False,
+    )
+    assert billing.current_tier(device_id) == "free"
+
+
+# ---------- enclosed photos: 2nd / 5th / 9th reply ----------
+
+def test_enclosed_photo_layers_and_no_repeat():
+    _tok, device_id = _registered("p2-photo@example.com")
+    enclosed_at = {}
+    for n in range(1, 13):
+        reply = database.create_reply_letter(
+            device_id, "US01", f"第{n}封回信，慢慢读。")
+        if reply["enclosed_photo"]:
+            enclosed_at[n] = reply["enclosed_photo"]["photo_id"]
+    assert enclosed_at == {2: "US01:life1", 5: "US01:life2", 9: "US01:life3"}
+    assert database.sent_photo_ids(device_id, "US01") == [
+        "US01:life1", "US01:life2", "US01:life3"]
+    # Caption / scene / label travel with the photo.
+    reply2 = [l for l in database.list_thread(device_id, "US01")
+              if l["enclosed_photo"]][0]
+    ep = reply2["enclosed_photo"]
+    assert ep["scene"] == "主生活照"
+    assert ep["caption"] and ep["caption_en"]
+    assert ep["label"] == "AI 生成 · 虚拟人物"
+    assert ep["required_replies"] == 2 and ep["reply_number"] == 2
+
+
+def test_ari_abstract_layers_only_two():
+    _tok, device_id = _registered("p2-ari@example.com")
+    got = []
+    for _ in range(10):
+        reply = database.create_reply_letter(device_id, "AI01", "一封信。")
+        if reply["enclosed_photo"]:
+            got.append(reply["enclosed_photo"]["photo_id"])
+    assert got == ["AI01:life1", "AI01:life2"]
+
+
+def test_crisis_reply_carries_no_photo_then_catches_up():
+    _tok, device_id = _registered("p2-crisis@example.com")
+    # First ordinary reply, then a crisis template as reply #2: the
+    # life1 layer must NOT ride the crisis letter.
+    database.create_reply_letter(device_id, "UK01", "第一封。")
+    user = database.create_user_letter(
+        device_id, "UK01", "我很难受。", "2026-12-21T00:00:00+00:00", False)
+    crisis = database.claim_and_create_reply(
+        device_id, user["id"], "UK01",
+        "我是 AI 生成的虚拟人物，不是心理咨询师。热线 12356。",
+        violation_type="危机转介")
+    assert crisis["enclosed_photo"] is None
+    # Next ordinary reply catches the layer up, exactly once.
+    nxt = database.create_reply_letter(device_id, "UK01", "慢慢来。")
+    assert nxt["enclosed_photo"]["photo_id"] == "UK01:life1"
+    again = database.create_reply_letter(device_id, "UK01", "再一封。")
+    assert again["enclosed_photo"] is None
+
+
+def test_letter_api_enclosed_signed_url_and_places():
+    tok, device_id = _registered("p2-letter@example.com")
+    # Region first so the postmark snapshot carries it.
+    r = client.patch("/api/v1/auth/region", headers=_auth(tok), json={
+        "region_country": "CN", "region_state": "河南"})
+    assert r.status_code == 200, r.text
+    r = client.post("/api/v1/letters", headers=_auth(tok), json={
+        "character_id": "US01", "text": "你好，这是我的第一封信。"})
+    assert r.status_code == 201, r.text
+    sent = r.json()
+    assert sent["sender_place"] == "河南"
+    assert sent["sender_country"] == "CN"
+    assert sent["recipient_country"] == "US"
+    assert "哥伦布" in sent["recipient_place"]
+    assert sent["enclosed_photo"] is None
+    # Two replies: the second encloses life1 with a signed URL.
+    database.create_reply_letter(device_id, "US01", "回信一。")
+    database.create_reply_letter(device_id, "US01", "回信二，夹了相片。")
+    r = client.get("/api/v1/letters?character_id=US01", headers=_auth(tok))
+    replies = [l for l in r.json() if l["direction"] == "ai"]
+    ep = replies[-1]["enclosed_photo"]
+    assert ep["photo_id"] == "US01:life1"
+    assert ep["photo_url"].startswith("/static/photos/US01/life1.jpg?exp=")
+    assert "&sig=" in ep["photo_url"]
+    # The signed URL serves; the unsigned guess does not.
+    assert client.get(ep["photo_url"], headers=_auth(tok)).status_code == 200
+    # Forwarded signed URL without the entitled token: 401.
+    assert client.get(ep["photo_url"]).status_code == 401
+    assert client.get("/static/photos/US01/life1.jpg").status_code == 403
+    assert replies[-1]["sender_country"] == "US"
+    assert replies[-1]["recipient_place"] == "河南"
+
+
+def test_character_photo_layers_per_user():
+    tok, device_id = _registered("p2-layers@example.com")
+    r = client.get("/api/v1/characters/US01", headers=_auth(tok))
+    layers = r.json()["photo_layers"]
+    assert [l["opened"] for l in layers] == [False, False, False]
+    assert all(l["photo_url"] is None for l in layers)
+    assert r.json()["reply_count"] == 0
+    for _ in range(5):
+        database.create_reply_letter(device_id, "US01", "回信。")
+    r = client.get("/api/v1/characters/US01", headers=_auth(tok))
+    layers = r.json()["photo_layers"]
+    assert [l["opened"] for l in layers] == [True, True, False]
+    assert layers[0]["photo_url"].startswith("/static/photos/US01/life1.jpg?")
+    assert layers[0]["scene"] == "主生活照"
+    assert layers[2]["photo_url"] is None and layers[2]["scene"] is None
+    assert r.json()["reply_count"] == 5
+    # Another user still sees nothing open.
+    tok2, _ = _registered("p2-layers2@example.com")
+    r = client.get("/api/v1/characters/US01", headers=_auth(tok2))
+    assert [l["opened"] for l in r.json()["photo_layers"]] == [False] * 3
+
+
+def test_backfill_historical_replies_idempotent():
+    _tok, device_id = _registered("p2-backfill@example.com")
+    # Simulate pre-P2 correspondence: strip enclosed data after
+    # creating 9 replies the P2 way, then backfill.
+    for _ in range(9):
+        database.create_reply_letter(device_id, "CA01", "旧回信。")
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE letters SET enclosed_photo = NULL WHERE device_id = ?",
+            (device_id,))
+        conn.execute(
+            "DELETE FROM enclosed_photos WHERE device_id = ?", (device_id,))
+    database._migrate_enclosed_photos()
+    thread = database.list_thread(device_id, "CA01")
+    got = {i + 1: l["enclosed_photo"]["photo_id"]
+           for i, l in enumerate(thread) if l["enclosed_photo"]}
+    assert got == {2: "CA01:life1", 5: "CA01:life2", 9: "CA01:life3"}
+    # Second run changes nothing.
+    database._migrate_enclosed_photos()
+    assert database.sent_photo_ids(device_id, "CA01") == [
+        "CA01:life1", "CA01:life2", "CA01:life3"]
+
+
+# ---------- unlock paths ----------
+
+def test_points_tiers_cover_all_15():
+    assert len(database.POINTS_UNLOCK_THRESHOLDS) == 15
+    assert database.POINTS_UNLOCK_THRESHOLDS[:2] == (100, 300)
+    assert database.points_unlocks(1600) == 15
+    _tok, device_id = _registered("p2-points@example.com")
+    for i in range(1600):
+        database.award_point(device_id, "write", ref_id=f"p2w{i}")
+    entitled = database.evaluate_unlocks(device_id)
+    assert entitled == UNLOCK_ORDER
+    unlocked = set(database.unlocked_character_ids(device_id))
+    assert set(UNLOCK_ORDER) <= unlocked  # incl. the old "coming soon" 8
+
+
+def test_locked_character_open_paths_explicit():
+    tok, _device_id = _registered("p2-paths@example.com")
+    r = client.get("/api/v1/characters/HK01", headers=_auth(tok))
+    body = r.json()
+    assert body["unlocked"] is False
+    assert body["unlock_state"] == "locked"
+    assert body["can_open_now"] is False
+    paths = body["open_paths"]
+    assert paths["points_threshold"] == 1600  # last in queue, still a path
+    assert paths["points_remaining"] > 0
+    assert paths["member_choice"] is False
+    assert paths["premium_all_open"] is False
+
+
+def test_member_choice_open_and_never_relock():
+    tok, device_id = _registered("p2-member@example.com")
+    # Free: explicit refusal code.
+    r = client.post("/api/v1/unlocks/HK01/open", headers=_auth(tok))
+    assert r.status_code == 403
+    assert r.json()["code"] == "member_required_for_early_open"
+    # Member: choose any locked pen pal, out of queue order.
+    _subscribe(device_id, "member")
+    r = client.get("/api/v1/characters/HK01", headers=_auth(tok))
+    assert r.json()["can_open_now"] is True
+    r = client.post("/api/v1/unlocks/HK01/open", headers=_auth(tok))
+    assert r.status_code == 200, r.text
+    assert r.json()["unlocked"] is True
+    assert r.json()["unlock_source"] == "member_choice"
+    # Membership ends without writing: choice grant re-locks
+    # (review 2026-12-21 P1 — no one-month roster buyout).
+    _expire(device_id, "member")
+    r = client.get("/api/v1/characters/HK01", headers=_auth(tok))
+    assert r.json()["unlocked"] is False
+
+
+def test_premium_all_open_and_communicated_never_relocks():
+    tok, device_id = _registered("p2-premium@example.com")
+    _subscribe(device_id, "premium")
+    r = client.get("/api/v1/characters", headers=_auth(tok))
+    assert all(c["unlocked"] for c in r.json())
+    assert len(r.json()) == 21
+    # Write to a queue-tail pen pal while premium.
+    r = client.post("/api/v1/letters", headers=_auth(tok), json={
+        "character_id": "TW02", "text": "你好，台中的朋友。"})
+    assert r.status_code == 201, r.text
+    # Premium ends: TW02 (written to) stays open, others re-lock.
+    _expire(device_id, "premium")
+    r = client.get("/api/v1/characters/TW02", headers=_auth(tok))
+    assert r.json()["unlocked"] is True
+    r = client.get("/api/v1/characters/HK01", headers=_auth(tok))
+    assert r.json()["unlocked"] is False
+
+
+def test_membership_fields_distinguish_open_vs_active():
+    tok, device_id = _registered("p2-fields@example.com")
+    r = client.get("/api/v1/membership/status", headers=_auth(tok))
+    assert r.json()["can_choose_open"] is False
+    assert r.json()["all_characters_open"] is False
+    assert r.json()["max_active_characters"] == 1
+    _subscribe(device_id, "member")
+    r = client.get("/api/v1/membership/status", headers=_auth(tok))
+    assert r.json()["can_choose_open"] is True
+    assert r.json()["all_characters_open"] is False
+    assert r.json()["max_active_characters"] == 1  # still 1 at a time
+    r = client.get("/api/v1/billing/entitlement", headers=_auth(tok))
+    assert r.json()["can_choose_open"] is True
+    assert r.json()["all_characters_open"] is False
+    r = client.get("/api/v1/unlocks", headers=_auth(tok))
+    assert r.json()["plan"] == "member"
+    assert r.json()["can_choose_open"] is True
+    assert len(r.json()["thresholds"]["points"]) == 15
+
+
+# ---------- region ----------
+
+def test_region_system_report_then_user_wins():
+    r = client.post("/api/v1/auth/device", json={
+        "device_id": "p2-region-anon", "region_country": "cn",
+        "region_state": "河南"})
+    assert r.status_code == 200, r.text
+    assert database.device_region("p2-region-anon")["region_country"] == "CN"
+    # A later system report does not overwrite the filled region.
+    client.post("/api/v1/auth/device", json={
+        "device_id": "p2-region-anon", "region_country": "US",
+        "region_state": "Ohio"})
+    assert database.device_region("p2-region-anon")["region_country"] == "CN"
+
+    tok, device_id = _registered("p2-region@example.com")
+    r = client.patch("/api/v1/auth/region", headers=_auth(tok), json={
+        "region_country": "US", "region_state": "Ohio"})
+    assert r.status_code == 200, r.text
+    assert r.json()["region_country"] == "US"
+    assert r.json()["region_state"] == "Ohio"
+    assert r.json()["region_source"] == "user"
+    # System report never overwrites a user setting.
+    database.set_device_region(device_id, "CN", "河南", source="system")
+    assert database.device_region(device_id)["region_country"] == "US"
+    # Malformed country is refused with a stable code.
+    r = client.patch("/api/v1/auth/region", headers=_auth(tok), json={
+        "region_country": "USA", "region_state": None})
+    assert r.status_code == 422 or r.json().get("code") == "invalid_region"
+    # Clearing works and sticks.
+    r = client.patch("/api/v1/auth/region", headers=_auth(tok), json={
+        "region_country": None, "region_state": None})
+    assert r.status_code == 200
+    assert r.json()["region_country"] is None

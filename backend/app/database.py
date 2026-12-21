@@ -45,7 +45,10 @@ import sqlite3
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from .characters import BY_ID, CHARACTERS, EN_FIELDS, UNLOCK_ORDER, placeholder_photos
+from .characters import (
+    BY_ID, CHARACTERS, EN_FIELDS, UNLOCK_ORDER, enclosed_photo_catalog,
+    placeholder_photos,
+)
 from .lang import EN as LANG_EN, detect_language
 from .config import settings
 from .crypto import decrypt_or_keep, encrypt_text, is_encrypted
@@ -91,6 +94,12 @@ CREATE TABLE IF NOT EXISTS devices (
     -- revokes all previously issued tokens for the device (logout /
     -- password change / reset). 0 = pre-versioning rows.
     token_version INTEGER NOT NULL DEFAULT 0,
+    -- P2 postmark region: country (ISO alpha-2) + province/state only,
+    -- never a precise city. region_source: 'system' (locale report,
+    -- fills only while unset) or 'user' (account setting, wins).
+    region_country TEXT,
+    region_state TEXT,
+    region_source TEXT,
     created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS characters (
@@ -144,8 +153,29 @@ CREATE TABLE IF NOT EXISTS letters (
     read_at TEXT,
     user_read_at TEXT,
     character_read_at TEXT,
+    -- P2: photo enclosed with an AI reply (JSON: photo_id/layer/scene/
+    -- caption/label/required_replies/reply_number; URL signed at the
+    -- API boundary, never stored signed) + postmark place snapshots
+    -- (sender/recipient place + country at send time; user side is
+    -- country + province/state only).
+    enclosed_photo TEXT,
+    sender_place TEXT,
+    sender_country TEXT,
+    recipient_place TEXT,
+    recipient_country TEXT,
     created_at TEXT NOT NULL,
     replied_at TEXT
+);
+-- P2: photos already sent to a user, one row per (device, character,
+-- photo) — the no-repeat record for enclosed photos. letter_id is the
+-- reply the photo travelled with.
+CREATE TABLE IF NOT EXISTS enclosed_photos (
+    device_id TEXT NOT NULL,
+    character_id TEXT NOT NULL,
+    photo_id TEXT NOT NULL,
+    letter_id INTEGER,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (device_id, character_id, photo_id)
 );
 CREATE TABLE IF NOT EXISTS memories (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -258,6 +288,8 @@ CREATE TABLE IF NOT EXISTS users (
     birth_date TEXT,
     device_id TEXT UNIQUE NOT NULL,
     display_name TEXT,
+    region_country TEXT,
+    region_state TEXT,
     created_at TEXT NOT NULL
 );
 -- M1: email verification / reset codes (SHA256 of the code only, never the code)
@@ -402,6 +434,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "smtp.port": "465",
     "smtp.ssl": "1",
     "smtp.user": "",
+    "smtp.from": "",
     "smtp.password": "",
     "memory.evolution_enabled": "1",
     "memory.reflection_enabled": "1",
@@ -438,6 +471,7 @@ def init_db() -> None:
     _migrate_remove_domestic_characters()
     _seed_characters()
     _migrate_encryption()
+    _migrate_enclosed_photos()
     _seed_content()
 
 
@@ -451,6 +485,11 @@ def _migrate_columns() -> None:
         "letters": [
             ("user_read_at", "TEXT"),
             ("character_read_at", "TEXT"),
+            ("enclosed_photo", "TEXT"),
+            ("sender_place", "TEXT"),
+            ("sender_country", "TEXT"),
+            ("recipient_place", "TEXT"),
+            ("recipient_country", "TEXT"),
         ],
         "characters": [
             ("interaction_personality", "TEXT"),
@@ -472,10 +511,15 @@ def _migrate_columns() -> None:
         "users": [
             ("display_name", "TEXT"),
             ("birth_date", "TEXT"),
+            ("region_country", "TEXT"),
+            ("region_state", "TEXT"),
         ],
         "devices": [
             ("birth_date", "TEXT"),
             ("token_version", "INTEGER NOT NULL DEFAULT 0"),
+            ("region_country", "TEXT"),
+            ("region_state", "TEXT"),
+            ("region_source", "TEXT"),
         ],
         "subscriptions": [
             ("last_notification_uuid", "TEXT"),
@@ -1139,7 +1183,8 @@ def get_device(device_id: str) -> dict | None:
     with connect() as conn:
         row = conn.execute(
             "SELECT device_id, age, minor_mode, plan, emergency_contact,"
-            " birth_date, token_version, created_at"
+            " birth_date, token_version, region_country, region_state,"
+            " region_source, created_at"
             " FROM devices WHERE device_id = ?",
             (device_id,),
         ).fetchone()
@@ -1230,6 +1275,76 @@ def bump_token_version(device_id: str) -> int:
             (device_id,),
         ).fetchone()
     return row["token_version"] if row else 0
+
+
+# ---- postmark region (P2: country + province/state, never city) ----
+
+_REGION_COUNTRY_RE = re.compile(r"^[A-Za-z]{2}$")
+
+
+def normalize_region(country, state) -> tuple[str | None, str | None]:
+    """Validate a region pair. Country is ISO alpha-2 (stored upper);
+    state/province is free text up to 64 chars. Empty means unset.
+    Raises ValueError on a malformed country / overlong state."""
+    c = str(country).strip().upper() if country else None
+    if c == "":
+        c = None
+    if c is not None and not _REGION_COUNTRY_RE.match(c):
+        raise ValueError("region_country must be an ISO alpha-2 code")
+    st = str(state).strip() if state else None
+    if st == "":
+        st = None
+    if st is not None and len(st) > 64:
+        raise ValueError("region_state is too long (max 64 chars)")
+    return c, st
+
+
+def device_region(device_id: str) -> dict:
+    """{region_country, region_state, region_source} for a device
+    (all None when unset / unknown device)."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT region_country, region_state, region_source"
+            " FROM devices WHERE device_id = ?", (device_id,),
+        ).fetchone()
+    if not row:
+        return {"region_country": None, "region_state": None,
+                "region_source": None}
+    return dict(row)
+
+
+def set_device_region(device_id: str, country, state,
+                      source: str = "user") -> dict:
+    """Store the postmark region. A 'system' report (device locale)
+    only fills while unset and never overwrites a user-set region;
+    a 'user' setting (account page) always wins, including clearing
+    both fields. The users row mirrors the value for the account."""
+    c, st = normalize_region(country, state)
+    current = device_region(device_id)
+    if source == "system" and (
+            current["region_source"] == "user"
+            or current["region_country"] or current["region_state"]):
+        return current
+    with connect() as conn:
+        conn.execute(
+            "UPDATE devices SET region_country = ?, region_state = ?,"
+            " region_source = ? WHERE device_id = ?",
+            (c, st, source, device_id),
+        )
+        conn.execute(
+            "UPDATE users SET region_country = ?, region_state = ?"
+            " WHERE device_id = ?",
+            (c, st, device_id),
+        )
+    return device_region(device_id)
+
+
+def region_label(country, state) -> str:
+    """Postmark place for the user side: province/state when known,
+    else the country code, else "" (never an invented city)."""
+    if state:
+        return str(state)
+    return str(country) if country else ""
 
 
 def _sync_plan_cache_in_txn(conn, device_id: str, plan_resolver) -> str:
@@ -1741,32 +1856,146 @@ def reconnect_relationship(device_id: str, character_id: str, max_active: int) -
 LETTER_COLUMNS = (
     "id, device_id, character_id, direction, text, status, reply_due_at,"
     " is_first, ai_generated, read_at, user_read_at, character_read_at,"
-    " created_at, replied_at"
+    " enclosed_photo, sender_place, sender_country, recipient_place,"
+    " recipient_country, created_at, replied_at"
 )
+
+
+def _decode_letter(row: dict) -> dict:
+    """Letter row with enclosed_photo JSON decoded (None when the
+    reply carried no photo / legacy row)."""
+    raw = row.get("enclosed_photo")
+    if isinstance(raw, str) and raw:
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            parsed = None
+        row["enclosed_photo"] = parsed if isinstance(parsed, dict) else None
+    elif not isinstance(raw, dict):
+        row["enclosed_photo"] = None
+    return row
+
+
+def _character_place(conn, character_id: str) -> tuple[str | None, str | None]:
+    """(place, country) postmark snapshot for a character: its city
+    as seeded, country from the id prefix (AI01 = digital, no country)."""
+    row = conn.execute(
+        "SELECT city FROM characters WHERE id = ?", (character_id,)
+    ).fetchone()
+    city = (row["city"] if row else None) or (BY_ID.get(character_id) or {}).get("city")
+    prefix = "".join(ch for ch in character_id if ch.isalpha()).upper()
+    country = prefix if prefix and prefix != "AI" else None
+    return city, country
+
+
+def _user_place(conn, device_id: str) -> tuple[str | None, str | None]:
+    """(place, country) for the user side: province/state (or country
+    code) + country — never a precise city, blank when unset."""
+    row = conn.execute(
+        "SELECT region_country, region_state FROM devices WHERE device_id = ?",
+        (device_id,),
+    ).fetchone()
+    if not row:
+        return None, None
+    place = region_label(row["region_country"], row["region_state"]) or None
+    return place, row["region_country"]
 
 
 def create_user_letter(
     device_id: str, character_id: str, text: str, reply_due_at: str, is_first: bool,
 ) -> dict:
     with connect() as conn:
+        sender_place, sender_country = _user_place(conn, device_id)
+        recipient_place, recipient_country = _character_place(conn, character_id)
         cur = conn.execute(
             "INSERT INTO letters (device_id, character_id, direction, text, status,"
-            " reply_due_at, is_first, ai_generated, created_at)"
-            " VALUES (?, ?, 'user', ?, 'in_transit', ?, ?, 0, datetime('now'))",
-            (device_id, character_id, encrypt_text(text), reply_due_at, 1 if is_first else 0),
+            " reply_due_at, is_first, ai_generated, sender_place, sender_country,"
+            " recipient_place, recipient_country, created_at)"
+            " VALUES (?, ?, 'user', ?, 'in_transit', ?, ?, 0, ?, ?, ?, ?, datetime('now'))",
+            (device_id, character_id, encrypt_text(text), reply_due_at,
+             1 if is_first else 0, sender_place, sender_country,
+             recipient_place, recipient_country),
         )
         letter_id = cur.lastrowid
     return get_letter(device_id, letter_id)
 
 
-def _insert_reply_letter(conn, device_id: str, character_id: str, text: str) -> int:
+def _catalog_for(conn, character_id: str) -> list[dict]:
+    """Enclosed-photo catalog honouring candid stock in the DB row
+    (the seed ships candid empty; stocked rows join automatically)."""
+    row = conn.execute(
+        "SELECT candid_photos FROM characters WHERE id = ?", (character_id,)
+    ).fetchone()
+    candid = []
+    if row:
+        try:
+            parsed = json.loads(row["candid_photos"] or "[]")
+        except ValueError:
+            parsed = []
+        if isinstance(parsed, list):
+            candid = parsed
+    if not candid:
+        candid = (BY_ID.get(character_id) or {}).get("candid_photos") or []
+    return enclosed_photo_catalog({"id": character_id, "candid_photos": candid})
+
+
+def _pick_enclosed_photo(conn, device_id: str, character_id: str,
+                         reply_number: int) -> dict | None:
+    """The next photo due to travel with reply #reply_number: the
+    earliest catalog layer whose threshold is reached and which was
+    never sent to this user (enclosed_photos is the no-repeat record).
+    One photo per reply; a user who predates P2 catches up one layer
+    per subsequent reply instead of receiving three at once."""
+    sent = {
+        r["photo_id"] for r in conn.execute(
+            "SELECT photo_id FROM enclosed_photos"
+            " WHERE device_id = ? AND character_id = ?",
+            (device_id, character_id),
+        ).fetchall()
+    }
+    for entry in _catalog_for(conn, character_id):
+        if entry["required_replies"] <= reply_number \
+                and entry["photo_id"] not in sent:
+            return {**entry, "reply_number": reply_number}
+    return None
+
+
+def _insert_reply_letter(conn, device_id: str, character_id: str, text: str,
+                         enclose_photo: bool = True) -> int:
+    """Insert an AI reply inside the caller's transaction, enclosing
+    the due photo layer (2nd/5th/9th reply) and recording it in
+    enclosed_photos in the SAME transaction — a rollback can never
+    leave a photo marked sent without its letter, or vice versa.
+    Crisis template replies pass enclose_photo=False: no photo
+    travels with a crisis letter; the layer catches up next reply."""
+    reply_number = conn.execute(
+        "SELECT COUNT(*) FROM letters WHERE device_id = ?"
+        " AND character_id = ? AND direction = 'ai'",
+        (device_id, character_id),
+    ).fetchone()[0] + 1
+    enclosed = (_pick_enclosed_photo(conn, device_id, character_id, reply_number)
+                if enclose_photo else None)
+    sender_place, sender_country = _character_place(conn, character_id)
+    recipient_place, recipient_country = _user_place(conn, device_id)
     cur = conn.execute(
         "INSERT INTO letters (device_id, character_id, direction, text, status,"
-        " reply_due_at, is_first, ai_generated, created_at)"
-        " VALUES (?, ?, 'ai', ?, 'delivered', NULL, 0, 1, datetime('now'))",
-        (device_id, character_id, encrypt_text(text)),
+        " reply_due_at, is_first, ai_generated, enclosed_photo, sender_place,"
+        " sender_country, recipient_place, recipient_country, created_at)"
+        " VALUES (?, ?, 'ai', ?, 'delivered', NULL, 0, 1, ?, ?, ?, ?, ?,"
+        " datetime('now'))",
+        (device_id, character_id, encrypt_text(text),
+         json.dumps(enclosed, ensure_ascii=False) if enclosed else None,
+         sender_place, sender_country, recipient_place, recipient_country),
     )
-    return cur.lastrowid
+    reply_id = cur.lastrowid
+    if enclosed:
+        conn.execute(
+            "INSERT OR IGNORE INTO enclosed_photos"
+            " (device_id, character_id, photo_id, letter_id, created_at)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (device_id, character_id, enclosed["photo_id"], reply_id, _now_iso()),
+        )
+    return reply_id
 
 
 def create_reply_letter(device_id: str, character_id: str, text: str) -> dict:
@@ -1804,8 +2033,112 @@ def claim_and_create_reply(
             return None
         if violation_type:
             _record_violation(conn, violation_type)
-        reply_id = _insert_reply_letter(conn, device_id, character_id, text)
+        reply_id = _insert_reply_letter(
+            conn, device_id, character_id, text,
+            enclose_photo=violation_type is None,
+        )
     return get_letter(device_id, reply_id)
+
+
+def sent_photo_ids(device_id: str, character_id: str) -> list[str]:
+    """Photo ids already enclosed to this user by this character."""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT photo_id FROM enclosed_photos"
+            " WHERE device_id = ? AND character_id = ? ORDER BY created_at",
+            (device_id, character_id),
+        ).fetchall()
+    return [r["photo_id"] for r in rows]
+
+
+def reply_counts_by_character(device_id: str) -> dict[str, int]:
+    """Delivered AI replies per character (photo-layer grandfathering
+    + album state), EXCLUDING crisis template replies: a crisis
+    letter carries no enclosed photo, so it must not advance the
+    album layer either (review 2026-12-21 P2). Crisis replies are
+    identified by template text, same as the migration path."""
+    from . import crisis as _crisis
+    counts: dict[str, int] = {}
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT character_id, text FROM letters"
+            " WHERE device_id = ? AND direction = 'ai'",
+            (device_id,),
+        ).fetchall()
+    for r in rows:
+        if _crisis.is_crisis_template(decrypt_or_keep(r["text"] or "")):
+            continue
+        counts[r["character_id"]] = counts.get(r["character_id"], 0) + 1
+    return counts
+
+
+def sent_photos_by_character(device_id: str) -> dict[str, list[str]]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT character_id, photo_id FROM enclosed_photos"
+            " WHERE device_id = ? ORDER BY created_at",
+            (device_id,),
+        ).fetchall()
+    out: dict[str, list[str]] = {}
+    for r in rows:
+        out.setdefault(r["character_id"], []).append(r["photo_id"])
+    return out
+
+
+def _migrate_enclosed_photos() -> None:
+    """Backfill enclosed photos for correspondence predating P2:
+    the 2nd / 5th / 9th historical reply of each (device, character)
+    gains its layer photo + no-repeat record, so the album and the
+    letter itself agree. Idempotent — a photo already recorded (or a
+    letter already carrying one) is never reassigned. Crisis template
+    replies are skipped as carriers (the layer lands on the next
+    ordinary reply via the normal catch-up), detected by the fixed
+    template's hotline wording after decryption."""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT id, device_id, character_id, text, enclosed_photo"
+            " FROM letters WHERE direction = 'ai' ORDER BY device_id,"
+            " character_id, id"
+        ).fetchall()
+        sent = {
+            (r["device_id"], r["character_id"], r["photo_id"])
+            for r in conn.execute(
+                "SELECT device_id, character_id, photo_id FROM enclosed_photos"
+            ).fetchall()
+        }
+        counters: dict[tuple[str, str], int] = {}
+        catalogs: dict[str, list[dict]] = {}
+        for r in rows:
+            key = (r["device_id"], r["character_id"])
+            counters[key] = counters.get(key, 0) + 1
+            if r["enclosed_photo"]:
+                continue
+            cid = r["character_id"]
+            if cid not in catalogs:
+                catalogs[cid] = _catalog_for(conn, cid)
+            due = next(
+                (e for e in catalogs[cid]
+                 if e["required_replies"] == counters[key]
+                 and (r["device_id"], cid, e["photo_id"]) not in sent),
+                None,
+            )
+            if due is None:
+                continue
+            text = decrypt_or_keep(r["text"] or "")
+            if "不是心理咨询师" in text or "not a therapist" in text:
+                continue  # crisis carrier: catch up on a later reply
+            enclosed = {**due, "reply_number": counters[key]}
+            conn.execute(
+                "UPDATE letters SET enclosed_photo = ? WHERE id = ?",
+                (json.dumps(enclosed, ensure_ascii=False), r["id"]),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO enclosed_photos"
+                " (device_id, character_id, photo_id, letter_id, created_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (r["device_id"], cid, due["photo_id"], r["id"], _now_iso()),
+            )
+            sent.add((r["device_id"], cid, due["photo_id"]))
 
 
 def get_letter(device_id: str, letter_id: int) -> dict | None:
@@ -1814,7 +2147,7 @@ def get_letter(device_id: str, letter_id: int) -> dict | None:
             f"SELECT {LETTER_COLUMNS} FROM letters WHERE device_id = ? AND id = ?",
             (device_id, letter_id),
         ).fetchone()
-    return _decrypt_row(dict(row)) if row else None
+    return _decode_letter(_decrypt_row(dict(row))) if row else None
 
 
 def list_thread(device_id: str, character_id: str) -> list[dict]:
@@ -1825,7 +2158,7 @@ def list_thread(device_id: str, character_id: str) -> list[dict]:
             " WHERE device_id = ? AND character_id = ? ORDER BY id ASC",
             (device_id, character_id),
         ).fetchall()
-    return _decrypt_rows([dict(r) for r in rows])
+    return [_decode_letter(r) for r in _decrypt_rows([dict(r) for r in rows])]
 
 
 def list_all_letters(device_id: str) -> list[dict]:
@@ -1834,7 +2167,7 @@ def list_all_letters(device_id: str) -> list[dict]:
             f"SELECT {LETTER_COLUMNS} FROM letters WHERE device_id = ? ORDER BY id DESC",
             (device_id,),
         ).fetchall()
-    return _decrypt_rows([dict(r) for r in rows])
+    return [_decode_letter(r) for r in _decrypt_rows([dict(r) for r in rows])]
 
 
 def outstanding_letter(device_id: str, character_id: str) -> dict | None:
@@ -1847,7 +2180,7 @@ def outstanding_letter(device_id: str, character_id: str) -> dict | None:
             " AND status = 'in_transit' ORDER BY id DESC LIMIT 1",
             (device_id, character_id),
         ).fetchone()
-    return _decrypt_row(dict(row)) if row else None
+    return _decode_letter(_decrypt_row(dict(row))) if row else None
 
 
 def count_user_letters(device_id: str, character_id: str) -> int:
@@ -1872,16 +2205,34 @@ def count_today_sends(device_id: str, day: str | None = None) -> int:
     return row[0]
 
 
+def _due_bound(day: str) -> str:
+    """Normalize a due-check bound for lexicographic comparison with
+    stored reply_due_at values (new rows: full UTC ISO timestamps;
+    legacy rows: date-only, due that day). A date-only bound means
+    "end of that day" (internal/test time simulation); a timestamp
+    bound is used as-is. Legacy date-only stored values are read as end of that day
+    (same as membership.delivery_stage) via the CASE in the due
+    queries — one semantics everywhere (review2 P2)."""
+    text = str(day).strip()
+    if len(text) == 10:
+        return text + "T23:59:59+00:00"
+    return text
+
+
 def due_user_letters(device_id: str, day: str) -> list[dict]:
-    """In-transit user letters whose reply is due on or before `day`."""
+    """In-transit user letters whose reply is due at or before `day`
+    (a UTC timestamp, or a date meaning end of that day)."""
     with connect() as conn:
         rows = conn.execute(
             f"SELECT {LETTER_COLUMNS} FROM letters"
             " WHERE device_id = ? AND direction = 'user' AND status = 'in_transit'"
-            " AND reply_due_at IS NOT NULL AND reply_due_at <= ? ORDER BY id ASC",
-            (device_id, day),
+            " AND reply_due_at IS NOT NULL AND"
+            " (CASE WHEN length(reply_due_at) = 10"
+            "  THEN reply_due_at || 'T23:59:59+00:00'"
+            "  ELSE reply_due_at END) <= ? ORDER BY id ASC",
+            (device_id, _due_bound(day)),
         ).fetchall()
-    return _decrypt_rows([dict(r) for r in rows])
+    return [_decode_letter(r) for r in _decrypt_rows([dict(r) for r in rows])]
 
 
 def devices_with_due_letters(day: str) -> list[str]:
@@ -1894,8 +2245,11 @@ def devices_with_due_letters(day: str) -> list[str]:
         rows = conn.execute(
             "SELECT DISTINCT device_id FROM letters"
             " WHERE direction = 'user' AND status = 'in_transit'"
-            " AND reply_due_at IS NOT NULL AND reply_due_at <= ? ORDER BY device_id",
-            (day,),
+            " AND reply_due_at IS NOT NULL AND"
+            " (CASE WHEN length(reply_due_at) = 10"
+            "  THEN reply_due_at || 'T23:59:59+00:00'"
+            "  ELSE reply_due_at END) <= ? ORDER BY device_id",
+            (_due_bound(day),),
         ).fetchall()
     return [r["device_id"] for r in rows]
 
@@ -2408,7 +2762,14 @@ def events_since(device_id: str, character_id: str, since: str | None) -> dict:
 # ---- points / unlocks / referrals ----
 
 POINT_RULES = {"write": 1, "read": 1, "login": 1}
-POINTS_UNLOCK_THRESHOLDS = (100, 300)  # 100 -> 1 character, 300 -> another 1
+# P2: points tiers cover ALL 15 locked pen pals on their own (the
+# first two keep their historical 100 / 300 values; each further
+# tier is +100). Referrals and membership only accelerate / bypass
+# the queue — nobody is left with "coming soon" and no path.
+POINTS_UNLOCK_THRESHOLDS = (
+    100, 300, 400, 500, 600, 700, 800, 900,
+    1000, 1100, 1200, 1300, 1400, 1500, 1600,
+)
 REFERRAL_MILESTONES = ((1, 1), (10, 2), (30, 3), (40, 4), (50, 5))  # (referrals, cumulative unlocks)
 
 
@@ -2422,7 +2783,7 @@ def referral_unlocks(referral_count: int) -> int:
 
 
 def points_unlocks(points: int) -> int:
-    """Points unlocks: 100 points -> 1, 300 points -> another 1 (max 2)."""
+    """Points unlocks: one per threshold reached, up to all 15."""
     return sum(1 for t in POINTS_UNLOCK_THRESHOLDS if points >= t)
 
 
@@ -2525,48 +2886,115 @@ def mark_referral_successful(referred_device_id: str) -> None:
 
 def evaluate_unlocks(device_id: str, grant: bool = True) -> list[str]:
     """Grant unlock rows for newly entitled characters (in UNLOCK_ORDER).
-    Entitlement = points unlocks + referral unlocks. Only 7 unlock
-    slots exist today (2 points + 5 referral), so entitlement reaches
-    at most the first 7 of UNLOCK_ORDER; the rest stay locked until
-    more unlock paths are added (or a store subscription grants them).
-    The function returns the entitled character ids and grants rows
-    for any that are seeded (all 20 are seeded now)."""
-    entitled_n = points_unlocks(points_balance(device_id)) + referral_unlocks(referral_count(device_id))
+    Entitlement = points unlocks (15 tiers, covers everyone) +
+    referral unlocks (accelerates the same queue), capped at the 15
+    locked pen pals. Member choice / premium grants live in
+    grant_member_open / unlocked_character_ids(plan=...)."""
+    entitled_n = min(
+        len(UNLOCK_ORDER),
+        points_unlocks(points_balance(device_id))
+        + referral_unlocks(referral_count(device_id)),
+    )
     entitled = UNLOCK_ORDER[:entitled_n]
     if not grant:
         # Read-only evaluation (anonymous devices): compute
         # entitlement without writing unlock rows.
         return entitled
     now = _now_iso()
-    granted: list[str] = []
     with connect() as conn:
         for cid in entitled:
-            if get_character(cid) is None:
-                continue
             conn.execute(
                 "INSERT OR IGNORE INTO unlocks (device_id, character_id, source, created_at)"
                 " VALUES (?, ?, 'points_or_referral', ?)",
                 (device_id, cid, now),
             )
-            granted.append(cid)
     return entitled
 
 
-def unlocked_character_ids(device_id: str) -> list[str]:
-    """Characters this device may choose: the default-unlocked set
-    (`unlocked_by_default`, 6 regional reps + Ari) + granted unlocks. Locked
-    characters (UNLOCK_ORDER unless granted) are NEVER in this list just
-    because they are seeded — CHARACTERS is the full catalogue, not
-    the default pool."""
-    ids = [c["id"] for c in CHARACTERS if c.get("unlocked_by_default")]
+def communicated_character_ids(device_id: str) -> list[str]:
+    """Characters this user has actually written to. Once written to,
+    a pen pal NEVER re-locks — subscription expiry only stops new
+    early opens and the faster reply pace."""
     with connect() as conn:
         rows = conn.execute(
-            "SELECT character_id FROM unlocks WHERE device_id = ? ORDER BY character_id",
+            "SELECT DISTINCT character_id FROM letters"
+            " WHERE device_id = ? AND direction = 'user' ORDER BY character_id",
+            (device_id,),
+        ).fetchall()
+    return [r["character_id"] for r in rows]
+
+
+def unlock_sources(device_id: str) -> dict[str, str]:
+    """character_id -> grant source for stored unlock rows."""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT character_id, source FROM unlocks WHERE device_id = ?",
+            (device_id,),
+        ).fetchall()
+    return {r["character_id"]: r["source"] for r in rows}
+
+
+# Member early-open by choice is a subscription benefit, not a
+# one-month buyout of the whole roster (review 2026-12-21 P1):
+# at most this many choice opens per rolling 30 days, and a choice
+# grant only stays open after expiry if the user actually wrote
+# to that pen pal (same never-relock rule as premium).
+MEMBER_CHOICE_OPENS_PER_30D = 3
+CHOICE_UNLOCK_SOURCES = ("member_choice", "premium_choice")
+
+
+def member_choice_opens_last_30d(device_id: str) -> int:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM unlocks WHERE device_id = ?"
+            " AND source = 'member_choice'"
+            " AND created_at >= datetime('now', '-30 days')",
+            (device_id,),
+        ).fetchone()
+    return int(row["n"])
+
+
+def grant_unlock(device_id: str, character_id: str, source: str) -> None:
+    """Record a permanent unlock grant (idempotent)."""
+    with connect() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO unlocks (device_id, character_id, source, created_at)"
+            " VALUES (?, ?, ?, ?)",
+            (device_id, character_id, source, _now_iso()),
+        )
+
+
+def unlocked_character_ids(device_id: str, plan: str = "free") -> list[str]:
+    """Characters this device may write to: the default-unlocked set
+    (6 regional reps + Ari) + granted unlock rows (points / referral
+    / member choice) + anyone already written to (never re-locks) +
+    — while premium — the whole roster. `plan` is the store-verified
+    tier from billing.current_tier; database.py never trusts the
+    devices.plan cache itself."""
+    if plan == "premium":
+        return [c["id"] for c in CHARACTERS]
+    ids = [c["id"] for c in CHARACTERS if c.get("unlocked_by_default")]
+    communicated = communicated_character_ids(device_id)
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT character_id, source FROM unlocks"
+            " WHERE device_id = ? ORDER BY character_id",
             (device_id,),
         ).fetchall()
     for r in rows:
+        # Choice grants are subscription-scoped: after expiry they
+        # re-lock unless actually written to (communicated arm
+        # below re-adds those permanently). Points/referral grants
+        # are earned and permanent.
+        if (r["source"] in CHOICE_UNLOCK_SOURCES
+                and plan not in ("member", "premium")
+                and r["character_id"] not in communicated):
+            continue
         if r["character_id"] not in ids:
             ids.append(r["character_id"])
+    for cid in communicated:
+        if cid not in ids:
+            ids.append(cid)
     return ids
 
 
@@ -2661,7 +3089,8 @@ def get_user_by_email(email: str) -> dict | None:
     with connect() as conn:
         row = conn.execute(
             "SELECT email, password_hash, email_verified, verified_at, age,"
-            " birth_date, device_id, display_name, created_at FROM users WHERE email = ?",
+            " birth_date, device_id, display_name, region_country,"
+            " region_state, created_at FROM users WHERE email = ?",
             (email,),
         ).fetchone()
     return _public_user(row)
@@ -2671,7 +3100,8 @@ def get_user_by_device(device_id: str) -> dict | None:
     with connect() as conn:
         row = conn.execute(
             "SELECT email, password_hash, email_verified, verified_at, age,"
-            " birth_date, device_id, display_name, created_at FROM users WHERE device_id = ?",
+            " birth_date, device_id, display_name, region_country,"
+            " region_state, created_at FROM users WHERE device_id = ?",
             (device_id,),
         ).fetchone()
     return _public_user(row)
@@ -2904,6 +3334,44 @@ def merge_device_data(source_device_id: str, target_device_id: str,
             (target_device_id, source_device_id),
         )
         conn.execute("DELETE FROM unlocks WHERE device_id = ?", (source_device_id,))
+
+        # Enclosed photos: the no-repeat record follows the letters.
+        conn.execute(
+            "INSERT OR IGNORE INTO enclosed_photos"
+            " (device_id, character_id, photo_id, letter_id, created_at)"
+            " SELECT ?, character_id, photo_id, letter_id, created_at"
+            " FROM enclosed_photos WHERE device_id = ?",
+            (target_device_id, source_device_id),
+        )
+        conn.execute(
+            "DELETE FROM enclosed_photos WHERE device_id = ?",
+            (source_device_id,),
+        )
+
+        # Postmark region: a region set during anonymous browsing
+        # fills the account device only while it is still unset.
+        src_region = conn.execute(
+            "SELECT region_country, region_state, region_source FROM devices"
+            " WHERE device_id = ?", (source_device_id,),
+        ).fetchone()
+        tgt_region = conn.execute(
+            "SELECT region_country, region_state FROM devices"
+            " WHERE device_id = ?", (target_device_id,),
+        ).fetchone()
+        if src_region and tgt_region and not (
+                tgt_region["region_country"] or tgt_region["region_state"]):
+            conn.execute(
+                "UPDATE devices SET region_country = ?, region_state = ?,"
+                " region_source = ? WHERE device_id = ?",
+                (src_region["region_country"], src_region["region_state"],
+                 src_region["region_source"], target_device_id),
+            )
+            conn.execute(
+                "UPDATE users SET region_country = ?, region_state = ?"
+                " WHERE device_id = ?",
+                (src_region["region_country"], src_region["region_state"],
+                 target_device_id),
+            )
 
         # Subscriptions: a purchase verified while anonymous follows
         # the account. Identity columns are globally unique, so a

@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -19,6 +20,8 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -29,11 +32,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -42,11 +46,15 @@ import com.junze.penpal.data.api.CharacterDto
 import com.junze.penpal.data.api.LetterDto
 import com.junze.penpal.data.prefs.SettingsStore
 import com.junze.penpal.data.repository.PenpalRepository
-import com.junze.penpal.ui.components.EmptyBox
+import com.junze.penpal.ui.components.EmptyEnvelopeArt
+import com.junze.penpal.ui.components.EnvelopeCard
+import com.junze.penpal.ui.components.PostmarkLabel
+import com.junze.penpal.ui.components.expectedArrivalText
+import com.junze.penpal.ui.components.formatDateShanghai
+import com.junze.penpal.ui.components.isInTransit
 import com.junze.penpal.ui.components.PaperCard
 import com.junze.penpal.ui.components.Notice
 import com.junze.penpal.ui.components.SessionExpiredException
-import com.junze.penpal.ui.components.expectedReplyText
 import com.junze.penpal.ui.components.formatDateTimeShanghai
 import com.junze.penpal.ui.components.userNotice
 import com.junze.penpal.ui.theme.PenpalSpacing
@@ -55,7 +63,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -77,23 +84,27 @@ class HomeViewModel(
     val emailVerified: StateFlow<Boolean> = settings.emailVerified
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
 
+    /** Email whose unverified banner was dismissed (P2, persisted). */
+    val verifyBannerDismissedFor: StateFlow<String?> =
+        settings.verifyBannerDismissedFor
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    fun dismissVerifyBanner(email: String) {
+        viewModelScope.launch {
+            settings.saveVerifyBannerDismissedFor(email)
+        }
+    }
+
+    /** Virtual-world name written on received envelopes as addressee. */
+    val displayName: StateFlow<String?> = settings.displayName
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
     private val _isRefreshing = MutableStateFlow(false)
     val isRefreshing: StateFlow<Boolean> = _isRefreshing
 
-    /**
-     * Points: the ONE shared balance (Bug 2) — [PenpalRepository.pointsState],
-     * written only by GET /points. Home and 我的 read the same flow, so
-     * the two pages can never show different numbers. Before the first
-     * successful load this is null (unknown): the UI hides the row
-     * rather than showing 0. A failed refresh keeps the last good
-     * value and surfaces [pointsError] instead of inventing 0.
-     */
-    val points: StateFlow<Int?> = repository.pointsState.points
-
-    /** Last points-refresh failure as a localised notice (null = none). */
-    val pointsError: StateFlow<Notice?> = repository.pointsState.error
-        .map { it?.userNotice() }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+    // Points are no longer shown in the mailbox (P0: the balance
+    // lives in the Me-page stamp album); refresh() still refreshes
+    // the shared GET /points balance so that page is current.
 
     private val _notice = MutableStateFlow<Notice?>(null)
     val notice: StateFlow<Notice?> = _notice
@@ -208,6 +219,9 @@ fun letterReadLine(letter: LetterDto): String {
     }
 }
 
+/** Mailbox filter (P0, user decision #12: in the first version). */
+private enum class MailboxFilter { ALL, RECEIVED, SENT }
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(
@@ -215,15 +229,17 @@ fun HomeScreen(
     onLetterClick: (Int) -> Unit,
     onVerifyClick: () -> Unit,
     onRefreshUnread: () -> Unit = {},
-    onLoginClick: () -> Unit = {}
+    onLoginClick: () -> Unit = {},
+    onGoPenPals: () -> Unit = {}
 ) {
     val characters by viewModel.characters.collectAsState()
     val letters by viewModel.letters.collectAsState()
     val accountEmail by viewModel.accountEmail.collectAsState()
     val emailVerified by viewModel.emailVerified.collectAsState()
+    val verifyBannerDismissedFor by viewModel.verifyBannerDismissedFor
+        .collectAsState()
+    val displayName by viewModel.displayName.collectAsState()
     val isRefreshing by viewModel.isRefreshing.collectAsState()
-    val points by viewModel.points.collectAsState()
-    val pointsError by viewModel.pointsError.collectAsState()
     val notice by viewModel.notice.collectAsState()
     val lettersError by viewModel.lettersError.collectAsState()
     val lettersErrorSessionExpired by viewModel.lettersErrorSessionExpired.collectAsState()
@@ -237,16 +253,49 @@ fun HomeScreen(
         }
     }
 
-    // Unverified users are never blocked — just a gentle banner.
-    val showVerifyBanner = accountEmail != null && !emailVerified
-    // Newest first: Room already orders letters by createdAt DESC.
-    val characterNames = characters.associate { it.id to it.name }
+    // Unverified users are never blocked — just a gentle tag, and
+    // dismissible for good (per account; verification stays on the
+    // account page).
+    val showVerifyBanner = accountEmail != null && !emailVerified &&
+        verifyBannerDismissedFor != accountEmail
+    val characterById = characters.associateBy { it.id }
+    var filter by remember { mutableStateOf(MailboxFilter.ALL) }
+
+    // In-transit (my letter out, reply not back) is pinned on top and
+    // never duplicated in the list below. The filter applies to both
+    // sections: in-transit letters are sent letters.
+    val inTransit = letters.filter { isInTransit(it) }
+    val rest = letters.filter { !isInTransit(it) }
+    val shownInTransit = if (filter == MailboxFilter.RECEIVED) emptyList() else inTransit
+    val shownRest = when (filter) {
+        MailboxFilter.ALL -> rest
+        MailboxFilter.RECEIVED -> rest.filter { it.direction == "ai" }
+        MailboxFilter.SENT -> rest.filter { it.direction != "ai" }
+    }
+    val todayLine = remember {
+        val today = java.time.LocalDate.now(com.junze.penpal.ui.components.SHANGHAI_ZONE)
+        val locale = java.util.Locale.getDefault()
+        val pattern = if (locale.language == "en") "EEEE, MMM d" else "M月d日 · EEEE"
+        today.format(java.time.format.DateTimeFormatter.ofPattern(pattern, locale))
+    }
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
-                title = { Text(text = stringResource(R.string.app_name)) },
+                title = {
+                    Column {
+                        Text(
+                            text = stringResource(R.string.app_name),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = todayLine,
+                            style = MaterialTheme.typography.titleLarge
+                        )
+                    }
+                },
                 actions = {
                     IconButton(onClick = {
                         viewModel.refresh()
@@ -268,21 +317,23 @@ fun HomeScreen(
                 .padding(horizontal = PenpalSpacing.page),
             verticalArrangement = Arrangement.spacedBy(PenpalSpacing.item)
         ) {
-            item {
-                // Masthead: serif epigraph over a hairline rule,
-                // like the head of a printed letter collection.
-                Column {
-                    Text(
-                        text = stringResource(R.string.home_subtitle),
-                        style = MaterialTheme.typography.headlineMedium,
-                        modifier = Modifier.padding(
-                            top = PenpalSpacing.item,
-                            bottom = PenpalSpacing.item
+            // The epigraph only greets an empty mailbox now; once
+            // letters exist it would just be noise on every open.
+            if (letters.isEmpty() && lettersError == null && !isRefreshing) {
+                item {
+                    Column {
+                        Text(
+                            text = stringResource(R.string.home_subtitle),
+                            style = MaterialTheme.typography.headlineMedium,
+                            modifier = Modifier.padding(
+                                top = PenpalSpacing.item,
+                                bottom = PenpalSpacing.item
+                            )
                         )
-                    )
-                    HorizontalDivider(
-                        color = MaterialTheme.colorScheme.outlineVariant
-                    )
+                        HorizontalDivider(
+                            color = MaterialTheme.colorScheme.outlineVariant
+                        )
+                    }
                 }
             }
             if (showVerifyBanner) {
@@ -297,65 +348,62 @@ fun HomeScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = stringResource(R.string.verify_banner),
-                                style = MaterialTheme.typography.bodyMedium,
-                                modifier = Modifier.weight(1f)
-                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                PostmarkLabel(text = stringResource(R.string.verify_tag))
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = stringResource(R.string.verify_banner),
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                            }
                             OutlinedButton(onClick = onVerifyClick) {
                                 Text(text = stringResource(R.string.verify_action))
+                            }
+                            IconButton(onClick = {
+                                accountEmail?.let {
+                                    viewModel.dismissVerifyBanner(it)
+                                }
+                            }) {
+                                Icon(
+                                    Icons.Filled.Close,
+                                    contentDescription = stringResource(
+                                        R.string.verify_banner_dismiss
+                                    )
+                                )
                             }
                         }
                     }
                 }
             }
-            // Points come from the shared GET /points balance (Bug 2):
-            // null means "not loaded yet", never 0. A failed refresh
-            // shows the load error instead of a fake number.
-            if (points != null) {
+            // Filter: 全部 / 收到 / 寄出 (first version, decision #12).
+            if (letters.isNotEmpty()) {
                 item {
-                    Text(
-                        text = stringResource(R.string.home_points, points!!),
-                        style = MaterialTheme.typography.bodyLarge,
-                        fontWeight = FontWeight.Medium
-                    )
-                }
-            } else if (pointsError != null) {
-                item {
-                    Text(
-                        text = stringResource(
-                            pointsError!!.resId,
-                            *pointsError!!.args.toTypedArray()
-                        ),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-            // ---- Letter timeline (no "认识笔友" section here any more:
-            // characters live on the "征友信息" tab) ----
-            item {
-                Column {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = stringResource(R.string.home_my_letters),
-                            style = MaterialTheme.typography.titleLarge
+                        FilterChip(
+                            selected = filter == MailboxFilter.ALL,
+                            onClick = { filter = MailboxFilter.ALL },
+                            label = { Text(text = stringResource(R.string.mailbox_filter_all)) }
+                        )
+                        FilterChip(
+                            selected = filter == MailboxFilter.RECEIVED,
+                            onClick = { filter = MailboxFilter.RECEIVED },
+                            label = { Text(text = stringResource(R.string.mailbox_filter_received)) }
+                        )
+                        FilterChip(
+                            selected = filter == MailboxFilter.SENT,
+                            onClick = { filter = MailboxFilter.SENT },
+                            label = { Text(text = stringResource(R.string.mailbox_filter_sent)) }
                         )
                         if (isRefreshing) CircularProgressIndicator()
                     }
-                    Spacer(modifier = Modifier.height(PenpalSpacing.tight))
-                    HorizontalDivider(
-                        color = MaterialTheme.colorScheme.outlineVariant
-                    )
                 }
             }
-            // Empty timeline: show the error card when the refresh failed
-            // (never a silent "还没有信"), the empty state only when the
-            // refresh actually succeeded and the inbox is genuinely empty.
+            // Empty timeline: error card when the refresh failed (never
+            // a silent "信箱还是空的"), blank-envelope empty state only
+            // when the refresh succeeded and the mailbox is empty.
             if (letters.isEmpty() && !isRefreshing) {
                 val error = lettersError
                 if (error != null) {
@@ -370,7 +418,7 @@ fun HomeScreen(
                                 )
                                 Spacer(modifier = Modifier.height(12.dp))
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    androidx.compose.material3.Button(
+                                    Button(
                                         onClick = {
                                             viewModel.refresh()
                                             onRefreshUnread()
@@ -379,9 +427,7 @@ fun HomeScreen(
                                         Text(text = stringResource(R.string.action_retry))
                                     }
                                     if (lettersErrorSessionExpired) {
-                                        androidx.compose.material3.OutlinedButton(
-                                            onClick = onLoginClick
-                                        ) {
+                                        OutlinedButton(onClick = onLoginClick) {
                                             Text(text = stringResource(R.string.account_login_register))
                                         }
                                     }
@@ -391,68 +437,90 @@ fun HomeScreen(
                     }
                 } else {
                     item {
-                        EmptyBox(
-                            message = stringResource(R.string.home_no_letters),
-                            modifier = Modifier.height(80.dp)
-                        )
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Spacer(modifier = Modifier.height(PenpalSpacing.section))
+                            EmptyEnvelopeArt()
+                            Spacer(modifier = Modifier.height(PenpalSpacing.item))
+                            Text(
+                                text = stringResource(R.string.home_no_letters),
+                                style = MaterialTheme.typography.bodyLarge
+                            )
+                            Spacer(modifier = Modifier.height(PenpalSpacing.item))
+                            Button(onClick = onGoPenPals) {
+                                Text(text = stringResource(R.string.mailbox_go_penpals))
+                            }
+                        }
                     }
                 }
             }
-            items(letters, key = { it.id }) { letter ->
-                val recipient = characterNames[letter.characterId]
-                    ?: stringResource(R.string.home_friend_fallback)
-                PaperCard(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { onLetterClick(letter.id) },
-                    containerColor = MaterialTheme.colorScheme.surface
-                ) {
-                    Column(modifier = Modifier.padding(PenpalSpacing.card)) {
-                        Text(
-                            text = if (letter.direction == "ai") {
-                                stringResource(R.string.home_letter_received, recipient)
-                            } else {
-                                stringResource(R.string.home_letter_sent, recipient)
-                            },
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = letter.text.take(100) +
-                                if (letter.text.length > 100) "…" else "",
-                            style = MaterialTheme.typography.bodyLarge
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        // Poetic in-transit status, exactly as the backend
-                        // returned it — the client invents no progress.
-                        letter.deliveryStageText?.takeIf { it.isNotBlank() }?.let { stage ->
-                            Text(
-                                text = stage,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                        }
-                        Text(
-                            text = listOfNotNull(
-                                stringResource(
-                                    R.string.home_sent_time,
-                                    formatDateTimeShanghai(letter.createdAt)
-                                ).takeIf { !letter.createdAt.isNullOrBlank() },
-                                letterReadLine(letter),
-                                expectedReplyText(
-                                    letter.expectedReplyAt,
-                                    letter.replyDueAt
-                                ).takeIf { it.isNotBlank() && letter.direction == "user" }
-                            ).joinToString(" · "),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+            if (shownInTransit.isNotEmpty()) {
+                item {
+                    Text(
+                        text = stringResource(R.string.mailbox_in_transit),
+                        style = MaterialTheme.typography.titleLarge
+                    )
                 }
+                items(shownInTransit, key = { "t-${it.id}" }) { letter ->
+                    EnvelopeRow(
+                        letter = letter,
+                        character = characterById[letter.characterId],
+                        displayName = displayName,
+                        onClick = { onLetterClick(letter.id) }
+                    )
+                }
+            }
+            if (letters.isNotEmpty() && shownInTransit.isEmpty() && shownRest.isEmpty()) {
+                item {
+                    Text(
+                        text = stringResource(R.string.mailbox_filter_empty),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            items(shownRest, key = { it.id }) { letter ->
+                EnvelopeRow(
+                    letter = letter,
+                    character = characterById[letter.characterId],
+                    displayName = displayName,
+                    onClick = { onLetterClick(letter.id) }
+                )
             }
             item { Spacer(modifier = Modifier.height(16.dp)) }
         }
     }
+}
+
+/** One envelope plus its printed metadata line (date, read state,
+ * expected arrival date only — never a countdown, never a preview). */
+@Composable
+private fun EnvelopeRow(
+    letter: LetterDto,
+    character: CharacterDto?,
+    displayName: String?,
+    onClick: () -> Unit
+) {
+    val name = character?.name ?: stringResource(R.string.home_friend_fallback)
+    val arrival = expectedArrivalText(letter.expectedReplyAt, letter.replyDueAt)
+    val meta = listOfNotNull(
+        if (letter.direction == "ai") {
+            stringResource(R.string.home_letter_received, name)
+        } else {
+            stringResource(R.string.home_letter_sent, name)
+        },
+        formatDateShanghai(letter.createdAt).takeIf { it.isNotBlank() },
+        letterReadLine(letter),
+        arrival.takeIf { it.isNotBlank() && isInTransit(letter) }
+    ).joinToString(" · ")
+    EnvelopeCard(
+        letter = letter,
+        characterName = name,
+        characterCity = character?.city,
+        userDisplayName = displayName,
+        metaLine = meta,
+        onClick = onClick
+    )
 }

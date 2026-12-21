@@ -1,0 +1,19 @@
+# Slowfriend backend on the Singapore server. Isolated: own container,
+# own data dir, loopback-only port; existing sites untouched.
+services:
+  slowfriend-api:
+    image: ghcr.io/25283531/penpal-backend:latest
+    container_name: slowfriend-api
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:7001:7000"
+    volumes:
+      - ./data:/app/data
+    environment:
+      DATA_DIR: /app/data
+      PORT: "7000"
+      # Production-safe defaults: overseas crisis resources and real
+      # store billing. Test deployments opt in explicitly via .env
+      # (CRISIS_REGION=CN / BILLING_ENVIRONMENT=sandbox).
+      CRISIS_REGION: "${CRISIS_REGION:-US}"
+      BILLING_ENVIRONMENT: "${BILLING_ENVIRONMENT:-production}"

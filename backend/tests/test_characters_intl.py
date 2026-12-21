@@ -4,9 +4,8 @@ The domestic P01-P20 cast is deleted. The new cast is 21 characters:
 US01-US06, UK01-UK03, CA01-CA03, AU01-AU03, SG01-SG02, TW01-TW02,
 HK01, plus AI01 (Ari, explicitly an AI: no age, abstract avatar
 pending). Six are unlocked by default (US01, UK01, CA01, AU01, SG01,
-AI01); the other 15 unlock in UNLOCK_ORDER. Every photo is pending
-(photo_url None, placeholder slots) — no photo file exists yet, so
-nothing here asserts a photo URL serves 200.
+AI01); the other 15 unlock in UNLOCK_ORDER. Photos are final/ready (accepted 2026-12-20); files ship in
+the image under app/static/photos/<id>/.
 
 Region ordering: each human carries region_weights (own region is the
 top weight 2, a secondary region is 1); Ari is global. The list
@@ -76,7 +75,7 @@ def test_seed_is_21_intl_characters_in_archive_order():
     assert sorted(DEFAULT_UNLOCKED + UNLOCK_ORDER) == sorted(ARCHIVE_ORDER)
 
 
-def test_seed_fields_complete_and_photos_all_pending():
+def test_seed_fields_complete_and_photos_all_ready():
     life_histories = set()
     for cid in ARCHIVE_ORDER:
         c = BY_ID[cid]
@@ -90,14 +89,14 @@ def test_seed_fields_complete_and_photos_all_pending():
         life_histories.add(c["life_history"])
         assert c["is_ai"] is True, cid
         assert c["unlocked_by_default"] is (cid in DEFAULT_UNLOCKED), cid
-        # All photos pending: no URL, placeholder slots only.
-        assert c["photo_url"] is None, cid
-        assert c["photo_status"] == "pending", cid
+        # Final photos ready: avatar URL + life/work slots, labelled AI.
+        assert c["photo_url"] == f"/static/photos/{cid}/avatar.jpg", cid
+        assert c["photo_status"] == "ready", cid
         photos = c.get("photos") or []
-        assert len(photos) == 3, cid
-        for p in photos + (c.get("candid_photos") or []):
-            assert p["photo_url"] is None, cid
-            assert p["is_placeholder"] is True, cid
+        assert len(photos) == (2 if cid == "AI01" else 3), cid
+        for p in photos:
+            assert p["photo_url"].startswith(f"/static/photos/{cid}/"), cid
+            assert p["is_placeholder"] is False, cid
         if cid == "AI01":
             continue
         assert isinstance(c["age"], int) and c["age"] >= 18, cid
@@ -108,8 +107,8 @@ def test_seed_fields_complete_and_photos_all_pending():
         db_c = database.get_character(cid)
         assert db_c is not None, cid
         assert db_c["life_history"] == c["life_history"], cid
-        assert db_c["photo_url"] is None, cid
-        assert db_c["photo_status"] == "pending", cid
+        assert db_c["photo_url"] == f"/static/photos/{cid}/avatar.jpg", cid
+        assert db_c["photo_status"] == "ready", cid
         assert db_c["unlocked_by_default"] is (cid in DEFAULT_UNLOCKED), cid
     assert len(life_histories) == 21  # nobody shares a life history
 
@@ -125,9 +124,9 @@ def test_ai01_ari_is_explicitly_ai_with_no_age():
                     ("occupation", "motto", "personality", "appearance",
                      "life_history"))
     assert "AI" in copy
-    # Abstract avatar still pending like everyone else.
-    assert ari["photo_url"] is None
-    assert ari["photo_status"] == "pending"
+    # Abstract avatar ready like everyone else.
+    assert ari["photo_url"] == "/static/photos/AI01/avatar.jpg"
+    assert ari["photo_status"] == "ready"
     db_ari = database.get_character("AI01")
     assert db_ari is not None and db_ari["age"] is None
 
@@ -155,8 +154,8 @@ def test_characters_endpoint_21_default_six_unlocked():
     assert [c["id"] for c in chars] == ARCHIVE_ORDER
     for c in chars:
         assert c["unlocked"] is (c["id"] in DEFAULT_UNLOCKED), c["id"]
-        assert c["photo_url"] is None, c["id"]
-        assert c["photo_status"] == "pending", c["id"]
+        assert c["photo_url"] == f"/static/photos/{c['id']}/avatar.jpg", c["id"]
+        assert c["photo_status"] == "ready", c["id"]
         # Public view never leaks the fixed life history or boundaries.
         assert "life_history" not in c, c["id"]
         assert "boundaries" not in c, c["id"]
@@ -166,8 +165,8 @@ def test_characters_endpoint_21_default_six_unlocked():
     r = client.get("/api/v1/characters/HK01", headers=_auth(tok))
     assert r.status_code == 200
     assert r.json()["unlocked"] is False
-    assert r.json()["photo_url"] is None
-    assert r.json()["photo_status"] == "pending"
+    assert r.json()["photo_url"].endswith("/avatar.jpg")
+    assert r.json()["photo_status"] == "ready"
 
 
 def _expected_region_order(region: str) -> list[str]:
@@ -232,8 +231,10 @@ def test_all_seven_slots_reach_uk03_and_rest_stay_locked():
     assert unlocked == set(DEFAULT_UNLOCKED) | set(EXPECTED_UNLOCK_ORDER[:7])
     for cid in EXPECTED_UNLOCK_ORDER[7:]:
         assert cid not in unlocked, cid
-    # No further entitlement exists: max slots = 2 points + 5 referral.
-    assert database.points_unlocks(10 ** 9) == 2
+    # P2: points tiers cover all 15 alone (300 pts + 50 referrals
+    # still entitles 7 here; the rest open at higher tiers/member).
+    assert database.points_unlocks(10 ** 9) == 15
+    assert len(database.POINTS_UNLOCK_THRESHOLDS) == 15
     assert database.referral_unlocks(10 ** 9) == 5
 
 
@@ -253,8 +254,11 @@ def test_old_db_missing_locked_rows_regains_them_on_startup(tmp_path):
                 "DELETE FROM characters WHERE id NOT IN (%s)"
                 % ",".join("?" * len(DEFAULT_UNLOCKED)),
                 DEFAULT_UNLOCKED)
+            # Simulate a pre-photos DB row: pending status triggers the
+            # seed backfill (motto + final photo URLs) on next startup.
             conn.execute(
-                "UPDATE characters SET motto = ? WHERE id = 'US01'",
+                "UPDATE characters SET motto = ?, photo_status = 'pending',"
+                " photo_url = NULL WHERE id = 'US01'",
                 ("sentinel-motto-keep-me",))
         assert database.get_character("US02") is None
         database.init_db()  # startup seed on the old DB

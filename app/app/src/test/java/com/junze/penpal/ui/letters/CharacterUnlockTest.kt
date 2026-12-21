@@ -9,15 +9,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Locked characters on the dating page (unlockHintFor /
+ * Locked characters on the pen-pals page (unlockHintFor /
  * sortCharactersForDating / canWriteToCharacter in LettersScreen.kt).
  *
- * Unlock rules mirror the backend (characters.py UNLOCK_ORDER,
- * database.evaluate_unlocks): entitlement = points unlocks
- * (100 -> 1, 300 -> another 1) + referral unlocks (1 / 10 / 30 /
- * 40 / 50 referrals -> 1..5), so at most US02–UK03 (the first 7 of
- * UNLOCK_ORDER) can ever be earned; CA02–HK01 have no unlock path
- * and are always "coming soon".
+ * P2 unlock rules mirror the backend: points tiers cover all 15
+ * locked pen pals (100 / 300 / 400 … 1600), referrals accelerate
+ * the queue, members may open any pen pal early by choice and
+ * premium has everyone open. Nobody is "coming soon" any more.
  */
 class CharacterUnlockTest {
 
@@ -27,14 +25,16 @@ class CharacterUnlockTest {
         pointsUnlocks: Int? = 0,
         referralUnlocks: Int? = 0,
         entitledCharacterIds: List<String>? = null,
-        thresholds: Map<String, List<Int>>? = null
+        thresholds: Map<String, List<Int>>? = null,
+        canChooseOpen: Boolean? = null
     ) = UnlocksDto(
         points = points,
         referralCount = referralCount,
         pointsUnlocks = pointsUnlocks,
         referralUnlocks = referralUnlocks,
         entitledCharacterIds = entitledCharacterIds,
-        thresholds = thresholds
+        thresholds = thresholds,
+        canChooseOpen = canChooseOpen
     )
 
     private fun character(id: String, unlocked: Boolean) =
@@ -65,20 +65,27 @@ class CharacterUnlockTest {
     }
 
     @Test
-    fun nextInLine_pointsPathExhausted_showsReferrals() {
-        // 350 points: both points thresholds passed, so only the
-        // referral path can grant the next unlock (US04, entitled = 2).
+    fun nextInLine_pointsPathContinuesPast300() {
+        // P2: 350 points is 50 short of the 400 tier (US04 next);
+        // the referral path (1 invite) is nearer.
         val hint = unlockHintFor(
             "US04",
             unlocks(points = 350, referralCount = 0, pointsUnlocks = 2, referralUnlocks = 0)
         )
         assertEquals(UnlockHint(UnlockHintKind.REFERRALS, 1), hint)
+        // With referrals exhausted, points progress shows instead.
+        val pointsHint = unlockHintFor(
+            "US04",
+            unlocks(points = 350, referralCount = 60, pointsUnlocks = 2, referralUnlocks = 5)
+        )
+        // entitled = 7, so US04 is behind the queue head: threshold line.
+        assertEquals(UnlockHint(UnlockHintKind.QUEUE, 400), pointsHint)
     }
 
     @Test
-    fun nextInLine_bothPathsExhausted_comingSoon() {
-        // Entitled ids say US02+US03 are granted, but points (350) and
-        // referrals (60) are past every threshold: no progress to show.
+    fun nextInLine_showsPointsRemainingToNextTier() {
+        // US04 is next (US02+US03 entitled); 350 points is 50 short
+        // of the 400 tier, referrals are exhausted.
         val hint = unlockHintFor(
             "US04",
             unlocks(
@@ -87,7 +94,7 @@ class CharacterUnlockTest {
                 entitledCharacterIds = listOf("US02", "US03")
             )
         )
-        assertEquals(UnlockHint(UnlockHintKind.COMING_SOON), hint)
+        assertEquals(UnlockHint(UnlockHintKind.POINTS, 50), hint)
     }
 
     @Test
@@ -111,41 +118,48 @@ class CharacterUnlockTest {
     // ---- unlockHintFor: queue + coming soon ----
 
     @Test
-    fun furtherBack_showsQueuePosition() {
-        // One unlock granted (US02): US03 is next, US04 is one behind it.
+    fun furtherBack_showsPointsThreshold() {
+        // One unlock granted (US02): US04 opens at the 400 tier,
+        // US05 at 500 — the threshold, not a queue count.
         val u = unlocks(pointsUnlocks = 1, referralUnlocks = 0)
-        assertEquals(UnlockHint(UnlockHintKind.QUEUE, 1), unlockHintFor("US04", u))
-        assertEquals(UnlockHint(UnlockHintKind.QUEUE, 2), unlockHintFor("US05", u))
+        assertEquals(UnlockHint(UnlockHintKind.QUEUE, 400), unlockHintFor("US04", u))
+        assertEquals(UnlockHint(UnlockHintKind.QUEUE, 500), unlockHintFor("US05", u))
     }
 
     @Test
-    fun queuePosition_prefersEntitledIdsOverCounts() {
-        // Entitled ids are the authority when present: one granted.
+    fun queueThreshold_prefersEntitledIdsOverCounts() {
         val u = unlocks(entitledCharacterIds = listOf("US02"))
-        assertEquals(UnlockHint(UnlockHintKind.QUEUE, 1), unlockHintFor("US04", u))
+        assertEquals(UnlockHint(UnlockHintKind.QUEUE, 400), unlockHintFor("US04", u))
     }
 
     @Test
-    fun beyondEarnable_alwaysComingSoon() {
-        // CA02–HK01 have no unlock path (max 7 earnable unlocks = US02–UK03).
+    fun tailOfQueue_hasExplicitPointsPath() {
+        // P2: CA02–HK01 (the old "coming soon" eight) each have a
+        // points threshold; HK01 is last at 1600.
         val u = unlocks(points = 0, referralCount = 0)
-        assertEquals(UnlockHint(UnlockHintKind.COMING_SOON), unlockHintFor("CA02", u))
-        assertEquals(UnlockHint(UnlockHintKind.COMING_SOON), unlockHintFor("HK01", u))
-        // Even with max progress, CA02 stays "coming soon".
-        val maxed = unlocks(
-            points = 999,
-            referralCount = 999,
-            pointsUnlocks = 2,
-            referralUnlocks = 5
-        )
-        assertEquals(UnlockHint(UnlockHintKind.COMING_SOON), unlockHintFor("CA02", maxed))
+        assertEquals(UnlockHint(UnlockHintKind.QUEUE, 900), unlockHintFor("CA02", u))
+        assertEquals(UnlockHint(UnlockHintKind.QUEUE, 1600), unlockHintFor("HK01", u))
+        assertEquals(15, MAX_EARNABLE_UNLOCKS)
+        assertEquals(15, DEFAULT_POINTS_THRESHOLDS.size)
     }
 
     @Test
-    fun noUnlocksData_comingSoon() {
-        // GET /unlocks failed / never loaded: never invent progress.
-        assertEquals(UnlockHint(UnlockHintKind.COMING_SOON), unlockHintFor("US02", null))
-        assertEquals(UnlockHint(UnlockHintKind.COMING_SOON), unlockHintFor("UK03", null))
+    fun member_canOpenEarlyByChoice() {
+        val u = unlocks(points = 0, referralCount = 0, canChooseOpen = true)
+        assertEquals(UnlockHint(UnlockHintKind.MEMBER), unlockHintFor("HK01", u))
+        // Per-character backend flag wins even without unlocks data.
+        assertEquals(
+            UnlockHint(UnlockHintKind.MEMBER),
+            unlockHintFor("HK01", null, canOpenNow = true)
+        )
+    }
+
+    @Test
+    fun noUnlocksData_showsThresholdNotInventedProgress() {
+        // GET /unlocks failed / never loaded: show the tier that
+        // opens them, never invented remaining progress.
+        assertEquals(UnlockHint(UnlockHintKind.QUEUE, 100), unlockHintFor("US02", null))
+        assertEquals(UnlockHint(UnlockHintKind.QUEUE, 800), unlockHintFor("UK03", null))
     }
 
     @Test

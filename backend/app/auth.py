@@ -104,3 +104,17 @@ def get_current_device(
             "missing bearer token",
         )
     return verify_token(creds.credentials)
+
+
+def get_optional_device(
+    creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
+) -> str | None:
+    """Device id when a valid bearer token is present, else None.
+    Invalid tokens also yield None (public resources stay public;
+    protected ones check for None themselves)."""
+    if creds is None or creds.scheme.lower() != "bearer":
+        return None
+    try:
+        return verify_token(creds.credentials)
+    except Exception:
+        return None

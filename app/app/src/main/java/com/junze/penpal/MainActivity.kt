@@ -12,8 +12,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.MailOutline
+import androidx.compose.material.icons.filled.Email
+import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -25,6 +25,7 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -74,6 +75,7 @@ import com.junze.penpal.ui.subscription.SubscriptionViewModel
 import com.junze.penpal.ui.privacy.PrivacyViewModel
 import com.junze.penpal.ui.components.Notice
 import com.junze.penpal.ui.nav.Routes
+import com.junze.penpal.ui.theme.LocalCharacterFontsEnabled
 import com.junze.penpal.ui.theme.PenpalTheme
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
@@ -146,9 +148,11 @@ private data class Tab(
     val icon: ImageVector
 )
 
+// P0: 首页 -> 信箱/Letters (the page is nothing but letters), with an
+// envelope icon; Pen Pals and Me keep their names.
 private val TABS = listOf(
-    Tab(Routes.HOME, R.string.nav_home, Icons.Filled.Home),
-    Tab(Routes.CHARACTERS, R.string.nav_letters, Icons.Filled.MailOutline),
+    Tab(Routes.HOME, R.string.nav_home, Icons.Filled.Email),
+    Tab(Routes.CHARACTERS, R.string.nav_letters, Icons.Filled.Face),
     Tab(Routes.ME, R.string.nav_me, Icons.Filled.Person)
 )
 
@@ -312,7 +316,12 @@ private fun MainScaffold(app: PenpalApp, onLanguageChange: (String) -> Unit) {
     }
 
     val goTab: (String) -> Unit = { route -> navigateToTab(navController, route) }
+    val characterFontsEnabled by app.settings.characterFontsEnabled
+        .collectAsState(initial = true)
 
+    CompositionLocalProvider(
+        LocalCharacterFontsEnabled provides characterFontsEnabled
+    ) {
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         bottomBar = {
@@ -365,7 +374,8 @@ private fun MainScaffold(app: PenpalApp, onLanguageChange: (String) -> Unit) {
                     },
                     onVerifyClick = { navController.navigate(Routes.ACCOUNT) },
                     onRefreshUnread = { unreadViewModel.refresh() },
-                    onLoginClick = { navController.navigate(Routes.ACCOUNT) }
+                    onLoginClick = { navController.navigate(Routes.ACCOUNT) },
+                    onGoPenPals = { goTab(Routes.CHARACTERS) }
                 )
             }
             composable(Routes.CHARACTERS) {
@@ -470,7 +480,7 @@ private fun MainScaffold(app: PenpalApp, onLanguageChange: (String) -> Unit) {
                 val letterId = backStackEntry.arguments?.getInt("letterId")
                     ?: return@composable
                 val vm: LetterDetailViewModel = viewModel(
-                    factory = vmFactory { LetterDetailViewModel(app.repository) }
+                    factory = vmFactory { LetterDetailViewModel(app.repository, app.settings) }
                 )
                 LaunchedEffect(letterId) { vm.load(letterId) }
                 LetterDetailScreen(
@@ -567,4 +577,5 @@ private fun MainScaffold(app: PenpalApp, onLanguageChange: (String) -> Unit) {
             else -> Unit
         }
     }
+    } // CompositionLocalProvider
 }

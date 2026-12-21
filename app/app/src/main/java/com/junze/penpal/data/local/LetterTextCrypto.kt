@@ -34,6 +34,9 @@ object LetterTextCrypto {
     private const val IV_BYTES = 12
     private const val TAG_BITS = 128
 
+    // Synchronised: concurrent first use must not race key creation
+    // under the same alias (review2 P2).
+    @Synchronized
     private fun getOrCreateKey(): SecretKey {
         val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         (keyStore.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.secretKey?.let {

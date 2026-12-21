@@ -15,7 +15,7 @@ database.init_db()
 def test_ari_seed_and_db():
     ari = [c for c in CHARACTERS if c["id"] == "AI01"][0]
     assert ari["is_ai_persona"] is True and ari["age"] is None
-    assert ari["gender"] == "none" and ari["photo_status"] == "pending"
+    assert ari["gender"] == "none" and ari["photo_status"] == "ready"
     row = database.get_character("AI01")
     assert row["is_ai_persona"] is True and row["age"] is None
     pub = public_character(row)

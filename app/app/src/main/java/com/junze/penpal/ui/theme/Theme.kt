@@ -40,6 +40,48 @@ val RuleLine = Color(0xFFE0D3B8)         // ruled-line / hairline border
 val FadedIndigo = Color(0xFF4A5A6A)      // secondary: faded fountain-pen blue
 val SuccessGreen = Color(0xFF5A7A4A)
 
+// ---- Slowfriend P0 tokens (envelope / stamp / postmark) ----
+// Direction is told by ink colour: the sending postmark is cinnabar,
+// the receiving postmark is postmark indigo. Ari keeps its blue-grey
+// so the explicitly-AI confidant never reads as a human sender.
+val PostmarkCinnabar = Cinnabar
+val PostmarkIndigo = Color(0xFF3E5A78)
+val AriBlueGrey = Color(0xFF607D9B)
+val WaxSeal = Color(0xFF9E2F22)
+val PhotoPaperWhite = Color(0xFFFFFEFA)
+
+/** Low-saturation stamp ground per character country code. These are
+ * invented colour blocks only — never a real stamp design, postal
+ * logo or denomination. Unknown codes fall back to aged paper. */
+fun stampColorForCountry(code: String): Color = when (code.uppercase()) {
+    "US" -> Color(0xFF4A5A7A)
+    "UK" -> Color(0xFFA34A3E)
+    "CA" -> Color(0xFFB05244)
+    "AU" -> Color(0xFFB07F3C)
+    "SG" -> Color(0xFFA83E36)
+    "TW" -> Color(0xFF4E7A5A)
+    "HK" -> Color(0xFF557A5E)
+    "AI" -> AriBlueGrey
+    else -> PaperCard
+}
+
+/** Handwritten placeholder voice for envelope addressee, salutation
+ * and signature until per-character fonts land (P1). Body text stays
+ * in [LetterBodyStyle] for readability. */
+val HandwrittenStyle = TextStyle(
+    fontFamily = FontFamily.Cursive,
+    fontWeight = FontWeight.Medium,
+    fontSize = 22.sp,
+    lineHeight = 28.sp
+)
+
+val SignatureStyle = TextStyle(
+    fontFamily = FontFamily.Cursive,
+    fontWeight = FontWeight.Medium,
+    fontSize = 20.sp,
+    lineHeight = 26.sp
+)
+
 private val LightColors = lightColorScheme(
     primary = Cinnabar,
     onPrimary = Color(0xFFFFF8F0),

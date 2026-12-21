@@ -43,8 +43,11 @@ numbers, never user text. A reply is only 'replied' when the LLM
 actually generated and stored it — without an LLM key, letters stay
 queued (never a fake reply).
 """
+import hashlib
+import hmac
 import logging
 import re
+import time
 import secrets
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
@@ -57,8 +60,13 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Resp
 from pydantic import BaseModel, Field
 
 from . import admin, billing, crisis, database, email_auth, evolution, scheduler
-from .auth import get_current_device, issue_token, verify_token
-from .characters import BY_ID, CHARACTERS, PHOTO_FILES, public_character
+from .auth import (
+    get_current_device, get_optional_device, issue_token, verify_token,
+)
+from .characters import (
+    BY_ID, CHARACTERS, PHOTO_FILES, UNLOCK_ORDER, enclosed_photo_catalog,
+    public_character,
+)
 from .content_filter import contains_banned, validate_user_letter
 from .lang import detect_language
 from .errors import (
@@ -67,7 +75,7 @@ from .errors import (
     validation_exception_handler,
 )
 from .llm import list_llm_providers
-from .membership import delivery_stage, expected_reply_at, reply_due_date, tier_for
+from .membership import delivery_stage, expected_reply_at, reply_due_at, tier_for
 from .replies import deliver_crisis_reply, process_due_replies
 
 logger = logging.getLogger(__name__)
@@ -122,18 +130,96 @@ def admin_page():
 # 1-day public cache is safe; unknown ids / filenames 404.
 PHOTOS_DIR = Path(__file__).resolve().parent / "static" / "photos"
 
+# P2 layered photos: the avatar stays public (pen-pal listings need
+# it); life / candid photos are served only via a signed, expiring
+# URL handed out when that layer is open for the requesting user
+# (enclosed with a reply, or grandfathered by reply count). Guessing
+# /static/photos/US01/life3.jpg no longer bypasses the layering.
+_PHOTO_URL_TTL_DAYS = 7
+_photo_secret_cache: bytes | None = None
+
+
+def _photo_secret() -> bytes:
+    """Domain-separated subkey: HMAC(jwt_secret, label), never the
+    raw JWT secret itself, so a photo-URL leak cannot be turned
+    into token forgery (review 2026-12-21 P1)."""
+    global _photo_secret_cache
+    if _photo_secret_cache is None:
+        _photo_secret_cache = hmac.new(
+            database.get_or_create_jwt_secret().encode(),
+            b"photo-url-signing", hashlib.sha256).digest()
+    return _photo_secret_cache
+
+
+def _sign_photo_url(path: str) -> str:
+    """Sign a /static/photos/... path (avatar passes through public)."""
+    if path.endswith("/avatar.jpg"):
+        return path
+    # Day-rounded expiry: the same signed URL all day, so image
+    # caches hit across refreshes instead of re-downloading.
+    exp = (int(time.time()) // 86400 + _PHOTO_URL_TTL_DAYS) * 86400
+    sig = hmac.new(
+        _photo_secret(), f"{path}:{exp}".encode(),
+        hashlib.sha256,
+    ).hexdigest()[:32]
+    return f"{path}?exp={exp}&sig={sig}"
+
+
+def _photo_signature_valid(character_id: str, filename: str,
+                           exp: int | None, sig: str | None) -> bool:
+    if not exp or not sig or exp < int(time.time()):
+        return False
+    path = f"/static/photos/{character_id}/{filename}"
+    expected = hmac.new(
+        _photo_secret(), f"{path}:{exp}".encode(),
+        hashlib.sha256,
+    ).hexdigest()[:32]
+    return hmac.compare_digest(expected, sig)
+
+
+def _photo_open_for(device_id: str, character_id: str,
+                    filename: str) -> bool:
+    """Per-user layer check (review2 P1): enclosed to THIS user, or
+    grandfathered by their (non-crisis) reply count."""
+    char = BY_ID.get(character_id) or {}
+    entry = next((e for e in enclosed_photo_catalog(char)
+                  if e["filename"] == filename), None)
+    if entry is None:
+        return False
+    if entry["photo_id"] in database.sent_photo_ids(device_id, character_id):
+        return True
+    counts = database.reply_counts_by_character(device_id)
+    return counts.get(character_id, 0) >= entry["required_replies"]
+
 
 @app.get("/static/photos/{character_id}/{filename}", include_in_schema=False)
-def character_photo(character_id: str, filename: str):
+def character_photo(character_id: str, filename: str,
+                    exp: int | None = None, sig: str | None = None,
+                    device_id: str | None = Depends(get_optional_device)):
     if character_id not in BY_ID or filename not in PHOTO_FILES:
         raise ApiError(404, "photo_not_found", "photo not found")
     path = PHOTOS_DIR / character_id / filename
     if not path.is_file():
         raise ApiError(404, "photo_not_found", "photo not found")
+    if filename == "avatar.jpg":
+        return FileResponse(
+            path, media_type="image/jpeg",
+            headers={"Cache-Control": "public, max-age=86400"})
+    # Life/candid layers are per-user entitlements, not shareable
+    # links: a forwarded signed URL alone grants nothing — the
+    # request must carry the entitled user's bearer token.
+    if not _photo_signature_valid(character_id, filename, exp, sig):
+        raise ApiError(403, "photo_locked",
+                       "this photo layer has not been opened yet")
+    if device_id is None:
+        raise ApiError(401, "missing_token", "missing bearer <redacted>")
+    if not _photo_open_for(device_id, character_id, filename):
+        raise ApiError(403, "photo_locked",
+                       "this photo layer has not been opened yet")
     return FileResponse(
         path,
         media_type="image/jpeg",
-        headers={"Cache-Control": "public, max-age=86400"},
+        headers={"Cache-Control": "private, max-age=86400"},
     )
 
 
@@ -149,6 +235,11 @@ class DeviceAuthIn(BaseModel):
     # birth_date = anonymous read-only browsing device.
     birth_date: str | None = None
     emergency_contact: str | None = Field(None, max_length=128)
+    # P2 postmark region reported by the system locale (country +
+    # province/state only, never a precise city). Fills only while
+    # unset; an account-page setting always wins.
+    region_country: str | None = Field(None, max_length=2)
+    region_state: str | None = Field(None, max_length=64)
 
 
 class LetterIn(BaseModel):
@@ -219,6 +310,13 @@ class DisplayNameIn(BaseModel):
     display_name: str  # validated by _validate_display_name (see RegisterIn)
 
 
+class RegionIn(BaseModel):
+    # Country (ISO alpha-2) + province/state for postmarks. Both may
+    # be null to clear. Never a precise city.
+    region_country: str | None = Field(None, max_length=2)
+    region_state: str | None = Field(None, max_length=64)
+
+
 class SendCodeIn(BaseModel):
     email: str
     purpose: str = "verify"
@@ -261,6 +359,92 @@ def _device_plan(device_id: str) -> tuple[dict, dict]:
     return device, tier_for(plan)
 
 
+def _unlock_context(device_id: str) -> dict:
+    """Everything the character list / detail needs to explain, per
+    pen pal, whether they are open and exactly how they open (P2):
+    points queue (15 tiers cover everyone), referral acceleration,
+    member choice, premium all-open, already-communicated never
+    re-locks. One computation per request, shared by all 21 rows."""
+    plan = billing.current_tier(device_id)
+    tier = tier_for(plan)
+    # Points/referral entitlement is granted on read for registered
+    # accounts (same as GET /unlocks); anonymous stays read-only.
+    entitled = database.evaluate_unlocks(
+        device_id, grant=_is_registered(device_id))
+    points = database.points_balance(device_id)
+    refs = database.referral_count(device_id)
+    return {
+        "plan": plan,
+        "tier": tier,
+        "unlocked": set(database.unlocked_character_ids(device_id, plan)),
+        "sources": database.unlock_sources(device_id),
+        "communicated": set(database.communicated_character_ids(device_id)),
+        "entitled": entitled,
+        "points": points,
+        "referral_count": refs,
+        "reply_counts": database.reply_counts_by_character(device_id),
+        "sent_photos": database.sent_photos_by_character(device_id),
+    }
+
+
+def _character_unlock_fields(char: dict, ctx: dict) -> dict:
+    """Unlock state + open paths for one character (P2 §10.3 item 2).
+    `can_open_now` is the member-choice button; `open_paths` says
+    exactly what remains on the points queue for everyone else."""
+    cid = char["id"]
+    unlocked = cid in ctx["unlocked"]
+    if char.get("unlocked_by_default"):
+        source = "default"
+    elif cid in ctx["sources"]:
+        source = ctx["sources"][cid]
+    elif ctx["plan"] == "premium" and unlocked:
+        source = "premium"
+    elif cid in ctx["communicated"]:
+        source = "communicated"
+    else:
+        source = None
+    queue_index = UNLOCK_ORDER.index(cid) if cid in UNLOCK_ORDER else None
+    entitled_n = len(ctx["entitled"])
+    points_threshold = None
+    points_remaining = None
+    if queue_index is not None and queue_index < len(
+            database.POINTS_UNLOCK_THRESHOLDS):
+        # Points tier that would cover this queue position on points
+        # alone (referrals may reach it sooner).
+        points_threshold = database.POINTS_UNLOCK_THRESHOLDS[queue_index]
+        points_remaining = max(0, points_threshold - ctx["points"])
+    return {
+        "unlocked": unlocked,
+        "unlock_state": "open" if unlocked else "locked",
+        "unlock_source": source if unlocked else None,
+        "can_open_now": bool(
+            not unlocked and ctx["tier"]["can_choose_open"]),
+        "open_paths": {
+            "points_threshold": points_threshold,
+            "points_remaining": points_remaining,
+            "queue_position": (
+                max(0, queue_index - entitled_n + 1)
+                if queue_index is not None and not unlocked else None),
+            "member_choice": bool(ctx["tier"]["can_choose_open"]),
+            "premium_all_open": bool(ctx["tier"]["all_characters_open"]),
+        },
+    }
+
+
+def _public_character_for(char: dict, ctx: dict,
+                          lang: str | None = None) -> dict:
+    cid = char["id"]
+    return {
+        **public_character(
+            char, lang=lang,
+            opened_photo_ids=ctx["sent_photos"].get(cid, []),
+            reply_count=ctx["reply_counts"].get(cid, 0),
+            sign_url=_sign_photo_url,
+        ),
+        **_character_unlock_fields(char, ctx),
+    }
+
+
 def _public_letter(letter: dict, plan: str = "free") -> dict:
     """Public view of a letter.
 
@@ -272,9 +456,10 @@ def _public_letter(letter: dict, plan: str = "free") -> dict:
     `read_at` is the legacy alias of `user_read_at`, kept for
     backward compatibility. Old rows read NULL for both — normal.
 
-    Delivery: user letters carry `expected_reply_at` (ISO 8601 date,
-    from the same reply_due_date rule used at send time — first letter
-    same day, then free +3 days / member+premium +1 day) and
+    Delivery: user letters carry `expected_reply_at` (ISO 8601
+    timestamp, from the same reply_due_at rule used at send time —
+    first letter ~1 hour, then free +3 days / member+premium +1 day)
+    and
     `delivery_stage` / `delivery_stage_text`, derived from real state
     (sent time, due date, whether a reply was generated, now). AI
     replies carry None for all three.
@@ -287,9 +472,12 @@ def _public_letter(letter: dict, plan: str = "free") -> dict:
             exp_reply = letter["reply_due_at"]
         else:
             try:
-                sent_date = date.fromisoformat(str(letter["created_at"])[:10])
+                sent_dt = datetime.fromisoformat(
+                    str(letter["created_at"]).replace("Z", "+00:00"))
+                if sent_dt.tzinfo is None:
+                    sent_dt = sent_dt.replace(tzinfo=timezone.utc)
                 exp_reply = expected_reply_at(
-                    sent_date, plan, bool(letter.get("is_first"))
+                    sent_dt, plan, bool(letter.get("is_first"))
                 ).isoformat()
             except (ValueError, TypeError):
                 exp_reply = None
@@ -301,11 +489,24 @@ def _public_letter(letter: dict, plan: str = "free") -> dict:
             city=(char or {}).get("city") or "",
             name=(char or {}).get("name") or "",
         )
+    enclosed = letter.get("enclosed_photo")
+    if isinstance(enclosed, dict) and enclosed.get("photo_url"):
+        enclosed = {**enclosed,
+                    "photo_url": _sign_photo_url(enclosed["photo_url"])}
+    elif not isinstance(enclosed, dict):
+        enclosed = None
     return {
         "id": letter["id"],
         "character_id": letter["character_id"],
         "direction": letter["direction"],
         "text": letter["text"],
+        # P2: photo enclosed with this reply (null when none travelled)
+        # + postmark place snapshots from send time.
+        "enclosed_photo": enclosed,
+        "sender_place": letter.get("sender_place"),
+        "sender_country": letter.get("sender_country"),
+        "recipient_place": letter.get("recipient_place"),
+        "recipient_country": letter.get("recipient_country"),
         "status": letter["status"],
         "reply_due_at": letter.get("reply_due_at"),
         "expected_reply_at": exp_reply,
@@ -424,6 +625,17 @@ def auth_device(body: DeviceAuthIn):
             )
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
+    # System-locale region report for postmarks (country +
+    # province/state only). Fills only while unset and never
+    # overwrites an account-page setting; a malformed report is
+    # ignored rather than failing authentication.
+    if body.region_country or body.region_state:
+        try:
+            database.set_device_region(
+                device_id, body.region_country, body.region_state,
+                source="system")
+        except ValueError:
+            pass
     # Anonymous browsing earns no points: only email-registered
     # accounts collect login points (see _is_registered).
     if _is_registered(device_id):
@@ -511,23 +723,28 @@ def _require_registered(device_id: str) -> None:
         )
 
 
+# SECURITY DEBT (review2, 2026-12-21): the bare device_id path below
+# is a legacy trust model — a client-supplied UUID is not proof of
+# ownership, and /auth/device will issue a token for a submitted id.
+# New clients always send device_token. Sunset plan: after the
+# closed-test cohort is on token-sending builds (target: first
+# production release + 90 days), reject bare-id linking entirely.
 def _resolve_link_device(device_id: str | None, device_token: str | None) -> str | None:
     """Anonymous device the client asks to migrate, if any. A
     device_token (anonymous bearer token) proves ownership and wins; a
     bare device_id is accepted too — anonymous ids are unguessable
     client-generated ids and /auth/device already issues a token for
-    any claimed id, so this matches the existing trust model. A token
-    and an id that disagree are refused."""
-    linked = None
-    if device_token:
-        linked = verify_token(device_token.strip())
-    if device_id:
-        did = device_id.strip()
-        if did:
-            if linked is not None and linked != did:
-                raise ApiError(400, "device_mismatch", "device_id 与 device_token 不一致")
-            linked = did
-    return linked
+    any claimed id, so this matches the existing trust model. When
+    both are sent and disagree, the verified token wins and the bare
+    id is ignored: shipped clients can hold a stored device_id that
+    drifted from the token's device (first-launch id-generation
+    race), and refusing registration over that left users stuck with
+    no way to recover. The token is the proof of ownership anyway."""
+    if device_token and device_token.strip():
+        return verify_token(device_token.strip())
+    if device_id and device_id.strip():
+        return device_id.strip()
+    return None
 
 
 # Virtual-world name: 1-20 chars, Chinese / letters / digits only.
@@ -548,12 +765,17 @@ def _validate_display_name(value: object) -> str:
 
 def _public_profile(device_id: str) -> dict:
     user = database.get_user_by_device(device_id)
+    region = database.device_region(device_id)
     return {
         "device_id": device_id,
         "email": user["email"] if user else None,
         "display_name": user["display_name"] if user else None,
         "email_verified": bool(user["email_verified"]) if user else False,
         "plan": billing.current_tier(device_id),
+        # Postmark region (country + province/state, never city).
+        "region_country": region["region_country"],
+        "region_state": region["region_state"],
+        "region_source": region["region_source"],
     }
 
 
@@ -690,6 +912,22 @@ def auth_update_display_name(body: DisplayNameIn, device_id: str = Depends(get_c
         raise ApiError(400, "account_email_not_bound", "该账号未绑定邮箱，请先注册邮箱账号")
     name = _validate_display_name(body.display_name)
     database.update_user_display_name(user["email"], name)
+    return _public_profile(device_id)
+
+
+@app.patch("/api/v1/auth/region")
+def auth_update_region(body: RegionIn,
+                       device_id: str = Depends(get_current_device)):
+    """Set the account postmark region (country + province/state,
+    never a precise city). A user setting wins over the system
+    locale report from then on, including clearing both fields."""
+    _require_registered(device_id)
+    try:
+        database.set_device_region(
+            device_id, body.region_country, body.region_state,
+            source="user")
+    except ValueError as e:
+        raise ApiError(400, "invalid_region", str(e)) from e
     return _public_profile(device_id)
 
 
@@ -877,7 +1115,7 @@ def list_characters(region: str | None = None, lang: str | None = None,
     """Global roster (21); region only reorders: pinned (weight 2)
     first, secondary (1) next, dossier order otherwise, Ari (AI01)
     always last so its AI identity is unmistakable. Nobody hidden."""
-    unlocked = set(database.unlocked_character_ids(device_id))
+    ctx = _unlock_context(device_id)
     chars = database.list_characters()
     order = {c["id"]: i for i, c in enumerate(CHARACTERS)}
     def sort_key(c):
@@ -887,10 +1125,7 @@ def list_characters(region: str | None = None, lang: str | None = None,
         return (1 if c["id"] == "AI01" else 0, -weight,
                 order.get(c["id"], 999))
     chars.sort(key=sort_key)
-    return [
-        {**public_character(c, lang=lang), "unlocked": c["id"] in unlocked}
-        for c in chars
-    ]
+    return [_public_character_for(c, ctx, lang=lang) for c in chars]
 
 
 @app.get("/api/v1/characters/{character_id}")
@@ -899,8 +1134,7 @@ def get_character(character_id: str, lang: str | None = None,
     char = database.get_character(character_id)
     if not char:
         raise ApiError(404, "character_not_found", "character not found")
-    unlocked = character_id in database.unlocked_character_ids(device_id)
-    return {**public_character(char, lang=lang), "unlocked": unlocked}
+    return _public_character_for(char, _unlock_context(device_id), lang=lang)
 
 
 # ---------- letters ----------
@@ -939,9 +1173,10 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
     char = database.get_character(character_id)
     if not char:
         raise ApiError(404, "character_not_found", "character not found", extra=crisis_extra)
-    if character_id not in database.unlocked_character_ids(device_id):
-        raise ApiError(403, "character_locked", "character is locked; unlock it first", extra=crisis_extra)
     device, tier = _device_plan(device_id)
+    if character_id not in database.unlocked_character_ids(
+            device_id, device["plan"]):
+        raise ApiError(403, "character_locked", "character is locked; unlock it first", extra=crisis_extra)
 
     # 1. Turn-taking: one outstanding letter per character (checked
     # first so a double-send to the same character gets the specific
@@ -976,12 +1211,19 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
     # the hourly scheduler), and the resources are also returned in
     # THIS response. The aggregate counter is recorded once, inside
     # deliver_crisis_reply's atomic claim.
-    due = date.today() if is_crisis else reply_due_date(
-        date.today(), device["plan"], is_first,
+    now_utc = datetime.now(timezone.utc)
+    due = now_utc if is_crisis else reply_due_at(
+        now_utc, device["plan"], is_first,
     )
     letter = database.create_user_letter(
         device_id, character_id, body.text.strip(), due.isoformat(), is_first,
     )
+    # Written to = open forever (never re-locks when a subscription
+    # ends). Record the grant explicitly as well as deriving it from
+    # letter history, so the source is auditable.
+    if device["plan"] in ("member", "premium"):
+        database.grant_unlock(device_id, character_id,
+                              f"{device['plan']}_communication")
     database.award_point(device_id, "write", ref_id=str(letter["id"]))
     database.mark_referral_successful(device_id)
     evolution.after_interaction(device_id, character_id, event="letter")
@@ -1071,12 +1313,15 @@ def process_due(body: ProcessDueIn | None = None, device_id: str = Depends(get_c
     # User-device endpoint (not admin): anonymous read-only devices
     # have no letters to process and must not trigger generation.
     _require_registered(device_id)
-    day = (body.date if body else None) or date.today().isoformat()
-    try:
-        date.fromisoformat(day)
-    except ValueError as e:
-        raise ApiError(400, "invalid_date", "date must be YYYY-MM-DD") from e
-    return process_due_replies(device_id, day)
+    # Slow-letter gate: a client-supplied date must never pull a
+    # reply earlier than its real due moment. The bound is clamped
+    # to now; only letters actually due are generated.
+    if body and body.date:
+        try:
+            date.fromisoformat(body.date)
+        except ValueError as e:
+            raise ApiError(400, "invalid_date", "date must be YYYY-MM-DD") from e
+    return process_due_replies(device_id, datetime.now(timezone.utc).isoformat())
 
 
 # ---------- memory management (user's own memories only) ----------
@@ -1218,20 +1463,63 @@ def get_points(device_id: str = Depends(get_current_device)):
 
 @app.get("/api/v1/unlocks")
 def get_unlocks(device_id: str = Depends(get_current_device)):
-    points = database.points_balance(device_id)
-    refs = database.referral_count(device_id)
+    ctx = _unlock_context(device_id)
+    tier = ctx["tier"]
     return {
-        "points": points,
-        "referral_count": refs,
-        "points_unlocks": database.points_unlocks(points),
-        "referral_unlocks": database.referral_unlocks(refs),
-        # Anonymous devices: compute entitlement only, never write
-        # unlock rows from a GET (read-only boundary).
-        "entitled_character_ids": database.evaluate_unlocks(
-            device_id, grant=_is_registered(device_id)),
-        "unlocked_character_ids": database.unlocked_character_ids(device_id),
-        "thresholds": {"points": [100, 300], "referrals": [1, 10, 30, 40, 50]},
+        "points": ctx["points"],
+        "referral_count": ctx["referral_count"],
+        "points_unlocks": database.points_unlocks(ctx["points"]),
+        "referral_unlocks": database.referral_unlocks(ctx["referral_count"]),
+        "entitled_character_ids": ctx["entitled"],
+        "unlocked_character_ids": sorted(ctx["unlocked"]),
+        "communicated_character_ids": sorted(ctx["communicated"]),
+        "thresholds": {
+            "points": list(database.POINTS_UNLOCK_THRESHOLDS),
+            "referrals": [1, 10, 30, 40, 50],
+        },
+        # P2 membership unlock benefits — distinct from
+        # max_active_characters (simultaneous relationships).
+        "plan": ctx["plan"],
+        "can_choose_open": tier["can_choose_open"],
+        "all_characters_open": tier["all_characters_open"],
+        "max_active_characters": tier["max_active_characters"],
     }
+
+
+@app.post("/api/v1/unlocks/{character_id}/open")
+def open_character(character_id: str,
+                   device_id: str = Depends(get_current_device)):
+    """Member early-open by choice (P2): a member (or premium) may
+    open a locked pen pal immediately instead of waiting for the
+    points queue. Member choice opens are capped per rolling
+    30 days and re-lock after expiry unless written to — one
+    month of member must not permanently buy out the roster
+    (review 2026-12-21 P1). Free accounts get the explicit
+    member_required_for_early_open code — their paths are points
+    (15 tiers cover everyone) and referrals. Opening is the
+    communication right only; how many relationships run at once
+    is still max_active_characters."""
+    _require_registered(device_id)
+    char = database.get_character(character_id)
+    if not char:
+        raise ApiError(404, "character_not_found", "character not found")
+    plan = billing.current_tier(device_id)
+    if plan not in ("member", "premium"):
+        raise ApiError(
+            403, "member_required_for_early_open",
+            "early opening a pen pal by choice needs a membership; "
+            "points and referrals also open pen pals")
+    if plan == "member" and character_id not in database.unlocked_character_ids(device_id, plan):
+        if (database.member_choice_opens_last_30d(device_id)
+                >= database.MEMBER_CHOICE_OPENS_PER_30D):
+            raise ApiError(
+                403, "member_choice_quota_exceeded",
+                "member early-open quota for this period is used up; "
+                "points and referrals also open pen pals")
+    database.grant_unlock(
+        device_id, character_id,
+        "premium_choice" if plan == "premium" else "member_choice")
+    return _public_character_for(char, _unlock_context(device_id))
 
 
 @app.post("/api/v1/referrals", status_code=status.HTTP_201_CREATED)
@@ -1293,4 +1581,8 @@ def membership_status(device_id: str = Depends(get_current_device)):
         "max_active_characters": tier["max_active_characters"],
         "daily_send_cap": tier["daily_send_cap"],
         "reply_interval_days": tier["reply_interval_days"],
+        # P2: opening pen pals early (member choice / premium all)
+        # is a separate benefit from max_active_characters.
+        "can_choose_open": tier["can_choose_open"],
+        "all_characters_open": tier["all_characters_open"],
     }

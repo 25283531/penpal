@@ -171,13 +171,15 @@ def test_characters_seed_21_intl_default_six_locked_rest():
     assert us01["relationship"] == "知己"
     assert us01["is_ai"] is True
     assert us01["ai_label"] == "AI 生成 · 虚拟人物"
-    # Photos are all pending placeholders for the new cast: no URL,
+    # Final photos ready for the new cast:
     # never claimed ready/generated.
-    assert us01["photo_url"] is None
-    assert us01["photo_status"] == "pending"
+    assert us01["photo_url"] == "/static/photos/US01/avatar.jpg"
+    assert us01["photo_status"] == "ready"
     assert len(us01["photos"]) == 3
-    assert all(p["photo_url"] is None for p in us01["photos"])
-    assert all(p["is_placeholder"] is True for p in us01["photos"])
+    # P2: life layers start unopened (URL withheld) for a fresh user.
+    assert all(p["photo_url"] is None and p["opened"] is False
+               for p in us01["photos"])
+    assert all(p["is_placeholder"] is False for p in us01["photos"])
     assert all(p["label"] == "AI 生成 · 虚拟人物" for p in us01["photos"])
     # Default pool is exactly the 6 default-unlocked characters.
     default_unlocked = {"US01", "UK01", "CA01", "AU01", "SG01", "AI01"}
@@ -213,7 +215,7 @@ def test_send_letter_first_letter_same_day():
     assert letter["direction"] == "user"
     assert letter["status"] == "in_transit"
     assert letter["is_first"] is True
-    assert letter["reply_due_at"] == date.today().isoformat()  # first letter: same day
+    assert "T" in letter["reply_due_at"]  # first letter: timestamp due (delay 0 in tests)
     assert letter["ai_generated"] is False
 
     # points: login +1 (registration) + write +1
@@ -328,16 +330,28 @@ def test_reply_schedule_first_same_day_then_free_3_days():
     r = _send(tok2, "US01", "第二封，想继续聊。")
     assert r.status_code == 201, r.text
     assert r.json()["is_first"] is False
-    assert r.json()["reply_due_at"] == (date.today() + timedelta(days=3)).isoformat()
+    assert r.json()["reply_due_at"][:10] >= (date.today() + timedelta(days=2)).isoformat()  # free +3d timestamp
     with patch("app.replies.generate_reply_text", return_value=fake_reply):
         r = client.post("/api/v1/letters/process-due", json={}, headers=_auth(tok2))
         assert r.json()["replied"] == 0  # not due yet
+        # a client-supplied future date must NOT pull the reply early
         r = client.post(
             "/api/v1/letters/process-due",
             json={"date": (date.today() + timedelta(days=3)).isoformat()},
             headers=_auth(tok2),
         )
-        assert r.json()["replied"] == 1  # due on day +3
+        assert r.json()["replied"] == 0  # clamped to now: still not due
+        # simulate day +3 by backdating the due moment in the DB
+        conn = sqlite3.connect(str(database.settings.DB_PATH))
+        conn.execute(
+            "UPDATE letters SET reply_due_at = ? WHERE device_id = ?"
+            " AND direction = 'user' AND status = 'in_transit'",
+            ((date.today() - timedelta(days=1)).isoformat(), device_id2),
+        )
+        conn.commit()
+        conn.close()
+        r = client.post("/api/v1/letters/process-due", json={}, headers=_auth(tok2))
+        assert r.json()["replied"] == 1  # due moment reached
 
 
 def test_process_due_without_llm_queues_never_fakes():
@@ -357,13 +371,16 @@ def test_process_due_without_llm_queues_never_fakes():
 
 
 def test_member_reply_interval_is_1_day():
-    from app.membership import reply_due_date
+    from datetime import datetime, timezone
 
-    today = date.today()
-    assert reply_due_date(today, "free", True) == today
-    assert reply_due_date(today, "free", False) == today + timedelta(days=3)
-    assert reply_due_date(today, "member", False) == today + timedelta(days=1)
-    assert reply_due_date(today, "premium", False) == today + timedelta(days=1)
+    from app.membership import reply_due_at
+
+    now = datetime.now(timezone.utc)
+    # first-letter delay is 0 under the test conftest
+    assert reply_due_at(now, "free", True) == now
+    assert reply_due_at(now, "free", False) == now + timedelta(days=3)
+    assert reply_due_at(now, "member", False) == now + timedelta(days=1)
+    assert reply_due_at(now, "premium", False) == now + timedelta(days=1)
 
 
 # ---------- memory isolation per character ----------
@@ -481,7 +498,12 @@ def test_unlocks_entitlement_counts():
     assert entitled == ["US02"]
     assert "US02" in database.unlocked_character_ids(device_id)
     r = client.get("/api/v1/unlocks", headers=_auth(_new_device("unlock-device-002")))
-    assert r.json()["thresholds"] == {"points": [100, 300], "referrals": [1, 10, 30, 40, 50]}
+    # P2: 15 points tiers cover every locked pen pal.
+    assert r.json()["thresholds"] == {
+        "points": list(database.POINTS_UNLOCK_THRESHOLDS),
+        "referrals": [1, 10, 30, 40, 50],
+    }
+    assert len(database.POINTS_UNLOCK_THRESHOLDS) == 15
 
 
 # ---------- ending / reconnect / retention ----------

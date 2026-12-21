@@ -1,12 +1,10 @@
-"""Photos pending for the international cast — python -m pytest tests/ -q
+"""Final photos for the international cast — python -m pytest tests/ -q
 
 All 21 characters (US01-US06, UK01-UK03, CA01-CA03, AU01-AU03,
-SG01-SG02, TW01-TW02, HK01, AI01) ship with photo_status "pending",
-photo_url None and placeholder photo slots: no real photo file exists
-yet, so the API must never hand out a photo URL (and the old domestic
-cast's static paths are not referenced). Unknown static paths 404,
-and re-running init_db() on a pending DB keeps it pending with
-placeholders restored.
+SG01-SG02, TW01-TW02, HK01, AI01) ship with photo_status "ready" and /static/photos/<id>/ URLs backed
+by files in the image (83 final photos, accepted 2026-12-20).
+Unknown static paths 404, and re-running init_db() on a pending DB
+heals it to ready.
 """
 import json
 import os
@@ -42,31 +40,43 @@ def _new_device(device_id: str) -> str:
     return r.json()["token"]
 
 
-def test_all_21_characters_photo_pending_placeholders():
+def test_all_21_characters_photo_ready():
     tok = _new_device("photos-device-001")
     r = client.get("/api/v1/characters", headers=_auth(tok))
     assert r.status_code == 200
     chars = {c["id"]: c for c in r.json()}
     assert set(chars) == ALL_IDS
     for cid, c in chars.items():
-        assert c["photo_status"] == "pending", cid
-        assert c["photo_url"] is None, cid
-        assert len(c["photos"]) == 3, cid
-        for p in c["photos"] + (c.get("candid_photos") or []):
+        assert c["photo_status"] == "ready", cid
+        assert c["photo_url"] == f"/static/photos/{cid}/avatar.jpg", cid
+        assert len(c["photos"]) == (2 if cid == "AI01" else 3), cid
+        # P2 layered photos: a fresh user has opened no layer yet, so
+        # life-photo URLs are withheld (avatar stays public) and the
+        # layer state says when each photo travels with a reply.
+        for p in c["photos"]:
             assert p["photo_url"] is None, cid
-            assert p["is_placeholder"] is True, cid
-            assert p["label"] == "AI 生成 · 虚拟人物", cid
-    # Detail endpoint agrees (Ari's abstract avatar is pending too).
+            assert p["opened"] is False, cid
+            assert p["is_placeholder"] is False, cid
+            assert p["label"] in ("AI 生成 · 虚拟人物", "AI 数字知己"), cid
+        assert [l["required_replies"] for l in c["photo_layers"]] == (
+            [2, 5] if cid == "AI01" else [2, 5, 9]), cid
+    # Detail endpoint agrees (Ari's abstract avatar is ready too).
     r = client.get("/api/v1/characters/AI01", headers=_auth(tok))
     assert r.status_code == 200
-    assert r.json()["photo_status"] == "pending"
-    assert r.json()["photo_url"] is None
+    assert r.json()["photo_status"] == "ready"
+    assert r.json()["photo_url"] == "/static/photos/AI01/avatar.jpg"
 
 
 def test_photo_404s():
-    # No photo files exist for the new cast yet.
-    assert client.get("/static/photos/US01/avatar.jpg").status_code == 404
-    assert client.get("/static/photos/AI01/avatar.jpg").status_code == 404
+    # Final photos serve 200; unknown paths still 404.
+    assert client.get("/static/photos/US01/avatar.jpg").status_code == 200
+    # P2: life photos need a signed URL (handed out once the layer is
+    # open for that user); guessing the path is refused.
+    r = client.get("/static/photos/US01/life3.jpg")
+    assert r.status_code == 403
+    assert r.json()["code"] == "photo_locked"
+    assert client.get("/static/photos/AI01/avatar.jpg").status_code == 200
+    assert client.get("/static/photos/AI01/life3.jpg").status_code == 404
     assert client.get("/static/photos/XX99/avatar.jpg").status_code == 404
     assert client.get("/static/photos/US01/avatar.png").status_code == 404
     assert client.get("/static/photos/US01/does-not-exist.jpg").status_code == 404
@@ -75,17 +85,16 @@ def test_photo_404s():
     # filename allowlist + is_file check still guard the server side.)
 
 
-def test_pending_db_stays_pending_on_restart(tmp_path):
-    """A DB seeded with pending photos must stay pending after a fresh
-    init_db(): startup backfill restores placeholder slots, it never
-    invents a ready photo URL."""
+def test_pending_db_heals_to_ready_on_restart(tmp_path):
+    """A DB seeded when photos were pending heals to ready after a
+    fresh init_db(): startup backfill writes the final photo URLs."""
     from app.config import settings
 
     old_data, old_db = settings.DATA_DIR, settings.DB_PATH
     try:
         settings.DATA_DIR = tmp_path
         settings.DB_PATH = tmp_path / "penpal.db"
-        database.init_db()  # seeds pending placeholders
+        database.init_db()  # seeds ready photos
         with database.connect() as conn:
             conn.execute(
                 "UPDATE characters SET photo_url = NULL, photo_status = 'pending',"
@@ -98,10 +107,10 @@ def test_pending_db_stays_pending_on_restart(tmp_path):
         assert row[0] is None and row[1] == "pending"
         database.init_db()  # startup backfill
         healed = database.get_character("US01")
-        assert healed["photo_url"] is None
-        assert healed["photo_status"] == "pending"
+        assert healed["photo_url"] == "/static/photos/US01/avatar.jpg"
+        assert healed["photo_status"] == "ready"
         assert len(healed["photos"]) == 3
-        assert all(p["photo_url"] is None for p in healed["photos"])
-        assert all(p["is_placeholder"] is True for p in healed["photos"])
+        assert all(p["photo_url"] for p in healed["photos"])
+        assert all(p["is_placeholder"] is False for p in healed["photos"])
     finally:
         settings.DATA_DIR, settings.DB_PATH = old_data, old_db

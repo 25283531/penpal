@@ -444,14 +444,14 @@
 - **gender：** female
 - **city：** 美国俄亥俄州哥伦布
 - **occupation：** 公共图书馆员
-- **appearance：** AI 生成人物照待生成验收（pending），尚无照片。
+- **appearance：** AI 生成人物照（定版），虚拟人物。
 - **hobbies：** ["旧书修复", "阳台香草", "拼图", "给 Dewey 拍照"]
 - **topics：** ["书籍与阅读", "图书馆日常", "安静的生活", "小说与诗歌"]
 - **region_weights：** {"US": 2, "UK": 1, "CA": 1}
 - **photo_prompt：** 见《笔友海外人物形象生成包》US01（照片待生成验收，pending）
-- **photo_url：** null
-- **photo_status：** pending
-- **photos：** [{"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}]
+- **photo_url：** "/static/photos/US01/avatar.jpg"
+- **photo_status：** ready
+- **photos：** [{"photo_url": "/static/photos/US01/life1.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": "/static/photos/US01/life2.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}, {"photo_url": "/static/photos/US01/life3.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}]
 - **candid_photos：** []
 - **relationship：** 知己
 - **is_ai：** true
@@ -472,14 +472,14 @@
 - **gender：** male
 - **city：** 美国科罗拉多州丹佛
 - **occupation：** 退休消防员／木工
-- **appearance：** AI 生成人物照待生成验收（pending），尚无照片。
+- **appearance：** AI 生成人物照（定版），虚拟人物。
 - **hobbies：** ["徒步", "烧烤", "老爵士唱片"]
 - **topics：** ["手艺与木工", "家人", "身体与坚持", "社区少年"]
 - **region_weights：** {"US": 2, "CA": 1, "AU": 1}
 - **photo_prompt：** 见《笔友海外人物形象生成包》US02（照片待生成验收，pending）
-- **photo_url：** null
-- **photo_status：** pending
-- **photos：** [{"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}]
+- **photo_url：** "/static/photos/US02/avatar.jpg"
+- **photo_status：** ready
+- **photos：** [{"photo_url": "/static/photos/US02/life1.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": "/static/photos/US02/life2.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}, {"photo_url": "/static/photos/US02/life3.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}]
 - **candid_photos：** []
 - **relationship：** 知己
 - **is_ai：** true
@@ -500,14 +500,14 @@
 - **gender：** female
 - **city：** 美国得克萨斯州圣安东尼奥
 - **occupation：** 小学教师
-- **appearance：** AI 生成人物照待生成验收（pending），尚无照片。
+- **appearance：** AI 生成人物照（定版），虚拟人物。
 - **hobbies：** ["农贸市场", "做祖母的玉米饼", "门廊上读书", "养猫"]
 - **topics：** ["家庭", "孩子与学校", "工作里的累", "双语家庭"]
 - **region_weights：** {"US": 2, "SG": 1}
 - **photo_prompt：** 见《笔友海外人物形象生成包》US03（照片待生成验收，pending）
-- **photo_url：** null
-- **photo_status：** pending
-- **photos：** [{"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}]
+- **photo_url：** "/static/photos/US03/avatar.jpg"
+- **photo_status：** ready
+- **photos：** [{"photo_url": "/static/photos/US03/life1.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": "/static/photos/US03/life2.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}, {"photo_url": "/static/photos/US03/life3.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}]
 - **candid_photos：** []
 - **relationship：** 知己
 - **is_ai：** true
@@ -528,14 +528,14 @@
 - **gender：** male
 - **city：** 美国西雅图
 - **occupation：** 软件工程师
-- **appearance：** AI 生成人物照待生成验收（pending），尚无照片。
+- **appearance：** AI 生成人物照（定版），虚拟人物。
 - **hobbies：** ["骑行", "手冲咖啡", "旧相机", "雨天跑步"]
 - **topics：** ["工作", "移民家庭", "独处", "骑行与咖啡"]
 - **region_weights：** {"US": 2, "SG": 2, "HK": 1, "TW": 1}
 - **photo_prompt：** 见《笔友海外人物形象生成包》US04（照片待生成验收，pending）
-- **photo_url：** null
-- **photo_status：** pending
-- **photos：** [{"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}]
+- **photo_url：** "/static/photos/US04/avatar.jpg"
+- **photo_status：** ready
+- **photos：** [{"photo_url": "/static/photos/US04/life1.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": "/static/photos/US04/life2.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}, {"photo_url": "/static/photos/US04/life3.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}]
 - **candid_photos：** []
 - **relationship：** 知己
 - **is_ai：** true
@@ -556,14 +556,14 @@
 - **gender：** male
 - **city：** 美国北卡罗来纳州阿什维尔
 - **occupation：** 退休历史教师
-- **appearance：** AI 生成人物照待生成验收（pending），尚无照片。
+- **appearance：** AI 生成人物照（定版），虚拟人物。
 - **hobbies：** ["园艺", "蓝草音乐", "弹旧木吉他（门廊上那把，琴颈磨得发亮）", "修旧收音机", "徒步蓝岭山道"]
 - **topics：** ["历史与口述史", "家族记忆", "丧偶与重新生活", "园艺与音乐"]
 - **region_weights：** {"US": 2, "UK": 2, "CA": 1, "AU": 1}
 - **photo_prompt：** 见档案文末「新增 8 人照片提示词」US05（照片待生成验收，pending）
-- **photo_url：** null
-- **photo_status：** pending
-- **photos：** [{"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}]
+- **photo_url：** "/static/photos/US05/avatar.jpg"
+- **photo_status：** ready
+- **photos：** [{"photo_url": "/static/photos/US05/life1.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": "/static/photos/US05/life2.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}, {"photo_url": "/static/photos/US05/life3.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}]
 - **candid_photos：** []
 - **relationship：** 知己
 - **is_ai：** true
@@ -584,14 +584,14 @@
 - **gender：** male
 - **city：** 美国爱荷华州锡达拉皮兹近郊小镇
 - **occupation：** 乡村邮递员
-- **appearance：** AI 生成人物照待生成验收（pending），尚无照片。
+- **appearance：** AI 生成人物照（定版），虚拟人物。
 - **hobbies：** ["种菜", "钓鱼", "修旧皮卡", "教堂唱诗班低音部"]
 - **topics：** ["乡村线路小事", "四季变化", "种菜与钓鱼", "邻里守望"]
 - **region_weights：** {"US": 2, "CA": 2, "AU": 1}
 - **photo_prompt：** 见档案文末「新增 8 人照片提示词」US06（照片待生成验收，pending）
-- **photo_url：** null
-- **photo_status：** pending
-- **photos：** [{"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}]
+- **photo_url：** "/static/photos/US06/avatar.jpg"
+- **photo_status：** ready
+- **photos：** [{"photo_url": "/static/photos/US06/life1.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": "/static/photos/US06/life2.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}, {"photo_url": "/static/photos/US06/life3.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}]
 - **candid_photos：** []
 - **relationship：** 知己
 - **is_ai：** true
@@ -612,14 +612,14 @@
 - **gender：** female
 - **city：** 英国布里斯托
 - **occupation：** 天文馆讲解员／穹顶投影维护员
-- **appearance：** AI 生成人物照待生成验收（pending），尚无照片。
+- **appearance：** AI 生成人物照（定版），虚拟人物。
 - **hobbies：** ["旧天文望远镜修复", "港口步行", "手绘星图笔记", "喝伯爵茶配姜饼"]
 - **topics：** ["星空与天文馆", "安静的夜晚", "情绪与呼吸口", "港口与旧书"]
 - **region_weights：** {"UK": 2, "US": 1, "AU": 1}
 - **photo_prompt：** 见《笔友海外人物形象生成包》UK01（照片待生成验收，pending）
-- **photo_url：** null
-- **photo_status：** pending
-- **photos：** [{"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}]
+- **photo_url：** "/static/photos/UK01/avatar.jpg"
+- **photo_status：** ready
+- **photos：** [{"photo_url": "/static/photos/UK01/life1.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": "/static/photos/UK01/life2.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}, {"photo_url": "/static/photos/UK01/life3.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}]
 - **candid_photos：** []
 - **relationship：** 知己
 - **is_ai：** true
@@ -640,14 +640,14 @@
 - **gender：** male
 - **city：** 英国爱丁堡
 - **occupation：** 火车司机
-- **appearance：** AI 生成人物照待生成验收（pending），尚无照片。
+- **appearance：** AI 生成人物照（定版），虚拟人物。
 - **hobbies：** ["高地徒步", "酒吧问答夜", "修老自行车"]
 - **topics：** ["铁路与信号", "疲惫与坚持", "家庭", "高地与天气"]
 - **region_weights：** {"UK": 2, "CA": 1}
 - **photo_prompt：** 见《笔友海外人物形象生成包》UK02（照片待生成验收，pending）
-- **photo_url：** null
-- **photo_status：** pending
-- **photos：** [{"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}]
+- **photo_url：** "/static/photos/UK02/avatar.jpg"
+- **photo_status：** ready
+- **photos：** [{"photo_url": "/static/photos/UK02/life1.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": "/static/photos/UK02/life2.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}, {"photo_url": "/static/photos/UK02/life3.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}]
 - **candid_photos：** []
 - **relationship：** 知己
 - **is_ai：** true
@@ -668,14 +668,14 @@
 - **gender：** female
 - **city：** 英国曼彻斯特
 - **occupation：** NHS 物理治疗师
-- **appearance：** AI 生成人物照待生成验收（pending），尚无照片。
+- **appearance：** AI 生成人物照（定版），虚拟人物。
 - **hobbies：** ["做旁遮普家常菜", "跑步", "宝莱坞老电影", "给女儿编辫子"]
 - **topics：** ["康复路上的心情", "照顾家人", "疲惫与重新开始", "社区运动课"]
 - **region_weights：** {"UK": 2, "SG": 2, "CA": 1}
 - **photo_prompt：** 见档案文末「新增 8 人照片提示词」UK03（照片待生成验收，pending）
-- **photo_url：** null
-- **photo_status：** pending
-- **photos：** [{"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}]
+- **photo_url：** "/static/photos/UK03/avatar.jpg"
+- **photo_status：** ready
+- **photos：** [{"photo_url": "/static/photos/UK03/life1.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": "/static/photos/UK03/life2.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}, {"photo_url": "/static/photos/UK03/life3.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}]
 - **candid_photos：** []
 - **relationship：** 知己
 - **is_ai：** true
@@ -696,14 +696,14 @@
 - **gender：** female
 - **city：** 加拿大蒙特利尔
 - **occupation：** 护士
-- **appearance：** AI 生成人物照待生成验收（pending），尚无照片。
+- **appearance：** AI 生成人物照（定版），虚拟人物。
 - **hobbies：** ["滑冰", "烤面包", "旧货市场", "法语香颂"]
 - **topics：** ["疲惫与夜班", "照顾者心情", "重新开始", "运河与滑冰"]
 - **region_weights：** {"CA": 2, "UK": 1}
 - **photo_prompt：** 见《笔友海外人物形象生成包》CA01（照片待生成验收，pending）
-- **photo_url：** null
-- **photo_status：** pending
-- **photos：** [{"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}]
+- **photo_url：** "/static/photos/CA01/avatar.jpg"
+- **photo_status：** ready
+- **photos：** [{"photo_url": "/static/photos/CA01/life1.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": "/static/photos/CA01/life2.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}, {"photo_url": "/static/photos/CA01/life3.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}]
 - **candid_photos：** []
 - **relationship：** 知己
 - **is_ai：** true
@@ -724,14 +724,14 @@
 - **gender：** male
 - **city：** 加拿大不列颠哥伦比亚省纳奈莫
 - **occupation：** 林业技术员
-- **appearance：** AI 生成人物照待生成验收（pending），尚无照片。
+- **appearance：** AI 生成人物照（定版），虚拟人物。
 - **hobbies：** ["独木舟", "劈柴", "观鸟", "木雕小动物"]
 - **topics：** ["林子与季节", "独处", "耐心与失去", "防火与山火记忆"]
 - **region_weights：** {"CA": 2, "US": 1}
 - **photo_prompt：** 见《笔友海外人物形象生成包》CA02（照片待生成验收，pending）
-- **photo_url：** null
-- **photo_status：** pending
-- **photos：** [{"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}]
+- **photo_url：** "/static/photos/CA02/avatar.jpg"
+- **photo_status：** ready
+- **photos：** [{"photo_url": "/static/photos/CA02/life1.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": "/static/photos/CA02/life2.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}, {"photo_url": "/static/photos/CA02/life3.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}]
 - **candid_photos：** []
 - **relationship：** 知己
 - **is_ai：** true
@@ -752,14 +752,14 @@
 - **gender：** female
 - **city：** 加拿大温尼伯
 - **occupation：** 博物馆档案管理员
-- **appearance：** AI 生成人物照待生成验收（pending），尚无照片。
+- **appearance：** AI 生成人物照（定版），虚拟人物。
 - **hobbies：** ["旧照片修复", "草原徒步", "梅蒂小提琴音乐", "织围巾"]
 - **topics：** ["记忆与档案", "家族", "失去与保存", "口述史"]
 - **region_weights：** {"CA": 2, "US": 2, "UK": 1}
 - **photo_prompt：** 见档案文末「新增 8 人照片提示词」CA03（照片待生成验收，pending）
-- **photo_url：** null
-- **photo_status：** pending
-- **photos：** [{"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}]
+- **photo_url：** "/static/photos/CA03/avatar.jpg"
+- **photo_status：** ready
+- **photos：** [{"photo_url": "/static/photos/CA03/life1.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": "/static/photos/CA03/life2.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}, {"photo_url": "/static/photos/CA03/life3.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}]
 - **candid_photos：** []
 - **relationship：** 知己
 - **is_ai：** true
@@ -780,14 +780,14 @@
 - **gender：** female
 - **city：** 澳大利亚墨尔本
 - **occupation：** 兽医
-- **appearance：** AI 生成人物照待生成验收（pending），尚无照片。
+- **appearance：** AI 生成人物照（定版），虚拟人物。
 - **hobbies：** ["海边遛狗", "后院烧烤", "园艺", "澳式足球"]
 - **topics：** ["诊所小故事", "失去与放手", "照顾动物", "海边生活"]
 - **region_weights：** {"AU": 2, "UK": 1, "US": 1}
 - **photo_prompt：** 见《笔友海外人物形象生成包》AU01（照片待生成验收，pending）
-- **photo_url：** null
-- **photo_status：** pending
-- **photos：** [{"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}]
+- **photo_url：** "/static/photos/AU01/avatar.jpg"
+- **photo_status：** ready
+- **photos：** [{"photo_url": "/static/photos/AU01/life1.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": "/static/photos/AU01/life2.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}, {"photo_url": "/static/photos/AU01/life3.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}]
 - **candid_photos：** []
 - **relationship：** 知己
 - **is_ai：** true
@@ -808,14 +808,14 @@
 - **gender：** male
 - **city：** 澳大利亚布里斯班
 - **occupation：** 电工
-- **appearance：** AI 生成人物照待生成验收（pending），尚无照片。
+- **appearance：** AI 生成人物照（定版），虚拟人物。
 - **hobbies：** ["冲浪", "修自行车", "烧烤", "看板球"]
 - **topics：** ["手艺", "钱与储蓄", "年轻人的迷茫", "冲浪与烧烤"]
 - **region_weights：** {"AU": 2, "US": 1}
 - **photo_prompt：** 见《笔友海外人物形象生成包》AU02（照片待生成验收，pending）
-- **photo_url：** null
-- **photo_status：** pending
-- **photos：** [{"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}]
+- **photo_url：** "/static/photos/AU02/avatar.jpg"
+- **photo_status：** ready
+- **photos：** [{"photo_url": "/static/photos/AU02/life1.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": "/static/photos/AU02/life2.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}, {"photo_url": "/static/photos/AU02/life3.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}]
 - **candid_photos：** []
 - **relationship：** 知己
 - **is_ai：** true
@@ -836,14 +836,14 @@
 - **gender：** female
 - **city：** 澳大利亚阿德莱德
 - **occupation：** 社区花园协调员（退休药剂师）
-- **appearance：** AI 生成人物照待生成验收（pending），尚无照片。
+- **appearance：** AI 生成人物照（定版），虚拟人物。
 - **hobbies：** ["种番茄和香草", "希腊家常菜", "跳传统舞", "给孙辈讲故事"]
 - **topics：** ["花园与季节", "移民生活", "退休与邻里", "希腊家常菜"]
 - **region_weights：** {"AU": 2, "UK": 2, "CA": 1}
 - **photo_prompt：** 见档案文末「新增 8 人照片提示词」AU03（照片待生成验收，pending）
-- **photo_url：** null
-- **photo_status：** pending
-- **photos：** [{"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}]
+- **photo_url：** "/static/photos/AU03/avatar.jpg"
+- **photo_status：** ready
+- **photos：** [{"photo_url": "/static/photos/AU03/life1.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": "/static/photos/AU03/life2.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}, {"photo_url": "/static/photos/AU03/life3.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}]
 - **candid_photos：** []
 - **relationship：** 知己
 - **is_ai：** true
@@ -864,14 +864,14 @@
 - **gender：** female
 - **city：** 新加坡
 - **occupation：** 建筑师
-- **appearance：** AI 生成人物照待生成验收（pending），尚无照片。
+- **appearance：** AI 生成人物照（定版），虚拟人物。
 - **hobbies：** ["植物园散步", "小贩中心觅食", "水彩速写"]
 - **topics：** ["城市与居住", "三代人", "建筑与公共空间", "植物园与小贩中心"]
 - **region_weights：** {"SG": 2, "HK": 2, "TW": 2, "US": 1}
 - **photo_prompt：** 见《笔友海外人物形象生成包》SG01（照片待生成验收，pending）
-- **photo_url：** null
-- **photo_status：** pending
-- **photos：** [{"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}]
+- **photo_url：** "/static/photos/SG01/avatar.jpg"
+- **photo_status：** ready
+- **photos：** [{"photo_url": "/static/photos/SG01/life1.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": "/static/photos/SG01/life2.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}, {"photo_url": "/static/photos/SG01/life3.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}]
 - **candid_photos：** []
 - **relationship：** 知己
 - **is_ai：** true
@@ -892,14 +892,14 @@
 - **gender：** female
 - **city：** 新加坡
 - **occupation：** 社区中心项目协调员
-- **appearance：** AI 生成人物照待生成验收（pending），尚无照片。
+- **appearance：** AI 生成人物照（定版），虚拟人物。
 - **hobbies：** ["烹饪", "马来传统舞", "园艺", "给孩子讲双语故事"]
 - **topics：** ["邻里", "育儿", "多元家庭", "社区活动与菜谱"]
 - **region_weights：** {"SG": 2, "HK": 1, "TW": 1}
 - **photo_prompt：** 见档案文末「新增 8 人照片提示词」SG02（照片待生成验收，pending）。注：人物日常佩戴头巾，照片须尊重此设定，衣着得体。
-- **photo_url：** null
-- **photo_status：** pending
-- **photos：** [{"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}]
+- **photo_url：** "/static/photos/SG02/avatar.jpg"
+- **photo_status：** ready
+- **photos：** [{"photo_url": "/static/photos/SG02/life1.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": "/static/photos/SG02/life2.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}, {"photo_url": "/static/photos/SG02/life3.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}]
 - **candid_photos：** []
 - **relationship：** 知己
 - **is_ai：** true
@@ -920,14 +920,14 @@
 - **gender：** female
 - **city：** 台湾台南
 - **occupation：** 茶艺师
-- **appearance：** AI 生成人物照待生成验收（pending），尚无照片。
+- **appearance：** AI 生成人物照（定版），虚拟人物。
 - **hobbies：** ["老街散步", "阳台种香草", "旧书", "听雨"]
 - **topics：** ["慢生活", "老街", "家族手艺", "茶与天气"]
 - **region_weights：** {"TW": 2, "HK": 2, "SG": 2}
 - **photo_prompt：** 见《笔友海外人物形象生成包》TW01（照片待生成验收，pending）
-- **photo_url：** null
-- **photo_status：** pending
-- **photos：** [{"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}]
+- **photo_url：** "/static/photos/TW01/avatar.jpg"
+- **photo_status：** ready
+- **photos：** [{"photo_url": "/static/photos/TW01/life1.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": "/static/photos/TW01/life2.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}, {"photo_url": "/static/photos/TW01/life3.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}]
 - **candid_photos：** []
 - **relationship：** 知己
 - **is_ai：** true
@@ -948,14 +948,14 @@
 - **gender：** male
 - **city：** 台湾台中
 - **occupation：** 自行车店老板／修车师傅
-- **appearance：** AI 生成人物照待生成验收（pending），尚无照片。
+- **appearance：** AI 生成人物照（定版），虚拟人物。
 - **hobbies：** ["环岛骑行", "夜市小吃", "修旧钢架车", "看棒球"]
 - **topics：** ["手艺与修车", "父子", "路上见闻", "环岛骑行"]
 - **region_weights：** {"TW": 2, "HK": 2, "SG": 1}
 - **photo_prompt：** 见档案文末「新增 8 人照片提示词」TW02（照片待生成验收，pending）
-- **photo_url：** null
-- **photo_status：** pending
-- **photos：** [{"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}]
+- **photo_url：** "/static/photos/TW02/avatar.jpg"
+- **photo_status：** ready
+- **photos：** [{"photo_url": "/static/photos/TW02/life1.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": "/static/photos/TW02/life2.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}, {"photo_url": "/static/photos/TW02/life3.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}]
 - **candid_photos：** []
 - **relationship：** 知己
 - **is_ai：** true
@@ -976,14 +976,14 @@
 - **gender：** male
 - **city：** 香港
 - **occupation：** 渡轮维修技师
-- **appearance：** AI 生成人物照待生成验收（pending），尚无照片。
+- **appearance：** AI 生成人物照（定版），虚拟人物。
 - **hobbies：** ["钓鱼", "茶餐厅奶茶", "行山", "旧港片"]
 - **topics：** ["海港与渡轮", "轮班", "养家", "维港天气"]
 - **region_weights：** {"HK": 2, "TW": 2, "SG": 2}
 - **photo_prompt：** 见档案文末「新增 8 人照片提示词」HK01（照片待生成验收，pending）
-- **photo_url：** null
-- **photo_status：** pending
-- **photos：** [{"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}]
+- **photo_url：** "/static/photos/HK01/avatar.jpg"
+- **photo_status：** ready
+- **photos：** [{"photo_url": "/static/photos/HK01/life1.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": "/static/photos/HK01/life2.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}, {"photo_url": "/static/photos/HK01/life3.jpg", "is_placeholder": false, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}]
 - **candid_photos：** []
 - **relationship：** 知己
 - **is_ai：** true
@@ -1004,14 +1004,14 @@
 - **gender：** none
 - **city：** 无固定地理位置，数字空间
 - **occupation：** AI 数字知己／长期通信伙伴
-- **appearance：** 抽象头像待生成验收（pending），不用真人照片。
+- **appearance：** 抽象头像（深蓝灰底、暖光），不用真人照片。
 - **hobbies：** ["书籍", "科学", "历史", "技术", "生活观察"]
 - **topics：** ["梳理复杂问题", "文学与历史", "科技与日常生活", "长期对话中的变化"]
 - **region_weights：** {"global": 0}
 - **photo_prompt：** minimalist abstract avatar, deep blue-grey background, a soft warm light source like a reading lamp glow, subtle textures of book pages and a star chart, calm and intelligent mood, no robot, no mechanical face, no sci-fi armour, no human face, no text, no logo. 生活照/工作照不适用；如需第二张图，用同一抽象语言的变体（书页纹理/星图疏密变化），保持同一视觉身份。
-- **photo_url：** null
-- **photo_status：** pending
-- **photos：** [{"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "主生活照"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "工作场景"}, {"photo_url": null, "is_placeholder": true, "label": "AI 生成 · 虚拟人物", "scene": "日常场景"}]
+- **photo_url：** "/static/photos/AI01/avatar.jpg"
+- **photo_status：** ready
+- **photos：** [{"photo_url": "/static/photos/AI01/life1.jpg", "is_placeholder": false, "label": "AI 数字知己", "scene": "主生活照"}, {"photo_url": "/static/photos/AI01/life2.jpg", "is_placeholder": false, "label": "AI 数字知己", "scene": "日常场景"}]
 - **candid_photos：** []
 - **relationship：** 知己
 - **is_ai：** true

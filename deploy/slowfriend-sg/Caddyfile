@@ -1,0 +1,3 @@
+api.slowfriend.app {
+    reverse_proxy host.docker.internal:7001
+}

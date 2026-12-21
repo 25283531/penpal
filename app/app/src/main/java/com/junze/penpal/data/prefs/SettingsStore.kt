@@ -12,6 +12,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import com.junze.penpal.data.local.LetterTextCrypto
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.UUID
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "penpal_settings")
@@ -45,6 +48,10 @@ class SettingsStore(context: Context) {
     private val _token = MutableStateFlow(tokenStore.getToken())
     val token: Flow<String?> = _token.asStateFlow()
 
+    /** Synchronous token for the Coil interceptor (photo requests
+     * carry Authorization; life layers are per-user, review2 P1). */
+    fun currentToken(): String? = _token.value
+
     val accountEmail: Flow<String?> = store.data.map { prefs -> prefs[KEY_ACCOUNT_EMAIL] }
 
     val emailVerified: Flow<Boolean> = store.data.map { prefs ->
@@ -70,6 +77,92 @@ class SettingsStore(context: Context) {
         prefs[KEY_LANGUAGE] ?: LANGUAGE_DEFAULT
     }
 
+    /** Per-character handwriting fonts (P1 §7). Default on; off =
+     * every salutation/signature/envelope in the unified voice. */
+    val characterFontsEnabled: Flow<Boolean> = store.data.map { prefs ->
+        prefs[KEY_CHARACTER_FONTS] ?: true
+    }
+
+    suspend fun saveCharacterFontsEnabled(enabled: Boolean) {
+        store.edit { it[KEY_CHARACTER_FONTS] = enabled }
+    }
+
+    /** Reduce motion (P1 §5.2): the posting animation becomes a
+     * short fade. The system animator-duration setting is honoured
+     * separately in the UI; either one alone reduces motion. */
+    val reduceMotion: Flow<Boolean> = store.data.map { prefs ->
+        prefs[KEY_REDUCE_MOTION] ?: false
+    }
+
+    suspend fun saveReduceMotion(enabled: Boolean) {
+        store.edit { it[KEY_REDUCE_MOTION] = enabled }
+    }
+
+    /** Email whose unverified banner the user dismissed (P2). Keyed
+     * by email so a different account sees its own banner again;
+     * verification itself stays reachable from the account page. */
+    val verifyBannerDismissedFor: Flow<String?> = store.data.map { prefs ->
+        prefs[KEY_VERIFY_BANNER_DISMISSED_FOR]
+    }
+
+    suspend fun saveVerifyBannerDismissedFor(email: String?) {
+        store.edit { prefs ->
+            if (email == null) {
+                prefs.remove(KEY_VERIFY_BANNER_DISMISSED_FOR)
+            } else {
+                prefs[KEY_VERIFY_BANNER_DISMISSED_FOR] = email
+            }
+        }
+    }
+
+    /**
+     * Unsent letter draft for one character (P1 §5.1), so leaving
+     * the write page by accident never loses a letter. Stored
+     * encrypted with the same Keystore cipher as cached letter text
+     * (audit H5: letter text never sits in plaintext) — a draft is
+     * the most private text in the app. Decrypt failure (key gone /
+     * corrupt) reads as no draft, never as garbage. Cleared on a
+     * successful send; a failed send keeps it for the retry.
+     */
+    // Drafts are namespaced by account (review2 P1): account A's
+    // unsent letter must never surface in account B on the same
+    // install. Legacy un-namespaced keys are never read again and
+    // are wiped by clearAllDrafts() on logout.
+    private fun draftNamespace(prefs: Preferences): String =
+        (prefs[KEY_ACCOUNT_EMAIL]?.lowercase()?.hashCode()?.toUInt()
+            ?.toString(16) ?: "anon")
+
+    fun draftLetter(characterId: String): Flow<String?> = store.data.map { prefs ->
+        prefs[draftKey(draftNamespace(prefs), characterId)]?.let { encoded ->
+            runCatching { LetterTextCrypto.decrypt(encoded) }.getOrNull()
+        }
+    }
+
+    suspend fun saveDraftLetter(characterId: String, text: String) {
+        if (text.isBlank()) {
+            clearDraftLetter(characterId)
+            return
+        }
+        val encoded = runCatching { LetterTextCrypto.encrypt(text) }.getOrNull() ?: return
+        store.edit { it[draftKey(draftNamespace(it), characterId)] = encoded }
+    }
+
+    suspend fun clearDraftLetter(characterId: String) {
+        store.edit { it.remove(draftKey(draftNamespace(it), characterId)) }
+    }
+
+    /** Wipe every draft (all accounts + legacy keys) on logout. */
+    suspend fun clearAllDrafts() {
+        store.edit { prefs ->
+            prefs.asMap().keys
+                .filter { it.name.startsWith("draft_letter_") }
+                .forEach { prefs.remove(it) }
+        }
+    }
+
+    private fun draftKey(namespace: String, characterId: String) =
+        stringPreferencesKey("draft_letter_" + namespace + "_" + characterId)
+
     /**
      * Date (yyyy-MM-dd) of the last automatic update check that got a
      * parseable answer. The auto check pops at most once a day; a
@@ -90,12 +183,16 @@ class SettingsStore(context: Context) {
     }
 
     /** Returns the stored device id, generating + persisting one on first run. */
-    suspend fun getOrCreateDeviceId(): String {
+    suspend fun getOrCreateDeviceId(): String = deviceIdMutex.withLock {
+        // Serialised: concurrent first-launch callers used to each
+        // generate a different UUID, so the token ended up bound to
+        // one id while another id stayed stored — registration then
+        // failed with device_mismatch.
         val existing = store.data.map { it[KEY_DEVICE_ID] }.first()
-        if (!existing.isNullOrBlank()) return existing
+        if (!existing.isNullOrBlank()) return@withLock existing
         val created = UUID.randomUUID().toString()
         store.edit { it[KEY_DEVICE_ID] = created }
-        return created
+        created
     }
 
     suspend fun saveToken(token: String?) {
@@ -144,6 +241,7 @@ class SettingsStore(context: Context) {
     }
 
     companion object {
+        private val deviceIdMutex = Mutex()
         const val LANGUAGE_DEFAULT = "zh"
         const val LANGUAGE_EN = "en"
         private val KEY_DEVICE_ID = stringPreferencesKey("device_id")
@@ -155,5 +253,9 @@ class SettingsStore(context: Context) {
         private val KEY_LANGUAGE = stringPreferencesKey("language")
         private val KEY_LAST_AUTO_UPDATE_CHECK_DATE =
             stringPreferencesKey("last_auto_update_check_date")
+        private val KEY_CHARACTER_FONTS = booleanPreferencesKey("character_fonts_enabled")
+        private val KEY_REDUCE_MOTION = booleanPreferencesKey("reduce_motion")
+        private val KEY_VERIFY_BANNER_DISMISSED_FOR =
+            stringPreferencesKey("verify_banner_dismissed_for")
     }
 }

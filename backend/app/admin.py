@@ -458,6 +458,12 @@ def _validate_settings(values: dict) -> dict[str, str]:
             if not 1 <= n <= 65535:
                 raise ApiError(400, "invalid_smtp_port", "SMTP port must be 1-65535")
             cleaned[key] = str(n)
+        elif key == "smtp.from":
+            val = str(raw).strip() if raw is not None else ""
+            if val and ("@" not in val or "\r" in val or "\n" in val):
+                raise ApiError(400, "invalid_smtp_from",
+                               "sender address must contain @ and no line breaks")
+            cleaned[key] = val
         elif key == "smtp.ssl":
             cleaned[key] = "1" if raw in (True, 1, "1", "true", "on") else "0"
         else:

@@ -11,8 +11,10 @@ no new dependency):
 - first pass immediately at startup, so a fresh deploy clears the
   backlog of already-due in-transit letters (including ones that have
   been waiting for days);
-- then one pass every PENPAL_REPLY_INTERVAL_SECONDS (default 3600,
-  i.e. hourly), sequential passes only — a slow pass is never run
+- then one pass every PENPAL_REPLY_INTERVAL_SECONDS (default 300,
+  i.e. every 5 minutes — the first-letter reply is due ~1 hour
+  after sending, so an hourly pass could make it up to 2 hours),
+  sequential passes only — a slow pass is never run
   concurrently with the next one.
 
 Each pass calls replies.process_all_due_replies (every device with a
@@ -38,7 +40,7 @@ from .replies import process_all_due_replies
 
 logger = logging.getLogger("penpal.scheduler")
 
-DEFAULT_INTERVAL_SECONDS = 3600
+DEFAULT_INTERVAL_SECONDS = 300
 
 
 def interval_seconds() -> int:

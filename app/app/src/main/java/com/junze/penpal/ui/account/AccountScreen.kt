@@ -35,6 +35,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -319,14 +320,23 @@ fun AccountScreen(
         }
     }
 
-    var email by remember { mutableStateOf("") }
+    // Form fields use rememberSaveable, NOT remember: tapping the privacy
+    // policy link navigates to Routes.PRIVACY, which removes this screen
+    // from the composition. Plain remember state is destroyed then, so
+    // returning from the policy wiped everything the user had typed.
+    // rememberSaveable state is held by the navigation back-stack entry
+    // (and survives rotation / process death), so the form comes back
+    // exactly as left. Passwords are deliberately excluded — they stay
+    // in plain remember and must be re-typed after leaving the screen,
+    // rather than being written into saved-instance state.
+    var email by rememberSaveable { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var confirmPassword by remember { mutableStateOf("") }
-    var birthDateText by remember { mutableStateOf("") }
+    var birthDateText by rememberSaveable { mutableStateOf("") }
     var showBirthDatePicker by remember { mutableStateOf(false) }
-    var displayName by remember { mutableStateOf("") }
-    var captchaText by remember { mutableStateOf("") }
-    var privacyChecked by remember { mutableStateOf(false) }
+    var displayName by rememberSaveable { mutableStateOf("") }
+    var captchaText by rememberSaveable { mutableStateOf("") }
+    var privacyChecked by rememberSaveable { mutableStateOf(false) }
     var code by remember { mutableStateOf("") }
     var newPassword by remember { mutableStateOf("") }
     var currentPassword by remember { mutableStateOf("") }

@@ -34,7 +34,9 @@ import com.junze.penpal.data.api.SendCodeRequest
 import com.junze.penpal.data.api.SendLetterRequest
 import com.junze.penpal.data.api.UnlocksDto
 import com.junze.penpal.data.api.UnreadCountDto
+import com.junze.penpal.data.api.OpenPathsDto
 import com.junze.penpal.data.api.UpdateDisplayNameRequest
+import com.junze.penpal.data.api.UpdateRegionRequest
 import com.junze.penpal.data.api.VerifyRequest
 import com.junze.penpal.data.api.VerifyResponse
 import com.junze.penpal.data.local.AppDatabase
@@ -48,6 +50,8 @@ import com.junze.penpal.ui.components.isAgeGateFailure
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import com.google.gson.Gson
+import com.google.gson.reflect.TypeToken
 import retrofit2.HttpException
 import java.io.IOException
 
@@ -125,7 +129,15 @@ class PenpalRepository(
     private suspend fun authenticate(): String {
         val deviceId = settings.getOrCreateDeviceId()
         try {
-            val response = apiClient.service().authDevice(DeviceAuthRequest(deviceId))
+            // System-locale country as the postmark region report
+            // (country only — the locale carries no province/state,
+            // and a city is never reported). Server fills only
+            // while unset; the account setting wins.
+            val localeCountry = java.util.Locale.getDefault().country
+                .takeIf { it.length == 2 }
+            val response = apiClient.service().authDevice(
+                DeviceAuthRequest(deviceId, regionCountry = localeCountry)
+            )
             settings.saveToken(response.token)
             return response.token
         } catch (e: HttpException) {
@@ -200,9 +212,18 @@ class PenpalRepository(
      */
     private suspend fun anonymousLink(): Pair<String?, String?> {
         if (settings.accountEmail.first() != null) return null to null
-        val deviceId = settings.getOrCreateDeviceId().takeIf { it.isNotBlank() }
-        val token = settings.token.first().takeIf { !it.isNullOrBlank() }
-        return deviceId to token
+        // Send the token ONLY. It proves ownership and identifies the
+        // anonymous device by itself; also sending the stored
+        // device_id broke registration ("device_mismatch") whenever
+        // the stored id had drifted from the token's device.
+        var token = settings.token.first().takeIf { !it.isNullOrBlank() }
+        if (token == null && !isAnonymousRetired()) {
+            // Anonymous session without a token (review2 P2): re-auth
+            // instead of silently registering without migrating.
+            token = runCatching { authenticate() }.getOrNull()
+                ?.takeIf { it.isNotBlank() }
+        }
+        return null to token
     }
 
     /**
@@ -337,6 +358,7 @@ class PenpalRepository(
         settings.saveAccountEmail(null)
         settings.saveEmailVerified(false)
         settings.saveDisplayName(null)
+        settings.clearAllDrafts()
         db.letterDao().clearAll()
         db.characterDao().clearAll()
         if (!retired) authenticate()
@@ -455,6 +477,23 @@ class PenpalRepository(
     suspend fun getUnlocks(): Result<UnlocksDto> =
         withAuth { api, header -> api.getUnlocks(header) }
 
+    /** Member early-open by choice (P2): opens one locked pen pal
+     * now, permanently, and refreshes the cached character row. */
+    suspend fun openCharacter(characterId: String): Result<CharacterDto> =
+        withAuth { api, header ->
+            api.openCharacter(header, characterId).also { opened ->
+                db.characterDao().insertAll(listOf(opened.toEntity()))
+            }
+        }
+
+    /** Set the account postmark region (country + province/state). */
+    suspend fun updateRegion(
+        country: String?, state: String?
+    ): Result<ProfileDto> =
+        withAuth { api, header ->
+            api.updateRegion(header, UpdateRegionRequest(country, state))
+        }
+
     // ---------- Google Play Billing ----------
 
     /** Forward a Play purchase token for server-side verification.
@@ -505,6 +544,8 @@ class PenpalRepository(
 
     // ---------- DTO <-> Entity mapping ----------
 
+    private val cacheGson = Gson()
+
     private fun CharacterDto.toEntity() = CharacterEntity(
         id = id, name = name, age = age, gender = gender, occupation = occupation,
         appearance = appearance, personality = personality,
@@ -515,23 +556,63 @@ class PenpalRepository(
         photoStatus = photoStatus, motto = motto, city = city,
         photos = photos?.mapNotNull { it.photoUrl }?.joinToString("\n"),
         candidPhotos = candidPhotos?.mapNotNull { it.photoUrl }?.joinToString("\n"),
-        unlocked = unlocked
+        unlocked = unlocked,
+        isAiPersona = isAiPersona,
+        aiLabel = aiLabel,
+        // Full layer DTOs as JSON: opened state / captions / signed
+        // URLs must survive the cache, not just bare URLs.
+        photoLayersJson = (photoLayers ?: photos)?.let { cacheGson.toJson(it) },
+        replyCount = replyCount,
+        unlockState = unlockState,
+        unlockSource = unlockSource,
+        canOpenNow = canOpenNow,
+        openPathsJson = openPaths?.let { cacheGson.toJson(it) }
     )
 
-    private fun CharacterEntity.toDto() = CharacterDto(
-        id = id, name = name, age = age, gender = gender, occupation = occupation,
-        appearance = appearance, personality = personality,
-        hobbies = hobbies?.split("\n")?.filter { it.isNotBlank() },
-        writingStyle = writingStyle,
-        topics = topics?.split("\n")?.filter { it.isNotBlank() },
-        relationship = relationship, photoUrl = photoUrl,
-        photoStatus = photoStatus, motto = motto, city = city,
-        photos = photos?.split("\n")?.filter { it.isNotBlank() }
-            ?.map { CharacterPhotoDto(photoUrl = it) },
-        candidPhotos = candidPhotos?.split("\n")?.filter { it.isNotBlank() }
-            ?.map { CharacterPhotoDto(photoUrl = it) },
-        unlocked = unlocked
-    )
+    private fun CharacterEntity.toDto(): CharacterDto {
+        val layers: List<CharacterPhotoDto>? = photoLayersJson?.let { json ->
+            runCatching {
+                cacheGson.fromJson<List<CharacterPhotoDto>>(
+                    json,
+                    object : TypeToken<List<CharacterPhotoDto>>() {}.type
+                )
+            }.getOrNull()
+        }
+        val lifeLayers = layers?.filter {
+            !(it.layer ?: "").startsWith("candid")
+        }
+        val candidLayers = layers?.filter {
+            (it.layer ?: "").startsWith("candid")
+        }
+        return CharacterDto(
+            id = id, name = name, age = age, gender = gender, occupation = occupation,
+            appearance = appearance, personality = personality,
+            hobbies = hobbies?.split("\n")?.filter { it.isNotBlank() },
+            writingStyle = writingStyle,
+            topics = topics?.split("\n")?.filter { it.isNotBlank() },
+            relationship = relationship, photoUrl = photoUrl,
+            photoStatus = photoStatus, motto = motto, city = city,
+            photos = lifeLayers?.takeIf { it.isNotEmpty() }
+                ?: photos?.split("\n")?.filter { it.isNotBlank() }
+                    ?.map { CharacterPhotoDto(photoUrl = it) },
+            candidPhotos = candidLayers?.takeIf { it.isNotEmpty() }
+                ?: candidPhotos?.split("\n")?.filter { it.isNotBlank() }
+                    ?.map { CharacterPhotoDto(photoUrl = it) },
+            photoLayers = layers,
+            replyCount = replyCount,
+            unlocked = unlocked,
+            isAiPersona = isAiPersona,
+            aiLabel = aiLabel,
+            unlockState = unlockState,
+            unlockSource = unlockSource,
+            canOpenNow = canOpenNow,
+            openPaths = openPathsJson?.let { json ->
+                runCatching {
+                    cacheGson.fromJson(json, OpenPathsDto::class.java)
+                }.getOrNull()
+            }
+        )
+    }
 
     private fun LetterDto.toEntity() = LetterEntity(
         id = id, characterId = characterId, direction = direction,
@@ -544,7 +625,10 @@ class PenpalRepository(
         aiGenerated = aiGenerated, readAt = readAt, createdAt = createdAt,
         userReadAt = userReadAt, characterReadAt = characterReadAt,
         expectedReplyAt = expectedReplyAt, deliveryStage = deliveryStage,
-        deliveryStageText = deliveryStageText
+        deliveryStageText = deliveryStageText,
+        enclosedPhotoJson = enclosedPhoto?.let { cacheGson.toJson(it) },
+        senderPlace = senderPlace, senderCountry = senderCountry,
+        recipientPlace = recipientPlace, recipientCountry = recipientCountry
     )
 
     private fun LetterEntity.toDto() = LetterDto(
@@ -560,6 +644,13 @@ class PenpalRepository(
         readAt = readAt, createdAt = createdAt,
         userReadAt = userReadAt, characterReadAt = characterReadAt,
         expectedReplyAt = expectedReplyAt, deliveryStage = deliveryStage,
-        deliveryStageText = deliveryStageText
+        deliveryStageText = deliveryStageText,
+        enclosedPhoto = enclosedPhotoJson?.let { json ->
+            runCatching {
+                cacheGson.fromJson(json, CharacterPhotoDto::class.java)
+            }.getOrNull()
+        },
+        senderPlace = senderPlace, senderCountry = senderCountry,
+        recipientPlace = recipientPlace, recipientCountry = recipientCountry
     )
 }

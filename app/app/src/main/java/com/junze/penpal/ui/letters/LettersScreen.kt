@@ -1,6 +1,8 @@
 package com.junze.penpal.ui.letters
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -15,6 +17,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -22,18 +26,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -46,17 +47,20 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import coil.compose.AsyncImage
@@ -67,6 +71,7 @@ import com.junze.penpal.data.api.CharacterDto
 import com.junze.penpal.data.api.CharacterPhotoDto
 import com.junze.penpal.data.api.CrisisResourceDto
 import com.junze.penpal.data.api.LetterDto
+import com.junze.penpal.data.api.OpenPathsDto
 import com.junze.penpal.data.api.UnlocksDto
 import com.junze.penpal.data.prefs.SettingsStore
 import com.junze.penpal.data.repository.MAX_LETTER_CHARS
@@ -77,12 +82,26 @@ import com.junze.penpal.ui.components.PaperSectionTitle
 import com.junze.penpal.ui.components.PostmarkLabel
 import com.junze.penpal.ui.components.Notice
 import com.junze.penpal.ui.components.SessionExpiredException
+import com.junze.penpal.ui.components.InTransitRoute
+import com.junze.penpal.ui.components.Stamp
+import com.junze.penpal.ui.components.PaperRule
+import com.junze.penpal.ui.components.Postmark
+import com.junze.penpal.ui.components.RuledPaper
+import com.junze.penpal.ui.components.countryCodeForCharacterId
+import com.junze.penpal.ui.components.currentUserRegionLabel
+import com.junze.penpal.ui.components.expectedArrivalText
 import com.junze.penpal.ui.components.expectedReplyText
+import com.junze.penpal.ui.components.formatDateShanghai
+import com.junze.penpal.ui.components.isInTransit
+import com.junze.penpal.ui.components.postmarkTilt
 import com.junze.penpal.ui.components.formatDateTimeShanghai
 import com.junze.penpal.ui.components.noticeAndCrisisResources
 import com.junze.penpal.ui.components.userNotice
 import com.junze.penpal.ui.home.letterReadLine
 import com.junze.penpal.ui.theme.LetterBodyStyle
+import com.junze.penpal.ui.theme.PhotoPaperWhite
+import com.junze.penpal.ui.theme.characterHandStyle
+import com.junze.penpal.ui.theme.userHandStyle
 import com.junze.penpal.ui.theme.PenpalSpacing
 import java.util.Locale
 import retrofit2.HttpException
@@ -144,7 +163,7 @@ class CharactersViewModel(
      * Unlock progress from GET /unlocks (points / referral count /
      * thresholds / entitled ids). Best-effort: a failed fetch leaves
      * the last good value (null = never loaded), and locked cards
-     * then fall back to the static "coming soon" copy instead of
+     * then fall back to the static points/membership copy instead of
      * inventing progress. Fetched on every refresh so the list's
      * unlock copy tracks the real balance.
      */
@@ -177,6 +196,20 @@ class CharactersViewModel(
 
     fun thread(characterId: String) = repository.lettersForCharacter(characterId)
 
+    /** Member early-open by choice (P2). On success the cached row is
+     * replaced and unlocks refresh; the caller reloads the detail. */
+    fun openCharacter(characterId: String, onOpened: () -> Unit = {}) {
+        viewModelScope.launch {
+            repository.openCharacter(characterId)
+                .onSuccess {
+                    _notice.value = Notice(R.string.character_opened)
+                    repository.getUnlocks().onSuccess { _unlocks.value = it }
+                    onOpened()
+                }
+                .onFailure { _notice.value = it.userNotice() }
+        }
+    }
+
     suspend fun loadCharacter(characterId: String): CharacterDto? {
         refresh()
         return repository.getCharacter(characterId)
@@ -202,75 +235,103 @@ class CharactersViewModel(
 /**
  * Unlock order for locked characters, matching the backend
  * (backend/app/characters.py UNLOCK_ORDER, database.evaluate_unlocks).
- * Entitlement = points unlocks (100 -> 1, 300 -> another 1) +
- * referral unlocks (1 / 10 / 30 / 40 / 50 referrals -> 1..5), so at
- * most 7 characters can ever be earned: US02–UK03 (the first 7
- * below). CA02–HK01 have no unlock path yet and are always "coming
- * soon" — never invent one. The other 6 (US01, UK01, CA01, AU01,
- * SG01, AI01) are unlocked by default and never appear here.
+ * P2: points tiers cover ALL 15 (100 / 300 / 400 … 1600), referrals
+ * accelerate the same queue, members may open any pen pal early by
+ * choice and premium has everyone open. Nobody is "coming soon"
+ * with no path any more. The other 6 (US01, UK01, CA01, AU01, SG01,
+ * AI01) are unlocked by default and never appear here.
  */
 val UNLOCK_ORDER = listOf(
     "US02", "US03", "US04", "US05", "US06", "UK02", "UK03", "CA02",
     "CA03", "AU02", "AU03", "SG02", "TW01", "TW02", "HK01"
 )
 
-/** How many locked characters an unlock path can ever grant (2 points + 5 referral). */
-const val MAX_EARNABLE_UNLOCKS = 7
+/** Every locked pen pal is reachable: 15 points tiers cover the queue. */
+const val MAX_EARNABLE_UNLOCKS = 15
 
-/** Fallback thresholds when GET /unlocks omits them (the server's own defaults). */
-val DEFAULT_POINTS_THRESHOLDS = listOf(100, 300)
+/** Fallback thresholds when GET /unlocks omits them (the server's own). */
+val DEFAULT_POINTS_THRESHOLDS = listOf(
+    100, 300, 400, 500, 600, 700, 800, 900,
+    1000, 1100, 1200, 1300, 1400, 1500, 1600
+)
 val DEFAULT_REFERRAL_MILESTONES = listOf(1, 10, 30, 40, 50)
 
-enum class UnlockHintKind { POINTS, REFERRALS, QUEUE, COMING_SOON }
+enum class UnlockHintKind { POINTS, REFERRALS, QUEUE, MEMBER, COMING_SOON }
 
 /**
  * What a locked card / detail page tells the user. [remaining] is the
- * points / people still needed (POINTS / REFERRALS) or the pen pals
- * still ahead in the queue (QUEUE); unused for COMING_SOON.
+ * points / people still needed (POINTS / REFERRALS) or the points
+ * threshold at which this pen pal opens (QUEUE); unused for MEMBER /
+ * COMING_SOON.
  */
 data class UnlockHint(val kind: UnlockHintKind, val remaining: Int = 0)
 
 /**
- * The unlock copy for one locked character, from GET /unlocks data.
- * - Next in line (US02–UK03, first not yet entitled): progress on the
- *   nearer of the two paths that would grant the next unlock — the
- *   smaller remaining count wins, ties go to points.
- * - Further back in the queue: how many pen pals are still ahead.
- * - CA02–HK01, or no unlocks data at all: static "coming soon".
- * Never called for unlocked characters; an id outside the unlock
- * order also falls back to "coming soon".
+ * The unlock copy for one locked character, from backend fields.
+ * - Member (canOpenNow): may open right now, by choice.
+ * - Next in line: progress on the nearer of points / referrals.
+ * - Further back: the points threshold that opens this pen pal
+ *   (backend open_paths wins when present).
+ * - No data at all: the static points-or-membership line — progress
+ *   is never invented.
  */
-fun unlockHintFor(characterId: String, unlocks: UnlocksDto?): UnlockHint {
+fun unlockHintFor(
+    characterId: String,
+    unlocks: UnlocksDto?,
+    canOpenNow: Boolean = false,
+    openPaths: OpenPathsDto? = null
+): UnlockHint {
+    if (canOpenNow || unlocks?.canChooseOpen == true) {
+        return UnlockHint(UnlockHintKind.MEMBER)
+    }
     val index = UNLOCK_ORDER.indexOf(characterId)
-    if (index < 0 || index >= MAX_EARNABLE_UNLOCKS) return UnlockHint(UnlockHintKind.COMING_SOON)
-    if (unlocks == null) return UnlockHint(UnlockHintKind.COMING_SOON)
-    val entitled = unlocks.entitledCharacterIds?.size
-        ?: ((unlocks.pointsUnlocks ?: 0) + (unlocks.referralUnlocks ?: 0))
-    if (index < entitled) return UnlockHint(UnlockHintKind.COMING_SOON)
-    if (index > entitled) return UnlockHint(UnlockHintKind.QUEUE, index - entitled)
-    // Next in line: nearest remaining milestone on either path.
-    val pointsThresholds = unlocks.thresholds?.get("points")
+    if (index < 0) return UnlockHint(UnlockHintKind.COMING_SOON)
+    val pointsThresholds = unlocks?.thresholds?.get("points")
         ?.filter { it > 0 }?.sorted()?.takeIf { it.isNotEmpty() }
         ?: DEFAULT_POINTS_THRESHOLDS
+    val thresholdForThis = openPaths?.pointsThreshold
+        ?: pointsThresholds.getOrNull(index)
+    if (unlocks == null) {
+        return thresholdForThis?.let { UnlockHint(UnlockHintKind.QUEUE, it) }
+            ?: UnlockHint(UnlockHintKind.COMING_SOON)
+    }
+    val entitled = unlocks.entitledCharacterIds?.size
+        ?: ((unlocks.pointsUnlocks ?: 0) + (unlocks.referralUnlocks ?: 0))
+    if (index > entitled) {
+        return thresholdForThis?.let { UnlockHint(UnlockHintKind.QUEUE, it) }
+            ?: UnlockHint(UnlockHintKind.COMING_SOON)
+    }
+    if (index < entitled) {
+        // Entitled but the row has not landed in the cache yet: the
+        // threshold line stays honest without inventing progress.
+        return thresholdForThis?.let { UnlockHint(UnlockHintKind.QUEUE, it) }
+            ?: UnlockHint(UnlockHintKind.COMING_SOON)
+    }
+    // Next in line: nearest remaining milestone on either path.
     val referralMilestones = unlocks.thresholds?.get("referrals")
         ?.filter { it > 0 }?.sorted()?.takeIf { it.isNotEmpty() }
         ?: DEFAULT_REFERRAL_MILESTONES
-    val pointsRemaining = unlocks.points?.let { points ->
-        pointsThresholds.firstOrNull { it > points }?.minus(points)
-    }
+    val pointsRemaining = openPaths?.pointsRemaining
+        ?: unlocks.points?.let { points ->
+            pointsThresholds.firstOrNull { it > points }?.minus(points)
+        }
     val referralsRemaining = unlocks.referralCount?.let { refs ->
         referralMilestones.firstOrNull { it > refs }?.minus(refs)
     }
     return when {
-        pointsRemaining != null && referralsRemaining != null ->
+        pointsRemaining != null && pointsRemaining > 0 &&
+            referralsRemaining != null ->
             if (pointsRemaining <= referralsRemaining) {
                 UnlockHint(UnlockHintKind.POINTS, pointsRemaining)
             } else {
                 UnlockHint(UnlockHintKind.REFERRALS, referralsRemaining)
             }
-        pointsRemaining != null -> UnlockHint(UnlockHintKind.POINTS, pointsRemaining)
-        referralsRemaining != null -> UnlockHint(UnlockHintKind.REFERRALS, referralsRemaining)
-        else -> UnlockHint(UnlockHintKind.COMING_SOON)
+        pointsRemaining != null && pointsRemaining > 0 ->
+            UnlockHint(UnlockHintKind.POINTS, pointsRemaining)
+        referralsRemaining != null ->
+            UnlockHint(UnlockHintKind.REFERRALS, referralsRemaining)
+        else -> thresholdForThis?.let { UnlockHint(UnlockHintKind.QUEUE, it) }
+            ?: UnlockHint(UnlockHintKind.COMING_SOON)
     }
 }
 
@@ -316,7 +377,101 @@ fun unlockHintText(hint: UnlockHint): String = when (hint.kind) {
     UnlockHintKind.POINTS -> stringResource(R.string.character_unlock_points, hint.remaining)
     UnlockHintKind.REFERRALS -> stringResource(R.string.character_unlock_referrals, hint.remaining)
     UnlockHintKind.QUEUE -> stringResource(R.string.character_unlock_queue, hint.remaining)
+    UnlockHintKind.MEMBER -> stringResource(R.string.character_unlock_member_hint)
     UnlockHintKind.COMING_SOON -> stringResource(R.string.character_coming_soon)
+}
+
+// ---------- Newspaper pen-pals page (P1 §6.1) ----------
+
+/** Newspaper sections, in print order. Taiwan + Hong Kong share one
+ * section and Ari sits alone in "digital space" (plan §6.1). */
+enum class PenPalSection { US, UK, CA, AU, SG, TW_HK, DIGITAL }
+
+fun penPalSectionFor(characterId: String): PenPalSection =
+    when (countryCodeForCharacterId(characterId)) {
+        "US" -> PenPalSection.US
+        "UK" -> PenPalSection.UK
+        "CA" -> PenPalSection.CA
+        "AU" -> PenPalSection.AU
+        "SG" -> PenPalSection.SG
+        "TW", "HK" -> PenPalSection.TW_HK
+        else -> PenPalSection.DIGITAL
+    }
+
+/**
+ * Group the archive-ordered cast into newspaper sections. Order
+ * inside a section never reshuffles as characters unlock (same
+ * stability rule as [sortCharactersForDating]); empty sections are
+ * omitted rather than printed as empty columns.
+ */
+fun groupCharactersForNewspaper(
+    characters: List<CharacterDto>
+): List<Pair<PenPalSection, List<CharacterDto>>> =
+    PenPalSection.values().mapNotNull { section ->
+        val inSection = characters.filter { penPalSectionFor(it.id) == section }
+        if (inSection.isEmpty()) null else section to inSection
+    }
+
+@Composable
+private fun penPalSectionTitle(section: PenPalSection): String = stringResource(
+    when (section) {
+        PenPalSection.US -> R.string.penpals_section_us
+        PenPalSection.UK -> R.string.penpals_section_uk
+        PenPalSection.CA -> R.string.penpals_section_ca
+        PenPalSection.AU -> R.string.penpals_section_au
+        PenPalSection.SG -> R.string.penpals_section_sg
+        PenPalSection.TW_HK -> R.string.penpals_section_tw_hk
+        PenPalSection.DIGITAL -> R.string.penpals_section_digital
+    }
+)
+
+/** Masthead: big title, PEN PALS · EST. 2026, double rule, issue
+ * line and the compliance sentence in plain sight (never buried). */
+@Composable
+private fun PenPalsMasthead(count: Int) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Spacer(modifier = Modifier.height(10.dp))
+        Text(
+            text = stringResource(R.string.characters_title),
+            style = MaterialTheme.typography.displaySmall,
+            textAlign = TextAlign.Center
+        )
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = stringResource(R.string.penpals_masthead_sub),
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        HorizontalDivider(
+            thickness = 2.5.dp,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+        Spacer(modifier = Modifier.height(3.dp))
+        HorizontalDivider(
+            thickness = 0.8.dp,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        Text(
+            text = stringResource(R.string.penpals_issue_line, count),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center
+        )
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = stringResource(R.string.penpals_compliance),
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.primary,
+            textAlign = TextAlign.Center
+        )
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -332,29 +487,59 @@ fun CharactersScreen(
     val charactersError by viewModel.charactersError.collectAsState()
     val charactersErrorSessionExpired by viewModel.charactersErrorSessionExpired.collectAsState()
     val unlocks by viewModel.unlocks.collectAsState()
+    var onlyOpen by remember { mutableStateOf(false) }
 
-    // All 21 characters in archive order, locked ones included:
-    // locked cards are greyed out with a lock mark + unlock copy, and
-    // still open the full detail page (the write entry there is shut).
+    // All 21 in archive order, locked included: the newspaper lists
+    // everyone; only the right to write is gated (status stamp on
+    // the entry), never the right to know who they are.
     val sorted = sortCharactersForDating(characters)
+    val visible = if (onlyOpen) sorted.filter { it.unlocked } else sorted
+    val sections = groupCharactersForNewspaper(visible)
 
-    Scaffold(
-        topBar = { TopAppBar(title = { Text(text = stringResource(R.string.characters_title)) }) }
-    ) { padding ->
+    Scaffold { padding ->
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .padding(horizontal = PenpalSpacing.page),
-            verticalArrangement = Arrangement.spacedBy(PenpalSpacing.item)
+                .padding(horizontal = PenpalSpacing.page)
         ) {
-            item { Spacer(modifier = Modifier.height(4.dp)) }
+            item { PenPalsMasthead(count = sorted.size) }
             item {
-                Text(
-                    text = stringResource(R.string.characters_intro),
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                // Small filter: whole issue / only those open to letters.
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 10.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(onClick = { onlyOpen = false }) {
+                        Text(
+                            text = stringResource(R.string.mailbox_filter_all),
+                            fontWeight = if (!onlyOpen) FontWeight.Bold else FontWeight.Normal,
+                            color = if (!onlyOpen) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
+                    Text(
+                        text = "·",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    TextButton(onClick = { onlyOpen = true }) {
+                        Text(
+                            text = stringResource(R.string.penpals_can_write),
+                            fontWeight = if (onlyOpen) FontWeight.Bold else FontWeight.Normal,
+                            color = if (onlyOpen) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
+                }
             }
             // Not registered yet: browse-only status, never an age error.
             if (accountEmail == null) {
@@ -362,21 +547,20 @@ fun CharactersScreen(
                     Text(
                         text = stringResource(R.string.account_not_logged_in),
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(bottom = 8.dp)
                     )
                 }
             }
             // A failed load keeps its error on screen with a retry
             // action; cached characters below stay visible, and an
             // empty list shows the error instead of "no pen pals".
-            // The error text itself says what failed (no connection
-            // vs server vs session) — it is never a blanket network
-            // message.
             val error = charactersError
             if (error != null) {
                 item {
                     PaperCard(
-                        containerColor = MaterialTheme.colorScheme.surface
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier.padding(bottom = PenpalSpacing.item)
                     ) {
                         Column(modifier = Modifier.padding(PenpalSpacing.card)) {
                             Text(
@@ -414,18 +598,39 @@ fun CharactersScreen(
                     )
                 }
             }
-            items(sorted, key = { it.id }) { character ->
-                CharacterCard(
-                    character = character,
-                    onClick = { onCharacterClick(character.id) },
-                    unlockHint = if (character.unlocked) {
-                        null
-                    } else {
-                        unlockHintFor(character.id, unlocks)
+            sections.forEach { (section, inSection) ->
+                item(key = "section-$section") {
+                    Column(modifier = Modifier.padding(top = 14.dp)) {
+                        HorizontalDivider(
+                            thickness = 1.6.dp,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = penPalSectionTitle(section),
+                            style = MaterialTheme.typography.titleMedium,
+                            letterSpacing = 2.sp
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
                     }
-                )
+                }
+                items(inSection, key = { it.id }) { character ->
+                    CharacterCard(
+                        character = character,
+                        onClick = { onCharacterClick(character.id) },
+                        unlockHint = if (character.unlocked) {
+                            null
+                        } else {
+                            unlockHintFor(
+                                character.id, unlocks,
+                                canOpenNow = character.canOpenNow == true,
+                                openPaths = character.openPaths
+                            )
+                        }
+                    )
+                }
             }
-            item { Spacer(modifier = Modifier.height(16.dp)) }
+            item { Spacer(modifier = Modifier.height(20.dp)) }
         }
     }
 }
@@ -488,12 +693,13 @@ fun resolvePhotoUrl(url: String?): String? {
 }
 
 /**
- * The life-photo slots for a character (3 for the fictional humans,
- * 1 abstract-avatar slot for Ari). Real photos (is_placeholder
- * false, photo_url set) are shown as images; slots without a real URL
- * stay labelled placeholders — never presented as a real photo.
+ * The photo layers for a character. P2: the backend photo_layers
+ * (life1/life2/life3, Ari's two abstract images, future candid
+ * stock) with per-user opened state are authoritative. Only an old
+ * backend without layers falls back to the photos list.
  */
 fun CharacterDto.photoSlots(): List<CharacterPhotoDto> {
+    photoLayers?.takeIf { it.isNotEmpty() }?.let { return it }
     val all = photos ?: emptyList()
     // Ari has one abstract avatar slot, not 3 life photos; likewise a
     // payload with a single photo renders as one image — never pad
@@ -560,43 +766,96 @@ fun CharacterAvatar(character: CharacterDto, size: androidx.compose.ui.unit.Dp) 
     }
 }
 
+/** Stamp-style avatar: white photo-paper border with perforated
+ * edges punched in the page colour, like a stamp pasted in. */
+@Composable
+fun StampAvatar(character: CharacterDto, size: androidx.compose.ui.unit.Dp) {
+    val paper = MaterialTheme.colorScheme.background
+    Box(
+        modifier = Modifier
+            .size(size)
+            .background(PhotoPaperWhite)
+            .padding(4.dp)
+    ) {
+        CharacterAvatar(character = character, size = size - 8.dp)
+        Canvas(modifier = Modifier.matchParentSize()) {
+            val step = 7.dp.toPx()
+            val r = 2.2.dp.toPx()
+            var x = step / 2
+            while (x < this.size.width) {
+                drawCircle(paper, r, Offset(x, -4.dp.toPx()))
+                drawCircle(paper, r, Offset(x, this.size.height + 4.dp.toPx()))
+                x += step
+            }
+            var y = step / 2
+            while (y < this.size.height) {
+                drawCircle(paper, r, Offset(-4.dp.toPx(), y))
+                drawCircle(paper, r, Offset(this.size.width + 4.dp.toPx(), y))
+                y += step
+            }
+        }
+    }
+}
+
+/**
+ * Postmark-style status stamp: 可通信 in cinnabar / 待开放 in ink
+ * grey. Locked entries are NOT greyed out and carry NO lock icon —
+ * what is gated is the right to write, not the listing itself
+ * (plan §6.1: "暂未通邮", not a paywall).
+ */
+@Composable
+fun PenPalStatusStamp(canWrite: Boolean, modifier: Modifier = Modifier) {
+    val color = if (canWrite) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Text(
+        text = stringResource(
+            if (canWrite) R.string.penpals_can_write else R.string.penpals_not_yet
+        ),
+        style = MaterialTheme.typography.labelMedium,
+        fontWeight = FontWeight.Bold,
+        color = color,
+        modifier = modifier
+            .rotate(-2f)
+            .border(BorderStroke(1.2.dp, color), RoundedCornerShape(2.dp))
+            .padding(horizontal = 6.dp, vertical = 2.dp)
+    )
+}
+
+/**
+ * One newspaper pen-pal entry: stamp avatar + No. number on the
+ * left; name, age · occupation · city, motto in the character's own
+ * hand, hobbies, and the status stamp with how it opens. No card
+ * fill — print rules and type sizes carry the hierarchy.
+ */
 @Composable
 fun CharacterCard(
     character: CharacterDto,
     onClick: () -> Unit,
-    /** Null = unlocked (unchanged card); non-null = locked, greyed out
-     * with a lock mark + the unlock copy. The card stays clickable:
-     * the detail page shows the full profile, only writing is shut. */
+    /** Null = open to letters; non-null = not yet open, with the
+     * small print saying how it opens. The entry stays fully
+     * legible and clickable either way. */
     unlockHint: UnlockHint? = null
 ) {
-    val locked = unlockHint != null
-    PaperCard(
+    val canWrite = unlockHint == null
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .then(if (locked) Modifier.alpha(0.72f) else Modifier)
-            // Ari's card carries a blue-grey border, distinct from the
-            // fictional-human cards.
-            .then(
-                if (character.isAiPersonaCharacter) {
-                    Modifier.border(
-                        BorderStroke(1.5.dp, AiPersonaBlueGrey),
-                        MaterialTheme.shapes.medium
-                    )
-                } else {
-                    Modifier
-                }
-            )
-            .clickable(onClick = onClick),
-        containerColor = MaterialTheme.colorScheme.surfaceVariant
+            .clickable(onClick = onClick)
+            .padding(vertical = 12.dp)
     ) {
-        Row(
-            modifier = Modifier.padding(PenpalSpacing.card),
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                CharacterAvatar(character = character, size = 64.dp)
+                StampAvatar(character = character, size = 64.dp)
                 Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = stringResource(R.string.penpals_no, character.id),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(2.dp))
                 PostmarkLabel(
                     text = stringResource(
                         if (character.isAiPersonaCharacter) {
@@ -615,79 +874,242 @@ fun CharacterCard(
                     Text(
                         text = character.name,
                         style = MaterialTheme.typography.titleMedium,
-                        color = if (locked) {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        } else {
-                            MaterialTheme.colorScheme.onSurface
-                        }
+                        modifier = Modifier.weight(1f, fill = false)
                     )
                     if (character.isAiPersonaCharacter) {
                         AiPersonaBadge()
                     }
+                    Spacer(modifier = Modifier.weight(1f))
+                    PenPalStatusStamp(canWrite = canWrite)
                 }
-                Spacer(modifier = Modifier.height(4.dp))
+                Spacer(modifier = Modifier.height(3.dp))
                 Text(
                     text = listOfNotNull(
                         displayGender(character.gender),
                         character.age?.let { stringResource(R.string.character_age, it) },
-                        character.occupation
+                        character.occupation,
+                        character.city
                     ).joinToString(" · "),
-                    style = MaterialTheme.typography.bodyMedium
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                if (!character.hobbies.isNullOrEmpty()) {
+                character.motto?.takeIf { it.isNotBlank() }?.let { motto ->
                     Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "“$motto”",
+                        style = characterHandStyle(character.id, motto, sizeSp = 20),
+                        color = if (character.isAiPersonaCharacter) {
+                            AiPersonaBlueGrey
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        },
+                        maxLines = 2
+                    )
+                }
+                if (!character.hobbies.isNullOrEmpty()) {
+                    Spacer(modifier = Modifier.height(3.dp))
                     Text(
                         text = stringResource(
                             R.string.character_hobbies,
                             character.hobbies!!.joinToString("、")
                         ),
-                        style = MaterialTheme.typography.bodyMedium,
+                        style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2
+                        maxLines = 1
                     )
                 }
-                character.motto?.takeIf { it.isNotBlank() }?.let { motto ->
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "“$motto”",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2
-                    )
-                }
-                if (locked) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            Icons.Filled.Lock,
-                            contentDescription = stringResource(R.string.character_locked),
-                            modifier = Modifier.size(16.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            text = stringResource(R.string.character_locked),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                if (!canWrite) {
                     Spacer(modifier = Modifier.height(4.dp))
                     unlockHint?.let { hint ->
                         Text(
                             text = unlockHintText(hint),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.primary
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
             }
         }
+        Spacer(modifier = Modifier.height(12.dp))
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
     }
 }
 
-// ---------- Character detail + thread ----------
+// ---------- Character detail + thread (P1 §6.2) ----------
+
+/**
+ * Photo layers (plan §8.2, P2 backend): avatar public; life1 with
+ * the 2nd reply, life2 with the 5th, work photo (life3) with the
+ * 9th; Ari's abstract images travel the same way. Visibility is the
+ * backend per-user `opened` field — the client no longer judges
+ * from the local reply count except as an old-backend fallback.
+ */
+val PHOTO_LAYER_REPLY_THRESHOLDS = listOf(2, 5, 9)
+
+fun photoLayerUnlocked(replyCount: Int, slotIndex: Int, isAiPersona: Boolean): Boolean {
+    if (isAiPersona) return true
+    val threshold = PHOTO_LAYER_REPLY_THRESHOLDS.getOrNull(slotIndex) ?: return false
+    return replyCount >= threshold
+}
+
+/** Backend opened state wins; local reply-count judging is only the
+ * fallback for payloads without the field. */
+fun photoLayerOpened(
+    photo: CharacterPhotoDto,
+    replyCount: Int,
+    slotIndex: Int,
+    isAiPersona: Boolean
+): Boolean = photo.opened ?: photoLayerUnlocked(replyCount, slotIndex, isAiPersona)
+
+/** Caption in the UI language (backend sends both). */
+fun photoCaption(photo: CharacterPhotoDto): String? {
+    val en = Locale.getDefault().language == Locale.ENGLISH.language
+    return (if (en) photo.captionEn ?: photo.caption
+            else photo.caption ?: photo.captionEn)
+        ?.takeIf { it.isNotBlank() }
+}
+
+/** Photos actually enclosed in this thread, deduped by photo id —
+ * the album gathers what arrived with letters. */
+fun enclosedPhotosInThread(thread: List<LetterDto>): List<CharacterPhotoDto> =
+    thread.mapNotNull { it.enclosedPhoto }
+        .distinctBy { it.photoId ?: it.photoUrl }
+
+/** Delivered replies in a thread (in-transit replies do not count:
+ * the photo travels with the letter, so it counts on arrival). */
+fun deliveredReplyCount(thread: List<LetterDto>): Int =
+    thread.count { it.direction == "ai" && it.status != "in_transit" }
+
+/**
+ * A print tucked into a letter / album: white border, slight tilt,
+ * handwritten caption, scene tag and the AI label. Tap enlarges
+ * (the dialog keeps the AI label — compliance surface).
+ */
+@Composable
+fun EnclosedPhotoCard(
+    characterId: String,
+    photo: CharacterPhotoDto,
+    tilt: Float = -1f,
+    modifier: Modifier = Modifier
+) {
+    var zoomed by remember(photo.photoId, photo.photoUrl) { mutableStateOf(false) }
+    val photoUrl = resolvePhotoUrl(photo.photoUrl)
+    var photoFailed by remember(photoUrl) { mutableStateOf(false) }
+    val showReal = photoUrl != null && photo.isPlaceholder != true && !photoFailed
+    val caption = photoCaption(photo)
+    Column(
+        modifier = modifier
+            .rotate(tilt)
+            .background(PhotoPaperWhite)
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            .clickable(enabled = showReal) { zoomed = true }
+            .padding(10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        if (showReal) {
+            AsyncImage(
+                model = ImageRequest.Builder(LocalContext.current)
+                    .data(photoUrl)
+                    .crossfade(true)
+                    .build(),
+                contentDescription = photo.scene
+                    ?: stringResource(R.string.letter_photo_enclosed),
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(4f / 3f),
+                onError = { photoFailed = true }
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+        }
+        if (caption != null) {
+            Text(
+                text = caption,
+                style = characterHandStyle(characterId, caption, sizeSp = 20),
+                color = MaterialTheme.colorScheme.onSurface,
+                textAlign = TextAlign.Center
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+        }
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            PostmarkLabel(
+                text = photo.label
+                    ?: stringResource(R.string.character_ai_label)
+            )
+            photo.scene?.takeIf { it.isNotBlank() }?.let { scene ->
+                Text(
+                    text = scene,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (showReal) {
+                Text(
+                    text = stringResource(R.string.letter_photo_tap_zoom),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+        if (!showReal) {
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = stringResource(R.string.character_photo_not_live),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
+        }
+    }
+    if (zoomed && showReal) {
+        AlertDialog(
+            onDismissRequest = { zoomed = false },
+            confirmButton = {
+                TextButton(onClick = { zoomed = false }) {
+                    Text(text = stringResource(R.string.letter_photo_close))
+                }
+            },
+            title = {
+                Text(
+                    text = photo.scene
+                        ?: stringResource(R.string.letter_photo_enclosed)
+                )
+            },
+            text = {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    AsyncImage(
+                        model = ImageRequest.Builder(LocalContext.current)
+                            .data(photoUrl)
+                            .crossfade(true)
+                            .build(),
+                        contentDescription = photo.scene
+                            ?: stringResource(R.string.letter_photo_enclosed),
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    if (caption != null) {
+                        Text(
+                            text = caption,
+                            style = characterHandStyle(
+                                characterId, caption, sizeSp = 20
+                            ),
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                    }
+                    PostmarkLabel(
+                        text = photo.label
+                            ?: stringResource(R.string.character_ai_label)
+                    )
+                }
+            }
+        )
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -703,6 +1125,7 @@ fun CharacterDetailScreen(
     onRegisterClick: () -> Unit = {}
 ) {
     var character by remember { mutableStateOf<CharacterDto?>(null) }
+    val scope = rememberCoroutineScope()
     val thread by viewModel.thread(characterId).collectAsState(initial = emptyList())
     val notice by viewModel.notice.collectAsState()
     val unlocks by viewModel.unlocks.collectAsState()
@@ -720,6 +1143,7 @@ fun CharacterDetailScreen(
         character = viewModel.loadCharacter(characterId)
     }
 
+    val current = character
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
@@ -734,9 +1158,87 @@ fun CharacterDetailScreen(
                     }
                 }
             )
+        },
+        // Write entry pinned to the bottom, always reachable however
+        // far the entry has scrolled (plan §6.2).
+        bottomBar = {
+            if (current != null) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.background)
+                        .padding(horizontal = PenpalSpacing.page, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    when {
+                        !current.unlocked -> {
+                            PenPalStatusStamp(canWrite = false)
+                            Text(
+                                text = unlockHintText(
+                                    unlockHintFor(
+                                        current.id, unlocks,
+                                        canOpenNow = current.canOpenNow == true,
+                                        openPaths = current.openPaths
+                                    )
+                                ),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (current.canOpenNow == true && isRegistered) {
+                                // Member early-open by choice (P2):
+                                // permanent grant, then write at once.
+                                Button(
+                                    onClick = {
+                                        viewModel.openCharacter(current.id) {
+                                            scope.launch {
+                                                character =
+                                                    viewModel.loadCharacter(current.id)
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth().height(48.dp)
+                                ) {
+                                    Text(
+                                        text = stringResource(
+                                            R.string.character_open_now
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                        isRegistered -> {
+                            Button(
+                                onClick = onWriteClick,
+                                modifier = Modifier.fillMaxWidth().height(48.dp)
+                            ) {
+                                Text(text = stringResource(R.string.character_write))
+                            }
+                        }
+                        else -> {
+                            Button(
+                                onClick = {},
+                                enabled = false,
+                                modifier = Modifier.fillMaxWidth().height(48.dp)
+                            ) {
+                                Text(text = stringResource(R.string.character_write))
+                            }
+                            Text(
+                                text = stringResource(R.string.err_email_required),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            OutlinedButton(
+                                onClick = onRegisterClick,
+                                modifier = Modifier.fillMaxWidth().height(48.dp)
+                            ) {
+                                Text(text = stringResource(R.string.account_login_register))
+                            }
+                        }
+                    }
+                }
+            }
         }
     ) { padding ->
-        val current = character
         if (current == null) {
             Column(
                 modifier = Modifier
@@ -749,325 +1251,403 @@ fun CharacterDetailScreen(
             }
             return@Scaffold
         }
+        val replyCount = deliveredReplyCount(thread)
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .padding(horizontal = PenpalSpacing.page),
-            verticalArrangement = Arrangement.spacedBy(PenpalSpacing.item)
+                .padding(horizontal = PenpalSpacing.page)
         ) {
             item { Spacer(modifier = Modifier.height(4.dp)) }
+            // ---- The newspaper entry, enlarged ----
             item {
-                PaperCard(
-                    containerColor = MaterialTheme.colorScheme.surface
-                ) {
-                    Column(modifier = Modifier.padding(PenpalSpacing.card)) {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(16.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                CharacterAvatar(character = current, size = 96.dp)
-                                Spacer(modifier = Modifier.height(4.dp))
-                                PostmarkLabel(
-                                    text = stringResource(
-                                        if (current.isAiPersonaCharacter) {
-                                            R.string.character_ai_persona_label
-                                        } else {
-                                            R.string.character_ai_label
-                                        }
-                                    )
-                                )
-                            }
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = current.name,
-                                        style = MaterialTheme.typography.titleLarge
-                                    )
+                Column {
+                    Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            StampAvatar(character = current, size = 104.dp)
+                            Spacer(modifier = Modifier.height(5.dp))
+                            Text(
+                                text = stringResource(R.string.penpals_no, current.id),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(modifier = Modifier.height(3.dp))
+                            PostmarkLabel(
+                                text = stringResource(
                                     if (current.isAiPersonaCharacter) {
-                                        AiPersonaBadge()
+                                        R.string.character_ai_persona_label
+                                    } else {
+                                        R.string.character_ai_label
                                     }
-                                }
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Text(
-                                    text = listOfNotNull(
-                                        displayGender(current.gender),
-                                        current.age?.let { stringResource(R.string.character_age, it) },
-                                        current.occupation,
-                                        current.city
-                                    ).joinToString(" · "),
-                                    style = MaterialTheme.typography.bodyMedium
                                 )
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = current.name,
+                                    style = MaterialTheme.typography.headlineSmall,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                if (current.isAiPersonaCharacter) {
+                                    AiPersonaBadge()
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = listOfNotNull(
+                                    displayGender(current.gender),
+                                    current.age?.let {
+                                        stringResource(R.string.character_age, it)
+                                    },
+                                    current.occupation,
+                                    current.city
+                                ).joinToString(" · "),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            PenPalStatusStamp(canWrite = current.unlocked)
+                            if (!current.unlocked) {
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
-                                    text = "${stringResource(R.string.character_relationship)} · " +
-                                        stringResource(
-                                            if (current.isAiPersonaCharacter) {
-                                                R.string.character_ai_persona_label
-                                            } else {
-                                                R.string.character_ai_label
-                                            }
-                                        ),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.primary
+                                    text = unlockHintText(
+                                        unlockHintFor(
+                                            current.id, unlocks,
+                                            canOpenNow = current.canOpenNow == true,
+                                            openPaths = current.openPaths
+                                        )
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
-                        }
-                        current.motto?.takeIf { it.isNotBlank() }?.let { motto ->
-                            Spacer(modifier = Modifier.height(12.dp))
-                            Text(
-                                text = stringResource(R.string.character_motto_title),
-                                style = MaterialTheme.typography.titleMedium
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = "“$motto”",
-                                style = MaterialTheme.typography.bodyLarge
-                            )
-                        }
-                        current.appearance?.let {
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Text(text = it, style = MaterialTheme.typography.bodyLarge)
-                        }
-                        current.personality?.let {
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Text(text = it, style = MaterialTheme.typography.bodyLarge)
-                        }
-                        if (!current.hobbies.isNullOrEmpty()) {
-                            Spacer(modifier = Modifier.height(12.dp))
-                            Text(
-                                text = stringResource(R.string.character_hobbies_title),
-                                style = MaterialTheme.typography.titleMedium
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = current.hobbies!!.joinToString("、"),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        if (!current.topics.isNullOrEmpty()) {
-                            Spacer(modifier = Modifier.height(12.dp))
-                            Text(
-                                text = stringResource(R.string.character_topics),
-                                style = MaterialTheme.typography.titleMedium
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = current.topics!!.joinToString("、"),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
                         }
                     }
+                    current.motto?.takeIf { it.isNotBlank() }?.let { motto ->
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Text(
+                            text = "“$motto”",
+                            style = characterHandStyle(current.id, motto, sizeSp = 26),
+                            color = if (current.isAiPersonaCharacter) {
+                                AiPersonaBlueGrey
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            }
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(12.dp))
+                    HorizontalDivider(
+                        thickness = 1.6.dp,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Spacer(modifier = Modifier.height(3.dp))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.onSurface)
                 }
             }
-            // ---- 3 life photos (real image when the backend has one, else placeholder) ----
+            // ---- About / topics as newspaper columns ----
             item {
-                PaperSectionTitle(text = stringResource(R.string.character_life_photos))
-            }
-            items(current.photoSlots()) { photo ->
-                val photoUrl = resolvePhotoUrl(photo.photoUrl)
-                var photoFailed by remember(photoUrl) { mutableStateOf(false) }
-                val showReal = photoUrl != null && photo.isPlaceholder != true && !photoFailed
-                PaperCard(
-                    containerColor = MaterialTheme.colorScheme.surfaceVariant
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(PenpalSpacing.card),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        if (showReal) {
-                            AsyncImage(
-                                model = ImageRequest.Builder(LocalContext.current)
-                                    .data(photoUrl)
-                                    .crossfade(true)
-                                    .build(),
-                                contentDescription = photo.scene
-                                    ?: stringResource(R.string.character_photo_fallback),
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .aspectRatio(3f / 4f)
-                                    .clip(RoundedCornerShape(3.dp)),
-                                onError = { photoFailed = true }
-                            )
-                            Spacer(modifier = Modifier.height(8.dp))
-                        }
+                Column(modifier = Modifier.padding(top = 14.dp)) {
+                    Text(
+                        text = stringResource(R.string.character_about),
+                        style = MaterialTheme.typography.titleMedium,
+                        letterSpacing = 2.sp
+                    )
+                    current.appearance?.takeIf { it.isNotBlank() }?.let {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(text = it, style = MaterialTheme.typography.bodyLarge)
+                    }
+                    current.personality?.takeIf { it.isNotBlank() }?.let {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(text = it, style = MaterialTheme.typography.bodyLarge)
+                    }
+                    if (!current.hobbies.isNullOrEmpty()) {
+                        Spacer(modifier = Modifier.height(8.dp))
                         Text(
-                            text = photo.scene ?: stringResource(R.string.character_photo_fallback),
+                            text = stringResource(
+                                R.string.character_hobbies,
+                                current.hobbies!!.joinToString("、")
+                            ),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (!current.topics.isNullOrEmpty()) {
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Text(
+                            text = stringResource(R.string.character_topics_title),
+                            style = MaterialTheme.typography.titleMedium,
+                            letterSpacing = 2.sp
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = current.topics!!.joinToString("、"),
                             style = MaterialTheme.typography.bodyLarge
                         )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = photo.label ?: stringResource(R.string.character_ai_label),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        if (!showReal) {
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = stringResource(R.string.character_photo_not_live),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center
-                            )
-                        }
                     }
                 }
             }
+            // ---- Correspondence first (returning readers look for
+            // their letters before the photos) ----
             item {
-                // Write gate, mirroring canWriteToCharacter's rule:
-                // locked OR unregistered keeps the entry shut; the two
-                // shut states say why (unlock copy vs register prompt).
-                if (!current.unlocked) {
-                    // Locked character: the full profile + photos above
-                    // stay visible, only the write entry is shut, with
-                    // the unlock copy underneath — never a dead button
-                    // with no reason, and never a way through to the
-                    // write screen (the server 403s locked writes too).
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = {},
-                            enabled = false,
-                            modifier = Modifier.fillMaxWidth().height(48.dp)
-                        ) {
-                            Text(text = stringResource(R.string.character_write))
-                        }
-                        Text(
-                            text = unlockHintText(unlockHintFor(current.id, unlocks)),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                } else if (isRegistered) {
-                    Button(
-                        onClick = onWriteClick,
-                        modifier = Modifier.fillMaxWidth().height(48.dp)
-                    ) {
-                        Text(text = stringResource(R.string.character_write))
-                    }
-                } else {
-                    // Anonymous browsing: the entry is visibly disabled
-                    // and says why, with a direct route to register —
-                    // never let the user write a whole letter first and
-                    // only then discover they cannot send it.
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = {},
-                            enabled = false,
-                            modifier = Modifier.fillMaxWidth().height(48.dp)
-                        ) {
-                            Text(text = stringResource(R.string.character_write))
-                        }
-                        Text(
-                            text = stringResource(R.string.err_email_required),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        OutlinedButton(
-                            onClick = onRegisterClick,
-                            modifier = Modifier.fillMaxWidth().height(48.dp)
-                        ) {
-                            Text(text = stringResource(R.string.account_login_register))
-                        }
-                    }
-                }
-            }
-            item {
-                PaperSectionTitle(
-                    text = stringResource(R.string.character_thread_count, thread.size)
-                )
-            }
-            if (thread.isEmpty()) {
-                item {
-                    EmptyBox(
-                        message = stringResource(R.string.letter_thread_empty),
-                        modifier = Modifier.height(80.dp)
+                Column(modifier = Modifier.padding(top = 20.dp)) {
+                    HorizontalDivider(
+                        thickness = 1.6.dp,
+                        color = MaterialTheme.colorScheme.onSurface
                     )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = stringResource(R.string.character_thread_count, thread.size),
+                        style = MaterialTheme.typography.titleMedium,
+                        letterSpacing = 2.sp
+                    )
+                    if (thread.isEmpty()) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = stringResource(R.string.character_thread_empty_first),
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
             items(thread, key = { it.id }) { letter ->
                 LetterRow(letter = letter, onClick = { onLetterClick(letter.id) })
+            }
+            // ---- Album (P2): photos that arrived enclosed with
+            // replies, gathered face-up; layers not yet sent show
+            // the back of the print with the reply they travel with.
+            // Backend opened state decides — never local guessing. ----
+            item {
+                Column(modifier = Modifier.padding(top = 20.dp)) {
+                    HorizontalDivider(
+                        thickness = 1.6.dp,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = stringResource(R.string.character_photos_from),
+                        style = MaterialTheme.typography.titleMedium,
+                        letterSpacing = 2.sp
+                    )
+                    val anyOpened = current.photoSlots().any { photo ->
+                        photoLayerOpened(
+                            photo, current.replyCount ?: replyCount,
+                            current.photoSlots().indexOf(photo),
+                            current.isAiPersonaCharacter
+                        )
+                    } || enclosedPhotosInThread(thread).isNotEmpty()
+                    if (!anyOpened) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = stringResource(
+                                R.string.character_photo_album_empty
+                            ),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
+            }
+            items(current.photoSlots().withIndex().toList()) { (index, photo) ->
+                // A photo enclosed in the thread is face-up even if a
+                // stale cached layer still says unopened.
+                val enclosed = enclosedPhotosInThread(thread)
+                    .firstOrNull { it.photoId != null && it.photoId == photo.photoId }
+                val openedLayer = enclosed != null || photoLayerOpened(
+                    photo, current.replyCount ?: replyCount, index,
+                    current.isAiPersonaCharacter
+                )
+                if (openedLayer) {
+                    EnclosedPhotoCard(
+                        characterId = current.id,
+                        photo = enclosed ?: photo,
+                        tilt = if (index % 2 == 0) -1f else 1f,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = PenpalSpacing.item)
+                    )
+                } else {
+                    // Back of the print: aged paper, inner rule, a
+                    // stamp corner and a handwritten note naming the
+                    // reply it will travel with. No mosaic, no lock.
+                    val note = photo.requiredReplies?.let { at ->
+                        stringResource(R.string.character_photo_back_at, at)
+                    } ?: stringResource(
+                        if (index >= 2) {
+                            R.string.character_photo_back_work
+                        } else {
+                            R.string.character_photo_back_note
+                        }
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = PenpalSpacing.item)
+                            .aspectRatio(4f / 3f)
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .border(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                            .padding(14.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .border(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                        )
+                        Stamp(
+                            characterId = current.id,
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(10.dp),
+                            width = 34.dp,
+                            height = 42.dp
+                        )
+                        Text(
+                            text = note,
+                            style = characterHandStyle(current.id, note, sizeSp = 21),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .padding(horizontal = 36.dp)
+                        )
+                        PostmarkLabel(
+                            text = stringResource(
+                                if (current.isAiPersonaCharacter) {
+                                    R.string.character_ai_persona_label
+                                } else {
+                                    R.string.character_ai_label
+                                }
+                            ),
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .padding(10.dp)
+                        )
+                    }
+                }
             }
             item { Spacer(modifier = Modifier.height(16.dp)) }
         }
     }
 }
 
+/**
+ * Mini-envelope row for the correspondence list: direction, date,
+ * delivery stage / expected reply — no body preview, an envelope
+ * does not spoil the letter.
+ */
 @Composable
 fun LetterRow(letter: LetterDto, onClick: () -> Unit) {
-    PaperCard(
+    val received = letter.direction == "ai"
+    val unread = received && (letter.userReadAt ?: letter.readAt).isNullOrBlank()
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick),
-        containerColor = if (letter.direction == "ai") {
-                MaterialTheme.colorScheme.surface
-            } else {
-                MaterialTheme.colorScheme.surfaceVariant
-            }
+            .clickable(onClick = onClick)
+            .padding(vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        Column(modifier = Modifier.padding(PenpalSpacing.card)) {
+        // Mini envelope glyph with the destination stamp corner.
+        Box(
+            modifier = Modifier
+                .size(width = 54.dp, height = 38.dp)
+                .background(MaterialTheme.colorScheme.surface)
+                .border(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        ) {
+            Canvas(modifier = Modifier.matchParentSize()) {
+                val line = androidx.compose.ui.graphics.Color.Gray.copy(alpha = 0.45f)
+                drawLine(line, Offset(0f, 0f),
+                    Offset(size.width / 2, size.height * 0.55f), 1.dp.toPx())
+                drawLine(line, Offset(size.width, 0f),
+                    Offset(size.width / 2, size.height * 0.55f), 1.dp.toPx())
+            }
+            Stamp(
+                characterId = letter.characterId,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(3.dp),
+                width = 13.dp,
+                height = 16.dp
+            )
+            if (unread) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .size(12.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(MaterialTheme.colorScheme.primary)
+                )
+            }
+        }
+        Column(modifier = Modifier.weight(1f)) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = if (letter.direction == "ai") {
+                    text = if (received) {
                         stringResource(R.string.letter_from_friend)
                     } else {
                         stringResource(R.string.letter_from_me)
                     },
                     style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = if (unread) FontWeight.Bold else FontWeight.Medium
                 )
-                if (letter.direction == "ai" && letter.aiGenerated == true) {
+                if (received && letter.aiGenerated == true) {
                     PostmarkLabel(text = stringResource(R.string.letter_ai_label))
                 }
             }
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = letter.text.take(120) + if (letter.text.length > 120) "…" else "",
-                style = MaterialTheme.typography.bodyLarge
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            letter.deliveryStageText?.takeIf { it.isNotBlank() }?.let { stage ->
-                Text(
-                    text = stage,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-            }
+            Spacer(modifier = Modifier.height(2.dp))
             Text(
                 text = listOfNotNull(
                     stringResource(
                         R.string.home_sent_time,
                         formatDateTimeShanghai(letter.createdAt)
                     ).takeIf { !letter.createdAt.isNullOrBlank() },
-                    letterReadLine(letter),
+                    letterReadLine(letter).takeIf { it.isNotBlank() },
                     expectedReplyText(letter.expectedReplyAt, letter.replyDueAt)
                         .takeIf { it.isNotBlank() && letter.direction == "user" }
                 ).joinToString(" · "),
-                style = MaterialTheme.typography.bodyMedium,
+                style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            letter.deliveryStageText?.takeIf { it.isNotBlank() }?.let { stage ->
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = stage,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
         }
     }
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 }
 
-// ---------- Write a letter ----------
+// ---------- Write a letter (P1 §5: letter paper + posting) ----------
 
 class WriteLetterViewModel(
     private val repository: PenpalRepository,
     private val settings: SettingsStore
 ) : ViewModel() {
+
+    /** Cast lookup for the letter-paper header + post box country. */
+    val characters: StateFlow<List<CharacterDto>> = repository.characters
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    /** Virtual-world name, prefilled as the signature. */
+    val displayName: StateFlow<String?> = settings.displayName
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    /** App reduce-motion switch (system setting honoured in the UI). */
+    val reduceMotion: StateFlow<Boolean> = settings.reduceMotion
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
 
     private val _isSending = MutableStateFlow(false)
     val isSending: StateFlow<Boolean> = _isSending
@@ -1076,9 +1656,10 @@ class WriteLetterViewModel(
     val notice: StateFlow<Notice?> = _notice
 
     /** The letter just sent (null until a send succeeds). The write
-     * screen auto-returns to the timeline on this signal — the new
-     * letter is already in Room (sendLetter inserts it), so the
-     * timeline shows it with its backend-computed expected reply time. */
+     * screen returns to the timeline once the posting animation has
+     * finished (or been skipped) — the new letter is already in Room
+     * (sendLetter inserts it), so the landing screen shows it in the
+     * in-transit section with its expected reply date. */
     private val _sentLetter = MutableStateFlow<LetterDto?>(null)
     val sentLetter: StateFlow<LetterDto?> = _sentLetter
 
@@ -1088,6 +1669,13 @@ class WriteLetterViewModel(
 
     fun clearCrisisResources() {
         _crisisResources.value = null
+    }
+
+    /** Local draft (encrypted at rest in SettingsStore). */
+    fun draft(characterId: String) = settings.draftLetter(characterId)
+
+    fun saveDraft(characterId: String, text: String) {
+        viewModelScope.launch { settings.saveDraftLetter(characterId, text) }
     }
 
     fun send(characterId: String, text: String) {
@@ -1102,22 +1690,27 @@ class WriteLetterViewModel(
             _isSending.value = true
             repository.sendLetter(characterId, text.trim())
                 .onSuccess {
-                    _sentLetter.value = it
+                    // Hotlines FIRST, then the sent signal: the UI
+                    // must never navigate away in the gap between
+                    // "sent" and "crisis" (plan §5.2: crisis first,
+                    // no animation, no landing before the dialog).
                     if (!it.crisisResources.isNullOrEmpty()) {
                         _crisisResources.value = it.crisisResources
                     }
+                    settings.clearDraftLetter(characterId)
+                    _sentLetter.value = it
                 }
                 .onFailure {
                     val (notice, resources) = it.noticeAndCrisisResources()
-                    _notice.value = notice
                     if (!resources.isNullOrEmpty()) {
                         _crisisResources.value = resources
                     }
+                    _notice.value = notice
                     // A failed send can mean the server already holds a
                     // letter we have not cached (e.g. the 409
                     // unanswered-letter case): pull the timeline so Home
                     // shows it with its delivery status + expected reply
-                    // time instead of "还没有信".
+                    // time instead of "还没有信". The draft is kept.
                     runCatching { repository.refreshLetters() }
                 }
             _isSending.value = false
@@ -1128,6 +1721,18 @@ class WriteLetterViewModel(
         _notice.value = null
     }
 }
+
+/** System "remove animations" (animator duration scale 0). */
+private fun systemReduceMotion(context: android.content.Context): Boolean =
+    try {
+        android.provider.Settings.Global.getFloat(
+            context.contentResolver,
+            android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
+            1f
+        ) == 0f
+    } catch (_: Exception) {
+        false
+    }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -1141,10 +1746,105 @@ fun WriteLetterScreen(
     onRegisterClick: () -> Unit = {}
 ) {
     var text by remember { mutableStateOf("") }
+    var signature by remember { mutableStateOf("") }
+    var draftLoaded by remember { mutableStateOf(false) }
+    var draftRestored by remember { mutableStateOf(false) }
+    var draftSavedTick by remember { mutableStateOf(false) }
+    // Posting-animation state machine: the animation runs in
+    // parallel with the network and never waits for it; navigation
+    // waits for BOTH the send result and (animation done OR skipped),
+    // and a crisis response cuts straight to the hotline dialog.
+    var posting by remember { mutableStateOf(false) }
+    var animDone by remember { mutableStateOf(false) }
+    var skipped by remember { mutableStateOf(false) }
+    var postFailed by remember { mutableStateOf(false) }
+    var failedMessage by remember { mutableStateOf<Notice?>(null) }
+    var restartKey by remember { mutableStateOf(0) }
+
     val isSending by viewModel.isSending.collectAsState()
     val notice by viewModel.notice.collectAsState()
     val sentLetter by viewModel.sentLetter.collectAsState()
     val crisisResources by viewModel.crisisResources.collectAsState()
+    val characters by viewModel.characters.collectAsState()
+    val displayName by viewModel.displayName.collectAsState()
+    val appReduceMotion by viewModel.reduceMotion.collectAsState()
+    val context = LocalContext.current
+    val reduceMotion = appReduceMotion || remember { systemReduceMotion(context) }
+    val character = characters.firstOrNull { it.id == characterId }
+
+    // Restore the local draft once; prefill the signature.
+    LaunchedEffect(characterId) {
+        val draft = viewModel.draft(characterId).first()
+        if (!draft.isNullOrBlank()) {
+            text = draft
+            draftRestored = true
+        }
+        draftLoaded = true
+    }
+    LaunchedEffect(displayName) {
+        if (signature.isBlank()) signature = displayName.orEmpty()
+    }
+    // Debounced draft save. Never resurrect a draft after a
+    // successful send cleared it.
+    LaunchedEffect(text, draftLoaded) {
+        if (!draftLoaded || sentLetter != null) return@LaunchedEffect
+        kotlinx.coroutines.delay(700)
+        if (sentLetter == null) {
+            viewModel.saveDraft(characterId, text)
+            if (text.isNotBlank()) draftSavedTick = true
+        }
+    }
+
+    // Crisis: hotlines first. Cut the animation wherever it is and
+    // hold navigation until the dialog is dismissed.
+    LaunchedEffect(crisisResources) {
+        if (!crisisResources.isNullOrEmpty()) {
+            posting = false
+            animDone = true
+        }
+    }
+    // Failure: the envelope stays unposted with retry. The specific
+    // error is carried into the failed state, not a bare snackbar.
+    LaunchedEffect(notice, isSending, posting) {
+        if (posting && notice != null && !isSending && sentLetter == null &&
+            crisisResources.isNullOrEmpty()
+        ) {
+            failedMessage = notice
+            postFailed = true
+            viewModel.clearNotice()
+        }
+    }
+    // Land on the timeline only when sent AND (animation finished
+    // or skipped) AND no hotline dialog is up. The ViewModel dies
+    // with its back-stack entry, so this cannot fire twice.
+    LaunchedEffect(sentLetter, animDone, skipped, crisisResources) {
+        if (sentLetter != null && (animDone || skipped) &&
+            crisisResources.isNullOrEmpty()
+        ) {
+            onSent()
+        }
+    }
+    BackHandler(enabled = posting && !postFailed) { skipped = true }
+
+    fun startPosting() {
+        postFailed = false
+        failedMessage = null
+        animDone = false
+        skipped = false
+        restartKey += 1
+        posting = true
+        // The signature is part of the letter, not decoration: it
+        // travels at the foot of the body (unless already there).
+        val sig = signature.trim()
+        val body = if (sig.isEmpty() || text.trimEnd().endsWith(sig) ||
+            text.length + sig.length + 2 > MAX_LETTER_CHARS
+        ) {
+            text
+        } else {
+            text.trimEnd() + "\n\n" + sig
+        }
+        viewModel.send(characterId, body)
+    }
 
     // Crisis hotlines: shown immediately on send success or rejection,
     // over whichever screen state is underneath.
@@ -1175,14 +1875,27 @@ fun WriteLetterScreen(
         )
     }
 
-    // Send success returns straight to the timeline: the old
-    // confirmation screen stranded users here (they read the standstill
-    // as "not sent"). The effect key only changes null -> letter, so
-    // recomposition or returning from background cannot fire onSent
-    // twice; the write screen's ViewModel dies with its back-stack
-    // entry, so a later visit starts from null again.
-    LaunchedEffect(sentLetter) {
-        if (sentLetter != null) onSent()
+    if (posting) {
+        PostingAnimation(
+            characterId = characterId,
+            characterName = character?.name ?: characterId,
+            characterCity = character?.city,
+            reduceMotion = reduceMotion,
+            failed = postFailed,
+            skipped = skipped && sentLetter == null,
+            restartKey = restartKey,
+            onSkip = { skipped = true },
+            onAnimationDone = { animDone = true },
+            onRetry = { startPosting() },
+            onBackToDraft = {
+                posting = false
+                postFailed = false
+            },
+            failedMessage = failedMessage?.let {
+                stringResource(it.resId, *it.args.toTypedArray())
+            }
+        )
+        return
     }
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -1247,54 +1960,141 @@ fun WriteLetterScreen(
         ) {
             Text(
                 text = stringResource(R.string.letter_write_intro),
-                style = MaterialTheme.typography.bodyLarge,
+                style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            // Manuscript paper: fresh-sheet surface, hairline border,
-            // serif letter type with roomy leading — writing and
-            // reading share one sheet (see LetterBodyStyle).
-            OutlinedTextField(
-                value = text,
-                onValueChange = { if (it.length <= MAX_LETTER_CHARS) text = it },
-                label = { Text(text = stringResource(R.string.letter_hint)) },
-                textStyle = LetterBodyStyle,
-                shape = MaterialTheme.shapes.medium,
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = MaterialTheme.colorScheme.surface,
-                    unfocusedContainerColor = MaterialTheme.colorScheme.surface,
-                    focusedBorderColor = MaterialTheme.colorScheme.primary,
-                    unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                minLines = 10
-            )
+            // ---- One sheet of ruled letter paper, same as reading ----
+            PaperCard(
+                containerColor = MaterialTheme.colorScheme.surface,
+                modifier = Modifier.weight(1f)
+            ) {
+                RuledPaper(modifier = Modifier.fillMaxSize()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(PenpalSpacing.card)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            Text(
+                                text = stringResource(
+                                    R.string.letter_write_to,
+                                    listOfNotNull(
+                                        character?.name,
+                                        character?.city?.takeIf { it.isNotBlank() }
+                                    ).joinToString(" · ").ifBlank { characterId }
+                                ),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = formatDateShanghai(
+                                    java.time.Instant.now().toString()
+                                ),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        PaperRule()
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Box(modifier = Modifier.weight(1f)) {
+                            if (text.isEmpty()) {
+                                Text(
+                                    text = stringResource(R.string.letter_hint),
+                                    style = LetterBodyStyle,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        .copy(alpha = 0.65f)
+                                )
+                            }
+                            BasicTextField(
+                                value = text,
+                                onValueChange = {
+                                    if (it.length <= MAX_LETTER_CHARS) text = it
+                                },
+                                textStyle = LetterBodyStyle.copy(
+                                    color = MaterialTheme.colorScheme.onSurface
+                                ),
+                                cursorBrush = androidx.compose.ui.graphics.SolidColor(
+                                    MaterialTheme.colorScheme.primary
+                                ),
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                        // Signature block, bottom right, in the
+                        // user's own hand; editable.
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.End
+                        ) {
+                            HorizontalDivider(
+                                modifier = Modifier.width(140.dp),
+                                color = MaterialTheme.colorScheme.outlineVariant
+                            )
+                            Box(modifier = Modifier.width(180.dp)) {
+                                if (signature.isEmpty()) {
+                                    Text(
+                                        text = stringResource(R.string.letter_signature_hint),
+                                        style = userHandStyle(
+                                            stringResource(R.string.letter_signature_hint),
+                                            sizeSp = 20
+                                        ),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            .copy(alpha = 0.6f),
+                                        textAlign = TextAlign.End,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                                BasicTextField(
+                                    value = signature,
+                                    onValueChange = { if (it.length <= 40) signature = it },
+                                    textStyle = userHandStyle(signature, sizeSp = 22).copy(
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        textAlign = TextAlign.End
+                                    ),
+                                    cursorBrush = androidx.compose.ui.graphics.SolidColor(
+                                        MaterialTheme.colorScheme.primary
+                                    ),
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        }
+                    }
+                }
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
+                    text = when {
+                        draftRestored && text.isNotBlank() ->
+                            stringResource(R.string.letter_draft_restored)
+                        draftSavedTick && text.isNotBlank() ->
+                            stringResource(R.string.letter_draft_saved)
+                        else -> ""
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
                     text = stringResource(R.string.letter_chars, text.length),
-                    style = MaterialTheme.typography.bodyMedium,
+                    style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
             Button(
-                onClick = { viewModel.send(characterId, text) },
+                onClick = { startPosting() },
                 enabled = text.isNotBlank() && !isSending,
                 modifier = Modifier.fillMaxWidth().height(48.dp)
             ) {
-                if (isSending) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.padding(end = 8.dp),
-                        strokeWidth = 2.dp
-                    )
-                    Text(text = stringResource(R.string.letter_sending))
-                } else {
-                    Text(text = stringResource(R.string.letter_send))
-                }
+                Text(text = stringResource(R.string.letter_seal_and_post))
             }
         }
     }
@@ -1303,8 +2103,18 @@ fun WriteLetterScreen(
 // ---------- Letter detail ----------
 
 class LetterDetailViewModel(
-    private val repository: PenpalRepository
+    private val repository: PenpalRepository,
+    settings: SettingsStore? = null
 ) : ViewModel() {
+
+    /** Characters (name/city for the letter-paper header + postmark). */
+    val characters: StateFlow<List<CharacterDto>> = repository.characters
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    /** Virtual-world name for the signature of my own letters. */
+    val displayName: StateFlow<String?> = (settings?.displayName
+        ?: kotlinx.coroutines.flow.flowOf(null))
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     private val _letter = MutableStateFlow<LetterDto?>(null)
     val letter: StateFlow<LetterDto?> = _letter
@@ -1363,6 +2173,20 @@ fun canReplyToLetter(letter: LetterDto, thread: List<LetterDto>): Boolean {
         .none { it.direction == "user" && it.status == "in_transit" }
 }
 
+/**
+ * A short opening line that reads as a salutation ("Dear Xiaohui,",
+ * "亲爱的晓辉：") gets the character's own hand; everything else
+ * stays in the unified body serif. Presentation only — the text is
+ * the letter's own first paragraph, nothing is added.
+ */
+fun isSalutationParagraph(paragraph: String): Boolean {
+    val t = paragraph.trim()
+    if (t.isEmpty() || t.length > 40) return false
+    if (t.contains("。") || t.contains(". ")) return false
+    return t.endsWith(":") || t.endsWith("：") || t.endsWith(",") ||
+        t.endsWith("，") || t.startsWith("Dear ") || t.startsWith("亲爱的")
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LetterDetailScreen(
@@ -1377,7 +2201,10 @@ fun LetterDetailScreen(
     onRegisterClick: () -> Unit = {}
 ) {
     val letter by viewModel.letter.collectAsState()
+    val characters by viewModel.characters.collectAsState()
+    val displayName by viewModel.displayName.collectAsState()
     val notice by viewModel.notice.collectAsState()
+    var rulesExpanded by remember { mutableStateOf(false) }
 
     // The character's thread, for the reply gate below. The flow only
     // emits the cached thread once the letter itself is loaded, so the
@@ -1407,6 +2234,7 @@ fun LetterDetailScreen(
     }
 
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = {
@@ -1442,6 +2270,10 @@ fun LetterDetailScreen(
             }
             return@Scaffold
         }
+        val character = characters.firstOrNull { it.id == current.characterId }
+        val characterName = character?.name ?: stringResource(R.string.home_friend_fallback)
+        val city = character?.city?.takeIf { it.isNotBlank() }.orEmpty()
+        val received = current.direction == "ai"
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -1450,90 +2282,230 @@ fun LetterDetailScreen(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(PenpalSpacing.item)
         ) {
-            PaperCard(
-                containerColor = MaterialTheme.colorScheme.surface
-            ) {
-                Column(modifier = Modifier.padding(PenpalSpacing.card)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = formatDateTimeShanghai(current.createdAt),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        if (current.direction == "ai") {
-                            PostmarkLabel(text = stringResource(R.string.letter_ai_label))
+            // ---- One sheet of ruled letter paper ----
+            PaperCard(containerColor = MaterialTheme.colorScheme.surface) {
+                RuledPaper {
+                    Column(modifier = Modifier.padding(PenpalSpacing.card)) {
+                        // Header: place + date on the left, the same
+                        // sending postmark as on the envelope (small)
+                        // and the AI label on the right. The AI label
+                        // is a compliance surface: kept, not weakened.
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (received) {
+                                        stringResource(
+                                            R.string.letter_from_place,
+                                            listOf(characterName, city)
+                                                .filter { it.isNotBlank() }
+                                                .joinToString(" · ")
+                                        )
+                                    } else {
+                                        stringResource(
+                                            R.string.letter_to_place,
+                                            listOf(characterName, city)
+                                                .filter { it.isNotBlank() }
+                                                .joinToString(" · ")
+                                        )
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = formatDateTimeShanghai(current.createdAt),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                if (received) {
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    PostmarkLabel(
+                                        text = stringResource(R.string.letter_ai_label)
+                                    )
+                                }
+                            }
+                            Postmark(
+                                // P2 snapshot first; older letters
+                                // fall back to city / system region.
+                                place = current.senderPlace
+                                    ?.takeIf { it.isNotBlank() }
+                                    ?: if (received) city
+                                    else currentUserRegionLabel(),
+                                dateRaw = current.createdAt,
+                                bottom = current.senderCountry
+                                    ?: if (received) {
+                                        countryCodeForCharacterId(current.characterId)
+                                    } else {
+                                        ""
+                                    },
+                                color = MaterialTheme.colorScheme.primary,
+                                tilt = postmarkTilt(current.id),
+                                diameter = 58.dp
+                            )
                         }
-                    }
-                    Spacer(modifier = Modifier.height(PenpalSpacing.item))
-                    HorizontalDivider(
-                        color = MaterialTheme.colorScheme.outlineVariant
-                    )
-                    Spacer(modifier = Modifier.height(PenpalSpacing.item))
-                    // Letter-paper typesetting: one Text per paragraph,
-                    // serif with roomy leading and a first-line indent
-                    // (LetterBodyStyle), paragraph gap between blocks.
-                    current.text.split("\n").map { it.trim() }
-                        .filter { it.isNotEmpty() }
-                        .forEachIndexed { index, paragraph ->
-                            if (index > 0) {
-                                Spacer(modifier = Modifier.height(PenpalSpacing.tight))
+                        Spacer(modifier = Modifier.height(PenpalSpacing.tight))
+                        PaperRule()
+                        Spacer(modifier = Modifier.height(PenpalSpacing.item))
+                        // Body: unified readable serif for everyone;
+                        // per-character voice lives in the signature
+                        // (placeholder handwriting until P1 fonts).
+                        current.text.split("\n").map { it.trim() }
+                            .filter { it.isNotEmpty() }
+                            .forEachIndexed { index, paragraph ->
+                                if (index > 0) {
+                                    Spacer(modifier = Modifier.height(PenpalSpacing.tight))
+                                }
+                                Text(
+                                    text = paragraph,
+                                    style = if (index == 0 && received &&
+                                        isSalutationParagraph(paragraph)
+                                    ) {
+                                        characterHandStyle(
+                                            current.characterId, paragraph, sizeSp = 23
+                                        )
+                                    } else {
+                                        LetterBodyStyle
+                                    },
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        // Enclosed photo (P2): the print that
+                        // travelled with this reply — white border,
+                        // slight tilt, handwritten caption, AI label,
+                        // tap to enlarge. No photo, no empty slot.
+                        current.enclosedPhoto?.let { enclosed ->
+                            Spacer(modifier = Modifier.height(PenpalSpacing.item))
+                            EnclosedPhotoCard(
+                                characterId = current.characterId,
+                                photo = enclosed,
+                                tilt = -1f,
+                                modifier = Modifier
+                                    .fillMaxWidth(0.78f)
+                                    .align(Alignment.CenterHorizontally)
+                            )
+                        }
+                        // Signature block, bottom right.
+                        Spacer(modifier = Modifier.height(PenpalSpacing.item))
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.End
+                        ) {
+                            HorizontalDivider(
+                                modifier = Modifier.width(120.dp),
+                                color = MaterialTheme.colorScheme.outlineVariant
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            val signatureText = if (received) {
+                                characterName
+                            } else {
+                                displayName?.takeIf { it.isNotBlank() }
+                                    ?: stringResource(R.string.envelope_me)
                             }
                             Text(
-                                text = paragraph,
-                                style = LetterBodyStyle,
+                                text = signatureText,
+                                style = if (received) {
+                                    characterHandStyle(
+                                        current.characterId, signatureText, sizeSp = 24
+                                    )
+                                } else {
+                                    userHandStyle(signatureText, sizeSp = 24)
+                                },
                                 color = MaterialTheme.colorScheme.onSurface
                             )
-                        }
-                    current.deliveryStageText?.takeIf { it.isNotBlank() }?.let { stage ->
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Text(
-                            text = stage,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                    val due = expectedReplyText(current.expectedReplyAt, current.replyDueAt)
-                    if (due.isNotBlank() && current.direction == "user") {
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Text(
-                            text = due,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        if (current.isFirst == true) {
                             Text(
-                                text = stringResource(R.string.letter_first_note),
-                                style = MaterialTheme.typography.bodyMedium,
+                                text = formatDateShanghai(current.createdAt),
+                                style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                        }
+                        // In transit: route + stage + expected arrival
+                        // DATE only; the pace rules fold away.
+                        if (isInTransit(current)) {
+                            Spacer(modifier = Modifier.height(PenpalSpacing.item))
+                            PaperRule()
+                            Spacer(modifier = Modifier.height(PenpalSpacing.tight))
+                            current.deliveryStageText?.takeIf { it.isNotBlank() }?.let { stage ->
+                                Text(
+                                    text = stage,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                            }
+                            InTransitRoute(
+                                fromLabel = current.senderPlace
+                                    ?.takeIf { it.isNotBlank() }
+                                    ?: currentUserRegionLabel(),
+                                toLabel = current.recipientPlace
+                                    ?.takeIf { it.isNotBlank() } ?: city,
+                                stage = current.deliveryStage
+                            )
+                            val arrival = expectedArrivalText(
+                                current.expectedReplyAt, current.replyDueAt
+                            )
+                            if (arrival.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = arrival,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            TextButton(onClick = { rulesExpanded = !rulesExpanded }) {
+                                Text(
+                                    text = stringResource(
+                                        if (rulesExpanded) {
+                                            R.string.letter_rules_collapse
+                                        } else {
+                                            R.string.letter_rules_expand
+                                        }
+                                    )
+                                )
+                            }
+                            if (rulesExpanded) {
+                                Text(
+                                    text = stringResource(
+                                        if (current.isFirst == true) {
+                                            R.string.letter_first_note
+                                        } else {
+                                            R.string.letter_detail_rule
+                                        }
+                                    ),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         } else {
+                            current.deliveryStageText?.takeIf { it.isNotBlank() }?.let { stage ->
+                                Spacer(modifier = Modifier.height(12.dp))
+                                Text(
+                                    text = stage,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                        if (received && current.status == "in_transit") {
+                            Spacer(modifier = Modifier.height(12.dp))
                             Text(
-                                text = stringResource(R.string.letter_detail_rule),
+                                text = stringResource(R.string.letter_reply_waiting),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                    }
-                    if (current.direction == "ai" && current.status == "in_transit") {
                         Spacer(modifier = Modifier.height(12.dp))
                         Text(
-                            text = stringResource(R.string.letter_reply_waiting),
+                            text = letterReadLine(current),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Text(
-                        text = letterReadLine(current),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
                 }
             }
-            if (current.direction == "ai") {
+            if (received) {
                 val alreadyRead = (current.userReadAt ?: current.readAt) != null
                 Button(
                     onClick = { viewModel.markRead { onMarkedRead() } },

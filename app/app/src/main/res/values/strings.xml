@@ -2,9 +2,9 @@
 <!-- Default locale is Chinese. English lives in values-en/strings.xml and
      must contain every key in this file (see check_strings.py). -->
 <resources>
-    <string name="app_name">笔友</string>
+    <string name="app_name">笔友·Slowfriend</string>
 
-    <string name="nav_home">首页</string>
+    <string name="nav_home">信箱</string>
     <string name="nav_letters">征友信息</string>
     <string name="nav_me">我的</string>
 
@@ -19,10 +19,10 @@
     <string name="server_unreachable">服务器未连接，请稍后再试</string>
     <string name="unknown_error">出错了，请稍后再试</string>
 
-    <string name="home_title">笔友</string>
+    <string name="home_title">笔友·Slowfriend</string>
     <string name="home_subtitle">从前车马很慢，书信很远，\n一生只能交心一个人。</string>
-    <string name="home_my_letters">最近的信</string>
-    <string name="home_no_letters">还没有信，先去「征友信息」选一位知己，写下第一封信吧</string>
+    <string name="home_my_letters">信箱</string>
+    <string name="home_no_letters">信箱还是空的。去「征友信息」里，选一位笔友，写第一封信吧。</string>
     <string name="home_points">我的积分：%1$d</string>
     <string name="home_letter_received">收到 %1$s 的回信</string>
     <string name="home_letter_sent">写给 %1$s</string>
@@ -43,10 +43,10 @@
     <string name="character_thread_count">往来信件（%1$d）</string>
     <string name="character_topics">常聊的话题</string>
     <string name="character_locked">尚未解锁</string>
-    <string name="character_unlock_points">再得 %1$d 分可解锁</string>
-    <string name="character_unlock_referrals">再邀请 %1$d 人可解锁</string>
-    <string name="character_unlock_queue">再解锁 %1$d 位笔友后开放</string>
-    <string name="character_coming_soon">即将开放</string>
+    <string name="character_unlock_points">再得 %1$d 分可开放通信</string>
+    <string name="character_unlock_referrals">再邀请 %1$d 人可开放通信</string>
+    <string name="character_unlock_queue">积分到 %1$d 分可开放（会员可任选提前开放）</string>
+    <string name="character_coming_soon">积分或会员可开放通信</string>
     <string name="character_age">%1$d 岁</string>
     <string name="character_hobbies">爱好：%1$s</string>
     <string name="character_hobbies_title">兴趣爱好</string>
@@ -84,7 +84,7 @@
     <string name="crisis_dialog_body">读到你的信，我们很担心你。你不需要一个人扛着——下面这些热线都有受过训练的真人接听，请现在就联系能真正帮到你的人，或者告诉你信任的人。</string>
     <string name="crisis_dialog_ok">我知道了</string>
     <string name="letter_sent_rules">第一封信对方今天就会回；之后免费每 3 天回一封，会员每天回一封。这不是即时秒回，是慢信，请耐心等一等。</string>
-    <string name="letter_sent_reminder">回信到了会在首页时间线里出现，也会收到提醒。</string>
+    <string name="letter_sent_reminder">回信到了会在信箱里出现，也会收到提醒。</string>
     <string name="letter_write_intro">第一封信对方今天就会回；之后免费每 3 天回一封，会员每天回一封。这不是即时秒回，是慢信。每天最多寄 1 封信。</string>
     <string name="letter_detail_rule">第一封当天回，之后免费每 3 天回一封、会员每天回一封；不是即时秒回，是慢信。</string>
 
@@ -149,7 +149,7 @@
     <string name="account_register_hint">已经自动登录，不用再输一遍密码。邮箱未验证也可以正常使用，验证只是为了改密码 / 找回密码。</string>
     <string name="account_register_check_email">请查收验证邮件，按邮件里的指引完成验证后登录。</string>
     <string name="account_verify_later">稍后再验证</string>
-    <string name="account_verify_go_home">稍后再验证，回到首页</string>
+    <string name="account_verify_go_home">稍后再验证，回到信箱</string>
     <string name="account_go_write">先去写信</string>
     <string name="account_login_hint">未验证邮箱也可以正常使用；修改密码和找回密码需要先验证邮箱。</string>
     <string name="account_forgot_hint">输入注册邮箱，我们会发一封带验证码的邮件（仅已验证的邮箱能收到）</string>
@@ -163,12 +163,12 @@
     <string name="me_points">积分</string>
     <string name="me_points_current">当前积分：%1$d</string>
     <string name="me_points_loading">积分加载中…</string>
-    <string name="me_points_hint">写信 +1 · 读完回信 +1 · 每日登录 +1；100 分解锁 1 位笔友，300 分再解锁 1 位</string>
+    <string name="me_points_hint">写信 +1 · 读完回信 +1 · 每日登录 +1；积分逐档开放笔友（100 分起，共 15 档覆盖全部），会员可任选提前开放</string>
     <string name="me_unlocks">解锁进度</string>
     <string name="me_unlocks_line">已解锁 %1$d 位（%2$s）</string>
     <string name="me_tag_activity">活动</string>
     <string name="me_tag_message">消息</string>
-    <string name="me_icon_desc">笔友图标</string>
+    <string name="me_icon_desc">Slowfriend 图标</string>
     <string name="me_language_title">语言</string>
     <string name="me_points_next_unlock">再得 %1$d 分可解锁 1 位笔友</string>
     <string name="me_points_all_unlocked">已解锁全部积分笔友</string>
@@ -178,8 +178,9 @@
     <string name="privacy_policy">隐私协议</string>
     <string name="privacy_load_failed">隐私协议加载失败，请检查网络后重试。</string>
     <string name="about_title">关于</string>
-    <string name="about_text">笔友 · 慢信 + 虚拟笔友：选一位虚拟知己，慢慢写信，慢慢等回信。\n所有人物均为 AI 生成的虚拟人物，不是真人；回信由 AI 生成，并标有「AI 生成」。\n信件内容加密保存，管理员看不到任何单个用户的内容。</string>
-    <string name="version">版本 0.2.0</string>
+    <string name="about_text">笔友·Slowfriend · 慢信 + 虚拟笔友：选一位虚拟知己，慢慢写信，慢慢等回信。\n所有人物均为 AI 生成的虚拟人物，不是真人；回信由 AI 生成，并标有「AI 生成」。\n信件内容加密保存，管理员看不到任何单个用户的内容。</string>
+    <string name="font_licenses">手写字体：Caveat、Patrick Hand、EB Garamond、Kalam、马善政（SIL OFL 1.1），Special Elite（Apache 2.0），许可证全文见应用内 assets/licenses</string>
+    <string name="version">版本 0.2.2</string>
 
     <!-- In-app update (version.json on Alist, DownloadManager, FileProvider install) -->
     <string name="update_check">检查更新</string>
@@ -202,7 +203,7 @@
     <string name="unread_channel_name">未读回信角标</string>
     <string name="unread_channel_desc">未读回信条数（用于桌面图标角标，读完即清零）</string>
     <string name="unread_notification_title">有 %1$d 封未读回信</string>
-    <string name="unread_notification_text">打开笔友，看看知己给你回了什么</string>
+    <string name="unread_notification_text">打开笔友·Slowfriend，看看知己给你回了什么</string>
     <string name="reminder_morning_title">笔友的回信可能到了</string>
     <string name="reminder_morning_text">打开笔友，看看知己给你回了什么</string>
     <string name="reminder_evening_title">今天给笔友写信了吗？</string>
@@ -265,14 +266,14 @@
          here: the page shows Play's formatted price or the
          sub_price_unavailable placeholder. -->
     <string name="sub_title">订阅会员</string>
-    <string name="sub_intro">慢信也可以快一点到。订阅后回信每天到达，不再等三天。</string>
+    <string name="sub_intro">慢信也可以快一点到。订阅后回信每天到达，不再等三天；会员还能任选笔友提前开放通信，高级会员全部开放。</string>
     <string name="sub_current_plan">当前档位</string>
     <string name="sub_plan_free">免费版</string>
     <string name="sub_plan_member">会员</string>
     <string name="sub_plan_premium">高级会员</string>
     <string name="sub_expires_at">有效期至 %1$s</string>
-    <string name="sub_member_benefits">· 回信每天到达，不再等三天</string>
-    <string name="sub_premium_benefits">· 回信每天到达，不再等三天\n· 可同时与 5 位笔友交往\n· 每天可寄出 5 封信</string>
+    <string name="sub_member_benefits">· 回信每天到达，不再等三天\n· 任选笔友提前开放通信（开放后永久可写）\n· 同时交往仍为 1 位——开放通信与同时交往人数是两件事</string>
+    <string name="sub_premium_benefits">· 回信每天到达，不再等三天\n· 全部笔友开放通信（写过的永久可写）\n· 可同时与 5 位笔友交往\n· 每天可寄出 5 封信</string>
     <string name="sub_period_monthly">月付</string>
     <string name="sub_period_yearly">年付</string>
     <string name="sub_price_per_month">%1$s / 月</string>
@@ -296,7 +297,7 @@
     <string name="sub_register_first">订阅权益绑定邮箱账号，请先注册或登录</string>
     <string name="sub_manage_in_store">您已有付费订阅。如需更换档位、切换月付/年付或取消订阅，请前往应用商店的订阅管理中操作。</string>
     <string name="me_subscription_entry">订阅会员</string>
-    <string name="me_subscription_hint">回信每天到达；高级会员可同时与 5 位笔友交往</string>
+    <string name="me_subscription_hint">回信每天到达；会员任选提前开放，高级会员全部开放并可同时交往 5 位</string>
 
     <!-- Memory management (B4): per-pen-pal memories, delete, stop-all. -->
     <string name="me_memory_entry">记忆管理</string>
@@ -322,4 +323,84 @@
     <string name="memory_kind_note">记事</string>
     <string name="memory_kind_emotion">心情</string>
     <string name="memory_kind_insight">对你的了解</string>
+
+    <!-- Slowfriend P0: mailbox / envelope / letter paper / stamp album -->
+    <string name="mailbox_in_transit">在途的信</string>
+    <string name="mailbox_filter_all">全部</string>
+    <string name="mailbox_filter_received">收到</string>
+    <string name="mailbox_filter_sent">寄出</string>
+    <string name="mailbox_filter_empty">这一类还没有信。</string>
+    <string name="mailbox_go_penpals">去征友信息选一位笔友</string>
+    <string name="verify_tag">待验证</string>
+    <string name="envelope_from">寄件人：%1$s</string>
+    <string name="envelope_to">收信人：%1$s</string>
+    <string name="envelope_me">我</string>
+    <string name="envelope_unread">未拆</string>
+    <string name="envelope_seal_initial">S</string>
+    <string name="envelope_expected_arrival">预计 %1$s 到达</string>
+    <string name="envelope_expected_today">预计今天到达</string>
+    <string name="stamp_slow">SLOW</string>
+    <string name="letter_from_place">寄自 %1$s</string>
+    <string name="letter_to_place">寄往 %1$s</string>
+    <string name="letter_rules_expand">回信节奏</string>
+    <string name="letter_rules_collapse">收起回信节奏</string>
+    <string name="me_stamp_album">邮票册</string>
+    <string name="me_entries">入口</string>
+    <!-- Slowfriend P1: posting animation / newspaper pen pals / fonts / draft -->
+    <string name="letter_seal_and_post">封好，寄出</string>
+    <string name="letter_write_to">写给 %1$s</string>
+    <string name="letter_draft_saved">草稿已保存在本机</string>
+    <string name="letter_draft_restored">已恢复上次未寄出的草稿</string>
+    <string name="letter_signature_hint">落款</string>
+    <string name="post_skip">点任意处跳过</string>
+    <string name="post_on_the_way">信已寄出，正在路上</string>
+    <string name="post_failed_title">这封信还没寄出</string>
+    <string name="post_failed_body">信封还留在桌上，草稿也还在。检查一下，再寄一次。</string>
+    <string name="post_retry">再寄一次</string>
+    <string name="post_back_to_draft">回草稿看看</string>
+    <string name="penpals_masthead_sub">PEN PALS · EST. 2026</string>
+    <string name="penpals_issue_line">本期共刊登 %1$d 位笔友</string>
+    <string name="penpals_compliance">均为 AI 生成的虚拟人物，不是真人；回信由 AI 生成。</string>
+    <string name="penpals_section_us">美国</string>
+    <string name="penpals_section_uk">英国</string>
+    <string name="penpals_section_ca">加拿大</string>
+    <string name="penpals_section_au">澳大利亚</string>
+    <string name="penpals_section_sg">新加坡</string>
+    <string name="penpals_section_tw_hk">台湾 · 香港</string>
+    <string name="penpals_section_digital">数字空间</string>
+    <string name="penpals_no">No. %1$s</string>
+    <string name="penpals_can_write">可通信</string>
+    <string name="penpals_not_yet">待开放</string>
+    <string name="character_about">关于 TA</string>
+    <string name="character_topics_title">爱聊的话题</string>
+    <string name="character_photos_from">TA 寄来的相片</string>
+    <string name="character_photo_back_note">通信几次后，TA 会随信寄来</string>
+    <string name="character_photo_back_work">再熟一些，工作里的样子也会随信寄来</string>
+    <string name="character_photo_received_note">随回信寄到</string>
+    <string name="character_thread_empty_first">还没有通信过，第一封信由你寄出。</string>
+    <string name="me_character_fonts">人物字体</string>
+    <string name="me_character_fonts_hint">称呼、落款和信封用每位笔友自己的字迹；正文始终统一</string>
+    <string name="me_reduce_motion">减动效</string>
+    <string name="me_reduce_motion_hint">发信动画改为短暂淡入淡出</string>
+    <!-- Slowfriend P2: enclosed photos / unlock paths / region -->
+    <string name="character_unlock_member">会员可任选提前开放，点下方按钮即可</string>
+    <string name="character_unlock_member_hint">会员任选提前开放 · 积分也可逐档开放</string>
+    <string name="character_open_now">提前开放通信</string>
+    <string name="character_opened">已开放通信，可以写信了</string>
+    <string name="character_photo_back_at">第 %1$d 封回信时，TA 会随信寄来</string>
+    <string name="character_photo_album_empty">还没有收到相片。通信到第 2 封回信时，第一张会随信寄来。</string>
+    <string name="letter_photo_enclosed">随信寄来的相片</string>
+    <string name="letter_photo_tap_zoom">点按放大</string>
+    <string name="letter_photo_close">关闭</string>
+    <string name="verify_banner_dismiss">关闭提示</string>
+    <string name="me_region_title">邮戳地区</string>
+    <string name="me_region_hint">只填国家与省/州，不精确到城市；会盖在你寄出的信封邮戳上</string>
+    <string name="me_region_country">国家代码（如 CN、US）</string>
+    <string name="me_region_state">省 / 州（如 河南、Ohio）</string>
+    <string name="me_region_saved">邮戳地区已保存</string>
+    <string name="me_region_current">当前：%1$s</string>
+    <string name="me_region_unset">尚未设置，暂用系统地区</string>
+    <string name="err_member_required">提前开放通信需要会员；积分逐档也能开放</string>
+    <string name="err_member_choice_quota">本期会员任选开放名额已用完；积分逐档也能开放</string>
+    <string name="err_invalid_region">地区格式不对：国家填两位代码，省/州不超过 64 字</string>
 </resources>
