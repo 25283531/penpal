@@ -402,6 +402,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "smtp.port": "465",
     "smtp.ssl": "1",
     "smtp.user": "",
+    "smtp.from": "",
     "smtp.password": "",
     "memory.evolution_enabled": "1",
     "memory.reflection_enabled": "1",

@@ -294,6 +294,10 @@ def send_email(to_email: str, subject: str, body: str) -> None:
     tests (app.email_auth.send_email) — no real mail is sent there."""
     host = database.get_setting("smtp.host", "").strip()
     user = database.get_setting("smtp.user", "").strip()
+    # From address may differ from the SMTP login user (e.g. Resend:
+    # login user is literally "resend", From is support@slowfriend.app).
+    # Empty smtp.from falls back to the login user (legacy Aliyun setup).
+    sender = database.get_setting("smtp.from", "").strip() or user
     password = database.get_setting("smtp.password", "")
     if not host or not user:
         raise SmtpNotConfigured("smtp not configured")
@@ -304,7 +308,7 @@ def send_email(to_email: str, subject: str, body: str) -> None:
     use_ssl = database.get_setting("smtp.ssl", "1") == "1"
     msg = MIMEText(body, "plain", "utf-8")
     msg["Subject"] = Header(subject, "utf-8")
-    msg["From"] = user
+    msg["From"] = sender
     msg["To"] = to_email
     if use_ssl:
         server = smtplib.SMTP_SSL(host, port, timeout=15)
@@ -314,7 +318,7 @@ def send_email(to_email: str, subject: str, body: str) -> None:
             server.starttls()
     try:
         server.login(user, password)
-        server.sendmail(user, [to_email], msg.as_string())
+        server.sendmail(sender, [to_email], msg.as_string())
     finally:
         try:
             server.quit()
