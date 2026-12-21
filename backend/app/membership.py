@@ -11,9 +11,13 @@ Tiers:
   member   1 active character, 1 letter/day, reply daily
   premium  5 active characters, 5 letters/day, reply daily
 
-Reply schedule: each character's FIRST letter replies SAME DAY;
-afterwards free every 3 days, member/premium daily.
+Reply schedule (slow letters — a reply is never instant): each
+character's FIRST letter replies about 1 hour after sending;
+afterwards free every 3 days, member/premium daily. The due moment
+is a full UTC timestamp; generation only happens at/after it, so a
+reply cannot become visible early.
 """
+import os
 from datetime import date, datetime, timedelta, timezone
 
 # Delivery stages for a user's in-transit letter, derived from real
@@ -48,19 +52,36 @@ def tier_for(plan: str) -> dict:
     return TIERS.get(plan, TIERS["free"])
 
 
-def reply_due_date(sent: date, plan: str, is_first: bool) -> date:
-    """When a reply is due. First letter to a character: same day.
-    Afterwards: free +3 days, member/premium +1 day."""
+FIRST_REPLY_DELAY_SECONDS = 3600
+
+
+def first_reply_delay_seconds() -> int:
+    """First-letter delay; env override exists for tests/ops only.
+    Production default is one hour — slow, but a first reply still
+    lands the same day."""
+    try:
+        return max(0, int(os.environ.get(
+            "PENPAL_FIRST_REPLY_DELAY_SECONDS",
+            str(FIRST_REPLY_DELAY_SECONDS))))
+    except ValueError:
+        return FIRST_REPLY_DELAY_SECONDS
+
+
+def reply_due_at(sent: datetime, plan: str, is_first: bool) -> datetime:
+    """When a reply becomes due (aware UTC datetime). First letter
+    to a character: ~1 hour after sending. Afterwards: free +3 days,
+    member/premium +1 day, measured from the send moment."""
+    if sent.tzinfo is None:
+        sent = sent.replace(tzinfo=timezone.utc)
     if is_first:
-        return sent
+        return sent + timedelta(seconds=first_reply_delay_seconds())
     return sent + timedelta(days=tier_for(plan)["reply_interval_days"])
 
 
-def expected_reply_at(sent: date, plan: str, is_first: bool) -> date:
-    """Expected reply date for a user letter — the same rule as
-    reply_due_date, reused here so the API never invents a second
-    schedule. Callers render it as an ISO 8601 date (YYYY-MM-DD)."""
-    return reply_due_date(sent, plan, is_first)
+def expected_reply_at(sent: datetime, plan: str, is_first: bool) -> datetime:
+    """Expected reply moment — the same rule as reply_due_at, reused
+    here so the API never invents a second schedule."""
+    return reply_due_at(sent, plan, is_first)
 
 
 def _parse_dt(value) -> datetime | None:
@@ -100,12 +121,10 @@ def delivery_stage(sent_at, due_at, replied: bool, *, city: str = "",
     """Derive (stage, poetic Chinese text) for a user's sent letter.
 
     - replied: the reply was actually generated -> "delivered".
-    - same-day due (first letter): stages advance by hours since sent
-      (<1h posted, <4h collected, <8h in transit, <16h out for
-      delivery, then replying).
-    - multi-day due: stages advance by elapsed fraction of the
-      sent -> due interval (<0.20 posted, <0.40 collected, <0.65 in
-      transit, <0.90 out for delivery, then replying). Overdue and
+    - stages advance by elapsed fraction of the sent -> due interval
+      (<0.20 posted, <0.40 collected, <0.65 in transit, <0.90 out
+      for delivery, then replying), whether the interval is the
+      first letter's ~1 hour or a multi-day cycle. Overdue and
       still unreplied stays at "replying" — the character is writing.
     `city` is the character's city (for the in-transit line) and `name`
     the character's name (for the replying line).
@@ -116,40 +135,27 @@ def delivery_stage(sent_at, due_at, replied: bool, *, city: str = "",
     if replied:
         return "delivered", "回信已送达，正在等你拆开，慢慢读。"
     sent_dt = _parse_dt(sent_at)
-    due_date = _parse_date(due_at)
-    if sent_dt is None or due_date is None:
+    due_dt = _parse_dt(due_at)
+    if sent_dt is None or due_dt is None:
         return "posted", "你的信已投进邮箱，信封还带着你的温度，正在等邮差来取。"
-    sent_date = sent_dt.date()
-    total_days = (due_date - sent_date).days
-    if total_days <= 0:
-        hours = max(0.0, (now - sent_dt).total_seconds() / 3600.0)
-        if hours < 1:
-            stage = "posted"
-        elif hours < 4:
-            stage = "collected"
-        elif hours < 8:
-            stage = "in_transit"
-        elif hours < 16:
-            stage = "out_for_delivery"
-        else:
-            stage = "replying"
+    # Legacy date-only due values mean "due that day": read them as
+    # the end of that day so the stage does not jump to replying at
+    # midnight. New rows carry a full timestamp.
+    if isinstance(due_at, str) and len(due_at.strip()) == 10:
+        due_dt = due_dt + timedelta(days=1)
+    total_seconds = (due_dt - sent_dt).total_seconds()
+    elapsed = max(0.0, (now - sent_dt).total_seconds())
+    progress = elapsed / total_seconds if total_seconds > 0 else 1.0
+    if progress < 0.20:
+        stage = "posted"
+    elif progress < 0.40:
+        stage = "collected"
+    elif progress < 0.65:
+        stage = "in_transit"
+    elif progress < 0.90:
+        stage = "out_for_delivery"
     else:
-        # Multi-day due: elapsed fraction of the sent -> due interval,
-        # measured in hours (date-only progress would jump 0 -> 1/3 ->
-        # 2/3 and skip the in-transit stage entirely on a 3-day cycle).
-        total_seconds = total_days * 86400.0
-        elapsed = max(0.0, (now - sent_dt).total_seconds())
-        progress = elapsed / total_seconds
-        if progress < 0.20:
-            stage = "posted"
-        elif progress < 0.40:
-            stage = "collected"
-        elif progress < 0.65:
-            stage = "in_transit"
-        elif progress < 0.90:
-            stage = "out_for_delivery"
-        else:
-            stage = "replying"
+        stage = "replying"
     if stage == "posted":
         text = "你的信已投进邮箱，信封还带着你的温度，正在等邮差来取。"
     elif stage == "collected":

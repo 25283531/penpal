@@ -213,7 +213,7 @@ def test_send_letter_first_letter_same_day():
     assert letter["direction"] == "user"
     assert letter["status"] == "in_transit"
     assert letter["is_first"] is True
-    assert letter["reply_due_at"] == date.today().isoformat()  # first letter: same day
+    assert "T" in letter["reply_due_at"]  # first letter: timestamp due (delay 0 in tests)
     assert letter["ai_generated"] is False
 
     # points: login +1 (registration) + write +1
@@ -328,16 +328,28 @@ def test_reply_schedule_first_same_day_then_free_3_days():
     r = _send(tok2, "US01", "第二封，想继续聊。")
     assert r.status_code == 201, r.text
     assert r.json()["is_first"] is False
-    assert r.json()["reply_due_at"] == (date.today() + timedelta(days=3)).isoformat()
+    assert r.json()["reply_due_at"][:10] >= (date.today() + timedelta(days=2)).isoformat()  # free +3d timestamp
     with patch("app.replies.generate_reply_text", return_value=fake_reply):
         r = client.post("/api/v1/letters/process-due", json={}, headers=_auth(tok2))
         assert r.json()["replied"] == 0  # not due yet
+        # a client-supplied future date must NOT pull the reply early
         r = client.post(
             "/api/v1/letters/process-due",
             json={"date": (date.today() + timedelta(days=3)).isoformat()},
             headers=_auth(tok2),
         )
-        assert r.json()["replied"] == 1  # due on day +3
+        assert r.json()["replied"] == 0  # clamped to now: still not due
+        # simulate day +3 by backdating the due moment in the DB
+        conn = sqlite3.connect(str(database.settings.DB_PATH))
+        conn.execute(
+            "UPDATE letters SET reply_due_at = ? WHERE device_id = ?"
+            " AND direction = 'user' AND status = 'in_transit'",
+            ((date.today() - timedelta(days=1)).isoformat(), device_id2),
+        )
+        conn.commit()
+        conn.close()
+        r = client.post("/api/v1/letters/process-due", json={}, headers=_auth(tok2))
+        assert r.json()["replied"] == 1  # due moment reached
 
 
 def test_process_due_without_llm_queues_never_fakes():
@@ -357,13 +369,16 @@ def test_process_due_without_llm_queues_never_fakes():
 
 
 def test_member_reply_interval_is_1_day():
-    from app.membership import reply_due_date
+    from datetime import datetime, timezone
 
-    today = date.today()
-    assert reply_due_date(today, "free", True) == today
-    assert reply_due_date(today, "free", False) == today + timedelta(days=3)
-    assert reply_due_date(today, "member", False) == today + timedelta(days=1)
-    assert reply_due_date(today, "premium", False) == today + timedelta(days=1)
+    from app.membership import reply_due_at
+
+    now = datetime.now(timezone.utc)
+    # first-letter delay is 0 under the test conftest
+    assert reply_due_at(now, "free", True) == now
+    assert reply_due_at(now, "free", False) == now + timedelta(days=3)
+    assert reply_due_at(now, "member", False) == now + timedelta(days=1)
+    assert reply_due_at(now, "premium", False) == now + timedelta(days=1)
 
 
 # ---------- memory isolation per character ----------

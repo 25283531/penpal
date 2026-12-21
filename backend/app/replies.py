@@ -16,7 +16,7 @@ instead of dropping it; nothing here ever marks a letter replied
 without a real generated reply.
 """
 import logging
-from datetime import date
+from datetime import date, datetime, timezone
 
 from . import crisis, database, evolution
 from .content_filter import validate_reply
@@ -115,7 +115,7 @@ def process_all_due_replies(day: str | None = None, process_fn=None) -> dict:
     A device whose processing raises is counted as one failure with
     code "scheduler_device_failed" and does not stop the other devices.
     """
-    today = day or date.today().isoformat()
+    today = day or datetime.now(timezone.utc).isoformat()
     fn = process_fn or process_due_replies
     result = _empty_all_result(today)
     for device_id in database.devices_with_due_letters(today):
@@ -161,7 +161,7 @@ def process_due_replies(device_id: str, day: str | None = None) -> dict:
     whose reply is not due yet OR could not be generated because no LLM
     is configured — both stay in_transit, honestly.
     """
-    today = day or date.today().isoformat()
+    today = day or datetime.now(timezone.utc).isoformat()
     due = database.due_user_letters(device_id, today)
     result = {
         "processed": 0,

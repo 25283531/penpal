@@ -138,7 +138,8 @@ def test_crisis_letter_expedited_with_resources_and_template_reply():
     numbers = [x["number"] for x in body["crisis_resources"]]
     assert "12356" in numbers
     # ...and the reply is due today, not after the slow cycle.
-    assert body["reply_due_at"] == date.today().isoformat()
+    assert body["reply_due_at"][:10] in {date.today().isoformat(),
+        __import__("datetime").datetime.now(__import__("datetime").timezone.utc).date().isoformat()}
 
     # Template reply is delivered SYNCHRONOUSLY at send time (no
     # hourly-scheduler window), and process-due afterwards must not

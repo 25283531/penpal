@@ -150,32 +150,33 @@ def test_character_detail_fields_complete():
 
 def test_delivery_stage_thresholds():
     base = datetime(2026, 11, 20, 10, 0, tzinfo=timezone.utc)
-    # same-day due: by hours since sent
-    assert delivery_stage(base, "2026-11-20", False, city="上海", name="林澈",
-                          now=base + timedelta(minutes=30))[0] == "posted"
-    assert delivery_stage(base, "2026-11-20", False, city="上海", name="林澈",
-                          now=base + timedelta(hours=2))[0] == "collected"
-    stage, text = delivery_stage(base, "2026-11-20", False, city="上海", name="林澈",
-                                 now=base + timedelta(hours=5))
+    # first-letter due (~1h): by elapsed fraction of sent -> due
+    due1h = (base + timedelta(hours=1)).isoformat()
+    assert delivery_stage(base, due1h, False, city="上海", name="林澈",
+                          now=base + timedelta(minutes=5))[0] == "posted"
+    assert delivery_stage(base, due1h, False, city="上海", name="林澈",
+                          now=base + timedelta(minutes=20))[0] == "collected"
+    stage, text = delivery_stage(base, due1h, False, city="上海", name="林澈",
+                                 now=base + timedelta(minutes=30))
     assert stage == "in_transit" and "上海" in text and "林澈" in text
-    assert delivery_stage(base, "2026-11-20", False, city="上海", name="林澈",
-                          now=base + timedelta(hours=10))[0] == "out_for_delivery"
-    stage, text = delivery_stage(base, "2026-11-20", False, city="上海", name="林澈",
-                                 now=base + timedelta(hours=20))
+    assert delivery_stage(base, due1h, False, city="上海", name="林澈",
+                          now=base + timedelta(minutes=45))[0] == "out_for_delivery"
+    stage, text = delivery_stage(base, due1h, False, city="上海", name="林澈",
+                                 now=base + timedelta(minutes=58))
     assert stage == "replying" and "林澈" in text
     # multi-day due: by elapsed fraction of sent -> due
     sent = datetime(2026, 11, 20, 10, 0, tzinfo=timezone.utc)
     assert delivery_stage(sent, "2026-11-23", False, city="上海", name="林澈",
                           now=sent)[0] == "posted"
     assert delivery_stage(sent, "2026-11-23", False, city="上海", name="林澈",
-                          now=sent + timedelta(days=1))[0] == "collected"
+                          now=sent + timedelta(days=1, hours=2))[0] == "collected"
     stage, text = delivery_stage(sent, "2026-11-23", False, city="上海", name="林澈",
                                  now=sent + timedelta(days=1, hours=12))
     assert stage == "in_transit" and "上海" in text
     assert delivery_stage(sent, "2026-11-23", False, city="上海", name="林澈",
                           now=sent + timedelta(days=2, hours=12))[0] == "out_for_delivery"
     assert delivery_stage(sent, "2026-11-23", False, city="上海", name="林澈",
-                          now=sent + timedelta(days=3))[0] == "replying"
+                          now=sent + timedelta(days=3, hours=12))[0] == "replying"
     # overdue and still unreplied stays at replying; replied -> delivered
     assert delivery_stage(sent, "2026-11-23", False, city="上海", name="林澈",
                           now=sent + timedelta(days=9))[0] == "replying"
@@ -191,11 +192,10 @@ def test_expected_reply_first_same_day_then_free_plus_3():
     r = _send(tok, "US01", "第一封。")
     assert r.status_code == 201, r.text
     letter = r.json()
-    today = date.today().isoformat()
-    assert letter["expected_reply_at"] == today
-    assert letter["reply_due_at"] == today
-    assert letter["delivery_stage"] == "posted"  # just sent, same-day <1h
-    assert "邮箱" in letter["delivery_stage_text"]
+    assert "T" in letter["expected_reply_at"]
+    assert letter["expected_reply_at"] == letter["reply_due_at"]
+    assert letter["delivery_stage"] in {"posted", "replying"}  # delay 0 in tests
+    assert letter["delivery_stage_text"]
     assert letter["user_read_at"] is None and letter["character_read_at"] is None
 
     _reply_via_process_due(tok)
@@ -227,7 +227,7 @@ def test_expected_reply_first_same_day_then_free_plus_3():
     assert r.status_code == 201, r.text
     letter2 = r.json()
     assert letter2["is_first"] is False
-    assert letter2["expected_reply_at"] == (date.today() + timedelta(days=3)).isoformat()
+    assert letter2["expected_reply_at"][:10] >= (date.today() + timedelta(days=2)).isoformat()
     assert letter2["delivery_stage"] in {
         "posted", "collected", "in_transit", "out_for_delivery", "replying", "delivered",
     }

@@ -67,7 +67,7 @@ from .errors import (
     validation_exception_handler,
 )
 from .llm import list_llm_providers
-from .membership import delivery_stage, expected_reply_at, reply_due_date, tier_for
+from .membership import delivery_stage, expected_reply_at, reply_due_at, tier_for
 from .replies import deliver_crisis_reply, process_due_replies
 
 logger = logging.getLogger(__name__)
@@ -272,9 +272,10 @@ def _public_letter(letter: dict, plan: str = "free") -> dict:
     `read_at` is the legacy alias of `user_read_at`, kept for
     backward compatibility. Old rows read NULL for both — normal.
 
-    Delivery: user letters carry `expected_reply_at` (ISO 8601 date,
-    from the same reply_due_date rule used at send time — first letter
-    same day, then free +3 days / member+premium +1 day) and
+    Delivery: user letters carry `expected_reply_at` (ISO 8601
+    timestamp, from the same reply_due_at rule used at send time —
+    first letter ~1 hour, then free +3 days / member+premium +1 day)
+    and
     `delivery_stage` / `delivery_stage_text`, derived from real state
     (sent time, due date, whether a reply was generated, now). AI
     replies carry None for all three.
@@ -287,9 +288,12 @@ def _public_letter(letter: dict, plan: str = "free") -> dict:
             exp_reply = letter["reply_due_at"]
         else:
             try:
-                sent_date = date.fromisoformat(str(letter["created_at"])[:10])
+                sent_dt = datetime.fromisoformat(
+                    str(letter["created_at"]).replace("Z", "+00:00"))
+                if sent_dt.tzinfo is None:
+                    sent_dt = sent_dt.replace(tzinfo=timezone.utc)
                 exp_reply = expected_reply_at(
-                    sent_date, plan, bool(letter.get("is_first"))
+                    sent_dt, plan, bool(letter.get("is_first"))
                 ).isoformat()
             except (ValueError, TypeError):
                 exp_reply = None
@@ -975,8 +979,9 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
     # the hourly scheduler), and the resources are also returned in
     # THIS response. The aggregate counter is recorded once, inside
     # deliver_crisis_reply's atomic claim.
-    due = date.today() if is_crisis else reply_due_date(
-        date.today(), device["plan"], is_first,
+    now_utc = datetime.now(timezone.utc)
+    due = now_utc if is_crisis else reply_due_at(
+        now_utc, device["plan"], is_first,
     )
     letter = database.create_user_letter(
         device_id, character_id, body.text.strip(), due.isoformat(), is_first,
@@ -1070,12 +1075,15 @@ def process_due(body: ProcessDueIn | None = None, device_id: str = Depends(get_c
     # User-device endpoint (not admin): anonymous read-only devices
     # have no letters to process and must not trigger generation.
     _require_registered(device_id)
-    day = (body.date if body else None) or date.today().isoformat()
-    try:
-        date.fromisoformat(day)
-    except ValueError as e:
-        raise ApiError(400, "invalid_date", "date must be YYYY-MM-DD") from e
-    return process_due_replies(device_id, day)
+    # Slow-letter gate: a client-supplied date must never pull a
+    # reply earlier than its real due moment. The bound is clamped
+    # to now; only letters actually due are generated.
+    if body and body.date:
+        try:
+            date.fromisoformat(body.date)
+        except ValueError as e:
+            raise ApiError(400, "invalid_date", "date must be YYYY-MM-DD") from e
+    return process_due_replies(device_id, datetime.now(timezone.utc).isoformat())
 
 
 # ---------- memory management (user's own memories only) ----------

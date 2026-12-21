@@ -1873,14 +1873,28 @@ def count_today_sends(device_id: str, day: str | None = None) -> int:
     return row[0]
 
 
+def _due_bound(day: str) -> str:
+    """Normalize a due-check bound for lexicographic comparison with
+    stored reply_due_at values (new rows: full UTC ISO timestamps;
+    legacy rows: date-only, due that day). A date-only bound means
+    "end of that day" (internal/test time simulation); a timestamp
+    bound is used as-is. Legacy date-only stored values compare
+    correctly against either form."""
+    text = str(day).strip()
+    if len(text) == 10:
+        return text + "T23:59:59+00:00"
+    return text
+
+
 def due_user_letters(device_id: str, day: str) -> list[dict]:
-    """In-transit user letters whose reply is due on or before `day`."""
+    """In-transit user letters whose reply is due at or before `day`
+    (a UTC timestamp, or a date meaning end of that day)."""
     with connect() as conn:
         rows = conn.execute(
             f"SELECT {LETTER_COLUMNS} FROM letters"
             " WHERE device_id = ? AND direction = 'user' AND status = 'in_transit'"
             " AND reply_due_at IS NOT NULL AND reply_due_at <= ? ORDER BY id ASC",
-            (device_id, day),
+            (device_id, _due_bound(day)),
         ).fetchall()
     return _decrypt_rows([dict(r) for r in rows])
 
@@ -1896,7 +1910,7 @@ def devices_with_due_letters(day: str) -> list[str]:
             "SELECT DISTINCT device_id FROM letters"
             " WHERE direction = 'user' AND status = 'in_transit'"
             " AND reply_due_at IS NOT NULL AND reply_due_at <= ? ORDER BY device_id",
-            (day,),
+            (_due_bound(day),),
         ).fetchall()
     return [r["device_id"] for r in rows]
 
