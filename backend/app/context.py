@@ -24,7 +24,7 @@ import math
 import re
 from datetime import date
 
-from . import crisis, database
+from . import database, eligibility
 from .lang import EN, detect_language
 
 MEMORY_INJECT_LIMIT = 12
@@ -119,17 +119,27 @@ def cited_memory_ids(memories: list[dict], reply_text: str) -> list[int]:
             if relevance(m.get("text") or "", reply_text) >= 0.25]
 
 
-def _is_crisis_letter(lt: dict) -> bool:
-    """User crisis letter, or our own crisis template reply.
+def _eligible_summary(device_id: str, character_id: str,
+                      summary: str) -> str:
+    """Persona summary through the unified eligibility gate (§1.1).
 
-    Neither may enter later LLM context: the crisis letter was
-    answered by a fixed template precisely so no model improvises
-    around it, and that isolation must hold for every later round,
-    not just the crisis round itself.
-    """
-    if lt["direction"] == "user":
-        return crisis.detect_crisis(lt["text"])
-    return crisis.is_crisis_template(lt["text"])
+    A summary distilled from crisis content by an older version, or
+    whose lineage sources have since been invalidated, must not
+    re-enter LLM context via the historical-summary path. Fail
+    closed: any判定 failure blanks the summary (the caller falls
+    back to the generic introduction)."""
+    if not summary:
+        return ""
+    summary_id = eligibility.persona_summary_id(device_id, character_id)
+    try:
+        eligibility.evaluate_text(
+            summary_id, eligibility.TYPE_PERSONA_SUMMARY, summary)
+    except Exception:
+        return ""
+    if not eligibility.is_eligible(
+            summary_id, eligibility.TYPE_PERSONA_SUMMARY):
+        return ""
+    return summary
 
 
 _STAGE_BEHAVIOR = {
@@ -178,8 +188,13 @@ def build_reply_context_with_memories(
     if not char:
         return "", []
     thread_all = database.list_thread(device_id, character_id)
+    # Unified eligibility gate (§1.1): crisis letters, crisis
+    # template replies and anything pending/invalidated never enter
+    # ordinary context — excerpts, memory scoring query, or summary.
+    eligible_thread = eligibility.filter_eligible_letters(thread_all)
     if query_text is None:
-        user_letters = [lt for lt in thread_all if lt["direction"] == "user"]
+        user_letters = [lt for lt in eligible_thread
+                        if lt["direction"] == "user"]
         query_text = user_letters[-1]["text"] if user_letters else ""
     lang = language or detect_language(query_text)
     english = lang == EN
@@ -206,11 +221,7 @@ def build_reply_context_with_memories(
             "【称呼】对方还没有起虚拟世界姓名，写信时用“你”称呼，不要编造名字。")
 
     persona = database.get_persona(device_id, character_id)
-    # Historical isolation: a summary distilled from crisis content
-    # by an older version must not re-enter LLM context.
-    summary = persona["summary"]
-    if crisis.contains_crisis_content(summary):
-        summary = ""
+    summary = _eligible_summary(device_id, character_id, persona["summary"])
     if not summary:
         summary = (f"I am {char['name']}. We have only just met, and I am "
                    "slowly getting to know you."
@@ -249,11 +260,11 @@ def build_reply_context_with_memories(
             f"{_warmth_behavior(warmth, False)}"
             f"{closing}")
 
-    # Recent letters, excerpts only. Crisis letters / template replies
-    # are skipped entirely. English excerpts are longer: 120 chars of
+    # Recent letters, excerpts only: the last 6 ELIGIBLE letters
+    # (ineligible/pending ones are skipped and older eligible
+    # letters backfill). English excerpts are longer: 120 chars of
     # English is barely a greeting.
-    thread = [lt for lt in thread_all if not _is_crisis_letter(lt)]
-    recent = thread[-6:]
+    recent = eligible_thread[-6:]
     if recent:
         excerpt = 400 if english else 150
         lines = []
@@ -276,8 +287,8 @@ def build_reply_context_with_memories(
             if english else
             "【记忆】用户已停用对这个人物的记忆。不要声称记得本次对话之外的事情。")
     else:
-        pool = [m for m in database.list_memories(device_id, character_id)
-                if not crisis.contains_crisis_content(m["text"])]
+        pool = eligibility.filter_eligible_memories(
+            database.list_memories(device_id, character_id))
         memories = select_memories(pool, query_text)
         if memories:
             lines = []
@@ -310,20 +321,20 @@ def build_reply_context_dict(device_id: str, character_id: str,
     """Structured version of the same context (for tests / debugging).
     Does not register recalls."""
     persona = database.get_persona(device_id, character_id)
+    eligible_thread = eligibility.filter_eligible_letters(
+        database.list_thread(device_id, character_id))
     if query_text is None:
-        user_letters = [lt for lt in database.list_thread(device_id, character_id)
+        user_letters = [lt for lt in eligible_thread
                         if lt["direction"] == "user"]
         query_text = user_letters[-1]["text"] if user_letters else ""
     disabled_all = database.memory_disabled_all(device_id, character_id)
     if disabled_all:
         memories = []
     else:
-        pool = [m for m in database.list_memories(device_id, character_id)
-                if not crisis.contains_crisis_content(m["text"])]
+        pool = eligibility.filter_eligible_memories(
+            database.list_memories(device_id, character_id))
         memories = select_memories(pool, query_text)
-    summary = persona["summary"]
-    if crisis.contains_crisis_content(summary):
-        summary = ""
+    summary = _eligible_summary(device_id, character_id, persona["summary"])
     char = database.get_character(character_id) or {}
     return {
         "character_id": character_id,
@@ -337,10 +348,7 @@ def build_reply_context_dict(device_id: str, character_id: str,
             "traits": persona["traits"],
             "interaction_count": persona["interaction_count"],
         },
-        "recent_letters": [
-            lt for lt in database.list_thread(device_id, character_id)
-            if not _is_crisis_letter(lt)
-        ][-3:],
+        "recent_letters": eligible_thread[-3:],
         "memories": memories,
         "insight": next((m for m in memories if m["kind"] == "insight"), None),
     }

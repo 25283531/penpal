@@ -49,6 +49,7 @@ from .characters import (
     BY_ID, CHARACTERS, EN_FIELDS, UNLOCK_ORDER, enclosed_photo_catalog,
     placeholder_photos,
 )
+from .consolidation_schema import MEMORY_KINDS
 from .lang import EN as LANG_EN, detect_language
 from .config import settings
 from .crypto import decrypt_or_keep, encrypt_text, is_encrypted
@@ -222,6 +223,45 @@ CREATE TABLE IF NOT EXISTS consolidation_runs (
     character_id TEXT NOT NULL,
     last_run_at TEXT NOT NULL,
     PRIMARY KEY (device_id, character_id)
+);
+-- Batch 1 / L structured output (定稿 §3.2): a consolidation job
+-- whose LLM output failed strict schema validation twice (initial +
+-- one correction retry) lands here instead of producing pseudo
+-- memories or a persona update. One row per idempotency key;
+-- re-runs of the same job bump attempts on the same row. Only the
+-- SHA-256 of the raw output is stored, never the output itself.
+CREATE TABLE IF NOT EXISTS consolidation_pending (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    device_id TEXT NOT NULL,
+    character_id TEXT NOT NULL,
+    source_letter_ids TEXT NOT NULL,
+    extractor_version TEXT NOT NULL,
+    prompt_version TEXT NOT NULL,
+    schema_version TEXT NOT NULL,
+    result_hash TEXT NOT NULL,
+    error_reason TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+-- Idempotency ledger for successfully applied consolidation jobs:
+-- a replay with the same key is recognised before any LLM call and
+-- never writes memories/persona twice.
+CREATE TABLE IF NOT EXISTS consolidation_applied (
+    idempotency_key TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    character_id TEXT NOT NULL,
+    source_letter_ids TEXT NOT NULL,
+    extractor_version TEXT NOT NULL,
+    prompt_version TEXT NOT NULL,
+    schema_version TEXT NOT NULL,
+    result_hash TEXT NOT NULL,
+    memories_added INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS point_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -465,6 +505,11 @@ def connect() -> sqlite3.Connection:
 def init_db() -> None:
     with connect() as conn:
         conn.executescript(SCHEMA)
+    # Crisis content-eligibility + lineage tables (design §1.1).
+    # DDL lives in app/eligibility.py (single source); imported
+    # lazily because eligibility imports this module for connect().
+    from . import eligibility as _eligibility
+    _eligibility.ensure_tables()
     _migrate_columns()
     _migrate_character_age_nullable()
     _migrate_token_versions()
@@ -2431,10 +2476,9 @@ def count_unread_replies(device_id: str) -> int:
 
 # ---- memories (per device x character) ----
 
-MEMORY_KINDS = {
-    "profile", "preference", "milestone", "progress", "note",
-    "emotion", "insight",
-}
+# MEMORY_KINDS is defined once in app/consolidation_schema.py (the
+# structured-output contract) and imported at the top of this module,
+# so the DB layer and the schema validator can never drift apart.
 
 MEMORY_COLUMNS = (
     "id, device_id, character_id, kind, text, importance, emotion, recall_count,"
@@ -2736,6 +2780,122 @@ def set_consolidation_last_run(device_id: str, character_id: str, when: str) -> 
             " ON CONFLICT(device_id, character_id) DO UPDATE SET last_run_at = excluded.last_run_at",
             (device_id, character_id, when),
         )
+
+
+# ---- consolidation pending queue + applied ledger (Batch 1 / L) ----
+# A job that fails strict schema validation twice is queued in
+# consolidation_pending (no pseudo memories, no persona update); a
+# job that applied successfully is recorded in consolidation_applied
+# so a replay with the same idempotency key is a no-op. Neither
+# table stores letter text or raw model output — source ids, version
+# stamps, the output hash and the (value-free) error reason only.
+
+def _consolidation_job_row(row) -> dict | None:
+    if row is None:
+        return None
+    d = dict(row)
+    try:
+        d["source_letter_ids"] = json.loads(d["source_letter_ids"])
+    except (ValueError, TypeError):
+        d["source_letter_ids"] = []
+    return d
+
+
+def record_consolidation_pending(
+    *, job_id: str, idempotency_key: str, device_id: str,
+    character_id: str, source_letter_ids: list[int],
+    extractor_version: str, prompt_version: str, schema_version: str,
+    result_hash: str, error_reason: str,
+) -> dict:
+    """Queue (or re-queue) a failed consolidation job. Same
+    idempotency key => same row, attempts + 1, latest hash/error."""
+    now = _now_iso()
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO consolidation_pending (job_id, idempotency_key,"
+            " device_id, character_id, source_letter_ids,"
+            " extractor_version, prompt_version, schema_version,"
+            " result_hash, error_reason, attempts, status,"
+            " created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'pending', ?, ?)"
+            " ON CONFLICT(idempotency_key) DO UPDATE SET"
+            " result_hash = excluded.result_hash,"
+            " error_reason = excluded.error_reason,"
+            " attempts = consolidation_pending.attempts + 1,"
+            " status = 'pending', updated_at = excluded.updated_at",
+            (job_id, idempotency_key, device_id, character_id,
+             json.dumps([int(i) for i in source_letter_ids]),
+             extractor_version, prompt_version, schema_version,
+             result_hash, error_reason[:2000], now, now),
+        )
+    return get_consolidation_pending(idempotency_key)
+
+
+def get_consolidation_pending(idempotency_key: str) -> dict | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM consolidation_pending WHERE idempotency_key = ?",
+            (idempotency_key,),
+        ).fetchone()
+    return _consolidation_job_row(row)
+
+
+def list_consolidation_pending(device_id: str | None = None,
+                               character_id: str | None = None) -> list[dict]:
+    q = "SELECT * FROM consolidation_pending WHERE status = 'pending'"
+    params: list = []
+    if device_id is not None:
+        q += " AND device_id = ?"
+        params.append(device_id)
+    if character_id is not None:
+        q += " AND character_id = ?"
+        params.append(character_id)
+    q += " ORDER BY id"
+    with connect() as conn:
+        rows = conn.execute(q, params).fetchall()
+    return [_consolidation_job_row(r) for r in rows]
+
+
+def resolve_consolidation_pending(idempotency_key: str) -> bool:
+    """Drop the pending row once the same job finally applies."""
+    with connect() as conn:
+        cur = conn.execute(
+            "DELETE FROM consolidation_pending WHERE idempotency_key = ?",
+            (idempotency_key,),
+        )
+        return cur.rowcount > 0
+
+
+def get_consolidation_applied(idempotency_key: str) -> dict | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM consolidation_applied WHERE idempotency_key = ?",
+            (idempotency_key,),
+        ).fetchone()
+    return _consolidation_job_row(row)
+
+
+def record_consolidation_applied(
+    *, job_id: str, idempotency_key: str, device_id: str,
+    character_id: str, source_letter_ids: list[int],
+    extractor_version: str, prompt_version: str, schema_version: str,
+    result_hash: str, memories_added: int,
+) -> bool:
+    """Record a successfully applied job. Returns False when the
+    key was already recorded (replay — caller must not re-apply)."""
+    with connect() as conn:
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO consolidation_applied"
+            " (idempotency_key, job_id, device_id, character_id,"
+            "  source_letter_ids, extractor_version, prompt_version,"
+            "  schema_version, result_hash, memories_added, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (idempotency_key, job_id, device_id, character_id,
+             json.dumps([int(i) for i in source_letter_ids]),
+             extractor_version, prompt_version, schema_version,
+             result_hash, int(memories_added), _now_iso()),
+        )
+        return cur.rowcount > 0
 
 
 def events_since(device_id: str, character_id: str, since: str | None) -> dict:
