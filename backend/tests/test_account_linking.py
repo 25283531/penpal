@@ -129,6 +129,26 @@ def test_register_migrates_legacy_anon_data_and_retires_device():
     assert r.json()["code"] == "unknown_device"
 
 
+def test_register_with_drifted_device_id_token_wins():
+    # Shipped-client bug: stored device_id drifted from the token's
+    # device (first-launch id race). Registration must not 400
+    # device_mismatch — the verified token identifies the device.
+    anon_id = "drift-token-device"
+    anon_tok = _anon(anon_id)
+    _seed_legacy_anon(anon_id)
+    token, code = _captcha()
+    r = client.post("/api/v1/auth/register", json={
+        "email": "drift@example.com", "password": "password123",
+        "birth_date": "1996-06-15", "display_name": "漂移者",
+        "captcha_token": token, "captcha_text": code,
+        "device_id": "drift-stored-id", "device_token": anon_tok,
+    })
+    assert r.status_code == 200, r.text
+    assert r.json()["linked_anonymous_device"] is True
+    assert r.json()["migrated"]["letters_moved"] == 1
+    assert database.device_exists(anon_id) is False
+
+
 def test_register_without_anon_device_still_mints_email_device():
     r = _register("fresh@example.com", display_name="夜行人")
     assert r.status_code == 200, r.text

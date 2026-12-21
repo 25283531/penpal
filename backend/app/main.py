@@ -516,18 +516,17 @@ def _resolve_link_device(device_id: str | None, device_token: str | None) -> str
     device_token (anonymous bearer token) proves ownership and wins; a
     bare device_id is accepted too — anonymous ids are unguessable
     client-generated ids and /auth/device already issues a token for
-    any claimed id, so this matches the existing trust model. A token
-    and an id that disagree are refused."""
-    linked = None
-    if device_token:
-        linked = verify_token(device_token.strip())
-    if device_id:
-        did = device_id.strip()
-        if did:
-            if linked is not None and linked != did:
-                raise ApiError(400, "device_mismatch", "device_id 与 device_token 不一致")
-            linked = did
-    return linked
+    any claimed id, so this matches the existing trust model. When
+    both are sent and disagree, the verified token wins and the bare
+    id is ignored: shipped clients can hold a stored device_id that
+    drifted from the token's device (first-launch id-generation
+    race), and refusing registration over that left users stuck with
+    no way to recover. The token is the proof of ownership anyway."""
+    if device_token and device_token.strip():
+        return verify_token(device_token.strip())
+    if device_id and device_id.strip():
+        return device_id.strip()
+    return None
 
 
 # Virtual-world name: 1-20 chars, Chinese / letters / digits only.
