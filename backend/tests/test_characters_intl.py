@@ -231,8 +231,10 @@ def test_all_seven_slots_reach_uk03_and_rest_stay_locked():
     assert unlocked == set(DEFAULT_UNLOCKED) | set(EXPECTED_UNLOCK_ORDER[:7])
     for cid in EXPECTED_UNLOCK_ORDER[7:]:
         assert cid not in unlocked, cid
-    # No further entitlement exists: max slots = 2 points + 5 referral.
-    assert database.points_unlocks(10 ** 9) == 2
+    # P2: points tiers cover all 15 alone (300 pts + 50 referrals
+    # still entitles 7 here; the rest open at higher tiers/member).
+    assert database.points_unlocks(10 ** 9) == 15
+    assert len(database.POINTS_UNLOCK_THRESHOLDS) == 15
     assert database.referral_unlocks(10 ** 9) == 5
 
 

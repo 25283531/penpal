@@ -33,9 +33,19 @@ data class CharacterEntity(
     val city: String?,
     /** photo urls joined with "\n" (null urls are dropped; UI pads to 3 slots). */
     val photos: String?,
-    /** candid photo urls joined with "\n"; cached for future reply attachments, not shown yet. */
+    /** candid photo urls joined with "\n" (legacy cache shape). */
     val candidPhotos: String?,
-    val unlocked: Boolean
+    val unlocked: Boolean,
+    // P2: per-user photo layers + unlock state, JSON-encoded DTOs so
+    // the album / status stamp survive offline exactly as served.
+    val isAiPersona: Boolean? = null,
+    val aiLabel: String? = null,
+    val photoLayersJson: String? = null,
+    val replyCount: Int? = null,
+    val unlockState: String? = null,
+    val unlockSource: String? = null,
+    val canOpenNow: Boolean? = null,
+    val openPathsJson: String? = null
 )
 
 @Entity(tableName = "letters")
@@ -61,7 +71,13 @@ data class LetterEntity(
     val characterReadAt: String?,
     val expectedReplyAt: String?,
     val deliveryStage: String?,
-    val deliveryStageText: String?
+    val deliveryStageText: String?,
+    // P2: enclosed photo (JSON DTO) + postmark place snapshots.
+    val enclosedPhotoJson: String? = null,
+    val senderPlace: String? = null,
+    val senderCountry: String? = null,
+    val recipientPlace: String? = null,
+    val recipientCountry: String? = null
 )
 
 // ---------- DAOs ----------
@@ -104,6 +120,9 @@ interface LetterDao {
 
 // ---------- Database ----------
 
+// v5 adds P2 photo layers / enclosed photo / unlock state / postmark
+// places to the cache (destructive migration as before: rebuilt from
+// the server on next refresh).
 // v4 encrypts letter text at rest (audit H5): LetterEntity.text holds
 // AES-256-GCM ciphertext (see LetterTextCrypto + the repository
 // mapping). The upgrade uses the existing destructive migration — the
@@ -115,7 +134,7 @@ interface LetterDao {
 // user_read_at / character_read_at / expected_reply_at /
 // delivery_stage(_text). Pre-release app: destructive migration is fine
 // (the cache is rebuilt from the server on next refresh).
-@Database(entities = [CharacterEntity::class, LetterEntity::class], version = 4, exportSchema = false)
+@Database(entities = [CharacterEntity::class, LetterEntity::class], version = 5, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun characterDao(): CharacterDao
     abstract fun letterDao(): LetterDao

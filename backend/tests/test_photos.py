@@ -50,10 +50,16 @@ def test_all_21_characters_photo_ready():
         assert c["photo_status"] == "ready", cid
         assert c["photo_url"] == f"/static/photos/{cid}/avatar.jpg", cid
         assert len(c["photos"]) == (2 if cid == "AI01" else 3), cid
+        # P2 layered photos: a fresh user has opened no layer yet, so
+        # life-photo URLs are withheld (avatar stays public) and the
+        # layer state says when each photo travels with a reply.
         for p in c["photos"]:
-            assert p["photo_url"].startswith(f"/static/photos/{cid}/"), cid
+            assert p["photo_url"] is None, cid
+            assert p["opened"] is False, cid
             assert p["is_placeholder"] is False, cid
             assert p["label"] in ("AI 生成 · 虚拟人物", "AI 数字知己"), cid
+        assert [l["required_replies"] for l in c["photo_layers"]] == (
+            [2, 5] if cid == "AI01" else [2, 5, 9]), cid
     # Detail endpoint agrees (Ari's abstract avatar is ready too).
     r = client.get("/api/v1/characters/AI01", headers=_auth(tok))
     assert r.status_code == 200
@@ -64,7 +70,11 @@ def test_all_21_characters_photo_ready():
 def test_photo_404s():
     # Final photos serve 200; unknown paths still 404.
     assert client.get("/static/photos/US01/avatar.jpg").status_code == 200
-    assert client.get("/static/photos/US01/life3.jpg").status_code == 200
+    # P2: life photos need a signed URL (handed out once the layer is
+    # open for that user); guessing the path is refused.
+    r = client.get("/static/photos/US01/life3.jpg")
+    assert r.status_code == 403
+    assert r.json()["code"] == "photo_locked"
     assert client.get("/static/photos/AI01/avatar.jpg").status_code == 200
     assert client.get("/static/photos/AI01/life3.jpg").status_code == 404
     assert client.get("/static/photos/XX99/avatar.jpg").status_code == 404

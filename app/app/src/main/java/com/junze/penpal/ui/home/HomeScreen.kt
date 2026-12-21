@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -82,6 +83,17 @@ class HomeViewModel(
 
     val emailVerified: StateFlow<Boolean> = settings.emailVerified
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+
+    /** Email whose unverified banner was dismissed (P2, persisted). */
+    val verifyBannerDismissedFor: StateFlow<String?> =
+        settings.verifyBannerDismissedFor
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    fun dismissVerifyBanner(email: String) {
+        viewModelScope.launch {
+            settings.saveVerifyBannerDismissedFor(email)
+        }
+    }
 
     /** Virtual-world name written on received envelopes as addressee. */
     val displayName: StateFlow<String?> = settings.displayName
@@ -224,6 +236,8 @@ fun HomeScreen(
     val letters by viewModel.letters.collectAsState()
     val accountEmail by viewModel.accountEmail.collectAsState()
     val emailVerified by viewModel.emailVerified.collectAsState()
+    val verifyBannerDismissedFor by viewModel.verifyBannerDismissedFor
+        .collectAsState()
     val displayName by viewModel.displayName.collectAsState()
     val isRefreshing by viewModel.isRefreshing.collectAsState()
     val notice by viewModel.notice.collectAsState()
@@ -239,8 +253,11 @@ fun HomeScreen(
         }
     }
 
-    // Unverified users are never blocked — just a gentle tag.
-    val showVerifyBanner = accountEmail != null && !emailVerified
+    // Unverified users are never blocked — just a gentle tag, and
+    // dismissible for good (per account; verification stays on the
+    // account page).
+    val showVerifyBanner = accountEmail != null && !emailVerified &&
+        verifyBannerDismissedFor != accountEmail
     val characterById = characters.associateBy { it.id }
     var filter by remember { mutableStateOf(MailboxFilter.ALL) }
 
@@ -341,6 +358,18 @@ fun HomeScreen(
                             }
                             OutlinedButton(onClick = onVerifyClick) {
                                 Text(text = stringResource(R.string.verify_action))
+                            }
+                            IconButton(onClick = {
+                                accountEmail?.let {
+                                    viewModel.dismissVerifyBanner(it)
+                                }
+                            }) {
+                                Icon(
+                                    Icons.Filled.Close,
+                                    contentDescription = stringResource(
+                                        R.string.verify_banner_dismiss
+                                    )
+                                )
                             }
                         }
                     }

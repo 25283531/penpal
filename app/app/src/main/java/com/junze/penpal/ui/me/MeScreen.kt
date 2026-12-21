@@ -54,6 +54,7 @@ import androidx.lifecycle.viewModelScope
 import com.junze.penpal.R
 import com.junze.penpal.data.api.EntitlementDto
 import com.junze.penpal.data.api.MembershipStatusDto
+import com.junze.penpal.data.api.ProfileDto
 import com.junze.penpal.data.api.UnlocksDto
 import com.junze.penpal.data.prefs.SettingsStore
 import com.junze.penpal.data.repository.PenpalRepository
@@ -138,6 +139,10 @@ class MeViewModel(
     private val _unlocks = MutableStateFlow<UnlocksDto?>(null)
     val unlocks: StateFlow<UnlocksDto?> = _unlocks
 
+    /** Server profile incl. postmark region (P2). */
+    private val _profile = MutableStateFlow<ProfileDto?>(null)
+    val profile: StateFlow<ProfileDto?> = _profile
+
 
     private val _notice = MutableStateFlow<Notice?>(null)
     val notice: StateFlow<Notice?> = _notice
@@ -154,7 +159,7 @@ class MeViewModel(
      * the page never shows a stale name; that sync is best effort. */
     fun refresh() {
         viewModelScope.launch {
-            repository.getProfile()
+            repository.getProfile().onSuccess { _profile.value = it }
             repository.getMembershipStatus().onSuccess { _membership.value = it }
             repository.getEntitlement().onSuccess { _entitlement.value = it }
             repository.refreshPoints()
@@ -176,6 +181,21 @@ class MeViewModel(
             repository.updateDisplayName(trimmed)
                 .onSuccess { _notice.value = Notice(R.string.account_display_name_saved) }
                 .onFailure { _notice.value = it.userNotice() }
+            _busy.value = false
+        }
+    }
+
+    /** Save the postmark region (country + province/state only). */
+    fun updateRegion(country: String, state: String) {
+        viewModelScope.launch {
+            _busy.value = true
+            repository.updateRegion(
+                country.trim().uppercase().takeIf { it.isNotBlank() },
+                state.trim().takeIf { it.isNotBlank() }
+            ).onSuccess {
+                _profile.value = it
+                _notice.value = Notice(R.string.me_region_saved)
+            }.onFailure { _notice.value = it.userNotice() }
             _busy.value = false
         }
     }
@@ -219,6 +239,7 @@ fun MeScreen(
     val language by viewModel.language.collectAsState()
     val characterFontsEnabled by viewModel.characterFontsEnabled.collectAsState()
     val reduceMotion by viewModel.reduceMotion.collectAsState()
+    val profile by viewModel.profile.collectAsState()
 
     val snackbarHostState = remember { SnackbarHostState() }
     val noticeText = notice?.let { stringResource(it.resId, *it.args.toTypedArray()) }
@@ -243,6 +264,9 @@ fun MeScreen(
 
     var editingName by remember { mutableStateOf(false) }
     var nameDraft by remember { mutableStateOf("") }
+    var editingRegion by remember { mutableStateOf(false) }
+    var regionCountryDraft by remember { mutableStateOf("") }
+    var regionStateDraft by remember { mutableStateOf("") }
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -424,7 +448,10 @@ fun MeScreen(
                             Spacer(modifier = Modifier.height(8.dp))
                             val thresholds = unlocks?.thresholds?.get("points")
                                 ?.filter { it > 0 }?.sorted()?.takeIf { it.isNotEmpty() }
-                                ?: listOf(100, 300)
+                                ?: listOf(
+                                    100, 300, 400, 500, 600, 700, 800, 900,
+                                    1000, 1100, 1200, 1300, 1400, 1500, 1600
+                                )
                             val nextThreshold = thresholds.firstOrNull { it > currentPoints }
                             LinearProgressIndicator(
                                 progress = if (nextThreshold != null) {
@@ -564,6 +591,120 @@ fun MeScreen(
                             checked = reduceMotion,
                             onCheckedChange = { viewModel.setReduceMotion(it) }
                         )
+                        Divider(color = MaterialTheme.colorScheme.outlineVariant)
+                        // Postmark region (P2): country + province/
+                        // state only, stamped on sent envelopes.
+                        Column(modifier = Modifier.padding(vertical = 8.dp)) {
+                            Text(
+                                text = stringResource(R.string.me_region_title),
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            val regionText = listOfNotNull(
+                                profile?.regionState?.takeIf { it.isNotBlank() },
+                                profile?.regionCountry?.takeIf { it.isNotBlank() }
+                            ).joinToString(" · ")
+                            Text(
+                                text = if (regionText.isNotBlank()) {
+                                    stringResource(
+                                        R.string.me_region_current, regionText
+                                    )
+                                } else {
+                                    stringResource(R.string.me_region_unset)
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = stringResource(R.string.me_region_hint),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (accountEmail != null) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                if (editingRegion) {
+                                    OutlinedTextField(
+                                        value = regionCountryDraft,
+                                        onValueChange = {
+                                            regionCountryDraft =
+                                                it.filter { c -> c.isLetter() }
+                                                    .take(2).uppercase()
+                                        },
+                                        label = {
+                                            Text(
+                                                text = stringResource(
+                                                    R.string.me_region_country
+                                                )
+                                            )
+                                        },
+                                        modifier = Modifier.fillMaxWidth(),
+                                        singleLine = true
+                                    )
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    OutlinedTextField(
+                                        value = regionStateDraft,
+                                        onValueChange = {
+                                            regionStateDraft = it.take(64)
+                                        },
+                                        label = {
+                                            Text(
+                                                text = stringResource(
+                                                    R.string.me_region_state
+                                                )
+                                            )
+                                        },
+                                        modifier = Modifier.fillMaxWidth(),
+                                        singleLine = true
+                                    )
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    Row(
+                                        horizontalArrangement =
+                                            Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Button(
+                                            onClick = {
+                                                viewModel.updateRegion(
+                                                    regionCountryDraft,
+                                                    regionStateDraft
+                                                )
+                                                editingRegion = false
+                                            },
+                                            enabled = !busy
+                                        ) {
+                                            Text(
+                                                text = stringResource(
+                                                    R.string.common_save
+                                                )
+                                            )
+                                        }
+                                        OutlinedButton(
+                                            onClick = { editingRegion = false }
+                                        ) {
+                                            Text(
+                                                text = stringResource(
+                                                    R.string.common_cancel
+                                                )
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    OutlinedButton(onClick = {
+                                        regionCountryDraft =
+                                            profile?.regionCountry ?: ""
+                                        regionStateDraft =
+                                            profile?.regionState ?: ""
+                                        editingRegion = true
+                                    }) {
+                                        Text(
+                                            text = stringResource(
+                                                R.string.common_edit
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        }
                         Divider(color = MaterialTheme.colorScheme.outlineVariant)
                         val updateBusy = updateState is UpdateUiState.Checking ||
                             updateState is UpdateUiState.Downloading

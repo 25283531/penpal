@@ -43,10 +43,10 @@
     <string name="character_thread_count">Letters between you (%1$d)</string>
     <string name="character_topics">Favourite topics</string>
     <string name="character_locked">Not unlocked yet</string>
-    <string name="character_unlock_points">%1$d more points to unlock</string>
-    <string name="character_unlock_referrals">Invite %1$d more people to unlock</string>
-    <string name="character_unlock_queue">Opens after unlocking %1$d more pen pals</string>
-    <string name="character_coming_soon">Coming soon</string>
+    <string name="character_unlock_points">%1$d more points to open correspondence</string>
+    <string name="character_unlock_referrals">Invite %1$d more people to open correspondence</string>
+    <string name="character_unlock_queue">Opens at %1$d points (members may open early by choice)</string>
+    <string name="character_coming_soon">Opens with points or membership</string>
     <string name="character_age">%1$d years old</string>
     <string name="character_hobbies">Hobbies: %1$s</string>
     <string name="character_hobbies_title">Hobbies</string>
@@ -163,7 +163,7 @@
     <string name="me_points">Points</string>
     <string name="me_points_current">Current points: %1$d</string>
     <string name="me_points_loading">Loading points…</string>
-    <string name="me_points_hint">Write +1 · Finish a reply +1 · Daily sign-in +1; 100 points unlocks 1 pen pal, 300 unlocks another</string>
+    <string name="me_points_hint">Write +1 · Finish a reply +1 · Daily sign-in +1; points open pen pals tier by tier (from 100, 15 tiers cover everyone), members may open early by choice</string>
     <string name="me_unlocks">Unlock progress</string>
     <string name="me_unlocks_line">Unlocked %1$d (%2$s)</string>
     <string name="me_tag_activity">Activity</string>
@@ -262,14 +262,14 @@
          here: the page shows Play's formatted price or the
          sub_price_unavailable placeholder. -->
     <string name="sub_title">Subscription</string>
-    <string name="sub_intro">Slow letters, a little faster. Subscribe and replies arrive daily instead of every three days.</string>
+    <string name="sub_intro">Slow letters, a little faster. Subscribe and replies arrive daily instead of every three days; members may also open any pen pal early, and premium opens everyone.</string>
     <string name="sub_current_plan">Current plan</string>
     <string name="sub_plan_free">Free</string>
     <string name="sub_plan_member">Member</string>
     <string name="sub_plan_premium">Premium</string>
     <string name="sub_expires_at">Valid until %1$s</string>
-    <string name="sub_member_benefits">· Replies arrive daily, no more three-day wait</string>
-    <string name="sub_premium_benefits">· Replies arrive daily, no more three-day wait\n· Write to 5 pen pals at the same time\n· Send up to 5 letters a day</string>
+    <string name="sub_member_benefits">· Replies arrive daily, no more three-day wait\n· Open any pen pal early, by choice (yours to write to for good)\n· Still 1 pen pal at a time — opening correspondence and simultaneous pen pals are different things</string>
+    <string name="sub_premium_benefits">· Replies arrive daily, no more three-day wait\n· Every pen pal open (anyone you write to stays open)\n· Write to 5 pen pals at the same time\n· Send up to 5 letters a day</string>
     <string name="sub_period_monthly">Monthly</string>
     <string name="sub_period_yearly">Yearly</string>
     <string name="sub_price_per_month">%1$s / month</string>
@@ -293,7 +293,7 @@
     <string name="sub_register_first">Subscription benefits are tied to your email account. Please register or sign in first.</string>
     <string name="sub_manage_in_store">You already have a paid subscription. To change your plan, switch between monthly and yearly billing, or cancel, go to subscription management in your app store.</string>
     <string name="me_subscription_entry">Subscription</string>
-    <string name="me_subscription_hint">Daily replies; Premium writes to 5 pen pals at once</string>
+    <string name="me_subscription_hint">Daily replies; members open early by choice, premium opens everyone and allows 5 at once</string>
 
     <!-- Memory management (B4): per-pen-pal memories, delete, stop-all. -->
     <string name="me_memory_entry">Memory</string>
@@ -338,8 +338,6 @@
     <string name="stamp_slow">SLOW</string>
     <string name="letter_from_place">From %1$s</string>
     <string name="letter_to_place">To %1$s</string>
-    <string name="letter_photo_placeholder_title">Photo enclosed</string>
-    <string name="letter_photo_placeholder_body">Photos sent with future replies will be tucked into this letter.</string>
     <string name="letter_rules_expand">Reply pace</string>
     <string name="letter_rules_collapse">Hide reply pace</string>
     <string name="me_stamp_album">Stamp album</string>
@@ -380,4 +378,24 @@
     <string name="me_character_fonts_hint">Salutations, signatures and envelopes in each pen pal\'s own hand; letter bodies stay uniform</string>
     <string name="me_reduce_motion">Reduce motion</string>
     <string name="me_reduce_motion_hint">The posting animation becomes a short fade</string>
+    <!-- Slowfriend P2: enclosed photos / unlock paths / region -->
+    <string name="character_unlock_member">Members may open early by choice — tap below</string>
+    <string name="character_unlock_member_hint">Members open early by choice · points also open tier by tier</string>
+    <string name="character_open_now">Open correspondence early</string>
+    <string name="character_opened">Correspondence open — you can write now</string>
+    <string name="character_photo_back_at">They will enclose it with reply %1$d</string>
+    <string name="character_photo_album_empty">No photos yet. The first one arrives enclosed with the 2nd reply.</string>
+    <string name="letter_photo_enclosed">Photo enclosed with this letter</string>
+    <string name="letter_photo_tap_zoom">Tap to enlarge</string>
+    <string name="letter_photo_close">Close</string>
+    <string name="verify_banner_dismiss">Dismiss</string>
+    <string name="me_region_title">Postmark region</string>
+    <string name="me_region_hint">Country and province/state only, never your city; it is stamped on envelopes you send</string>
+    <string name="me_region_country">Country code (e.g. CN, US)</string>
+    <string name="me_region_state">Province / state (e.g. Henan, Ohio)</string>
+    <string name="me_region_saved">Postmark region saved</string>
+    <string name="me_region_current">Current: %1$s</string>
+    <string name="me_region_unset">Not set yet — system region is used</string>
+    <string name="err_member_required">Opening early needs a membership; points also open pen pals tier by tier</string>
+    <string name="err_invalid_region">Region format: two-letter country code, province/state up to 64 characters</string>
 </resources>

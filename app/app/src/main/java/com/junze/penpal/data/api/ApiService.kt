@@ -39,7 +39,13 @@ import retrofit2.http.Query
 
 // ---------- Device auth (exists in M0) ----------
 
-data class DeviceAuthRequest(val deviceId: String)
+data class DeviceAuthRequest(
+    val deviceId: String,
+    /** System-locale postmark region (country + province/state only,
+     * never a precise city). Fills server-side only while unset. */
+    val regionCountry: String? = null,
+    val regionState: String? = null
+)
 
 data class DeviceAuthResponse(
     val token: String,
@@ -150,7 +156,17 @@ data class ProfileDto(
     val email: String? = null,
     val displayName: String? = null,
     val emailVerified: Boolean? = null,
-    val plan: String? = null
+    val plan: String? = null,
+    /** Postmark region: country (ISO alpha-2) + province/state. */
+    val regionCountry: String? = null,
+    val regionState: String? = null,
+    val regionSource: String? = null
+)
+
+/** PATCH /auth/region body (nulls clear the region). */
+data class UpdateRegionRequest(
+    val regionCountry: String? = null,
+    val regionState: String? = null
 )
 
 data class UpdateDisplayNameRequest(val displayName: String)
@@ -212,8 +228,30 @@ data class CharacterPhotoDto(
     val photoUrl: String? = null,
     val isPlaceholder: Boolean? = null,
     val label: String? = null,
-    /** Which slot this is, e.g. "主生活照" / "工作场景" / "日常场景". */
-    val scene: String? = null
+    /** Which slot this is, e.g. "主生活照" / "工作场景" / "日常场景".
+     * Null while the layer is unopened (the back of the print). */
+    val scene: String? = null,
+    /** P2 layer identity: "US01:life1" etc. */
+    val photoId: String? = null,
+    /** "life1" (2nd reply) / "life2" (5th) / "life3" work (9th) /
+     * "candidN" future stock. */
+    val layer: String? = null,
+    val requiredReplies: Int? = null,
+    /** Per-user visibility from the backend: true once this photo
+     * has travelled with a reply to this user (or is grandfathered
+     * by reply count). Null on an old backend. */
+    val opened: Boolean? = null,
+    val caption: String? = null,
+    val captionEn: String? = null
+)
+
+/** How a locked pen pal opens (backend open_paths). */
+data class OpenPathsDto(
+    val pointsThreshold: Int? = null,
+    val pointsRemaining: Int? = null,
+    val queuePosition: Int? = null,
+    val memberChoice: Boolean? = null,
+    val premiumAllOpen: Boolean? = null
 )
 
 data class CharacterDto(
@@ -244,12 +282,25 @@ data class CharacterDto(
     /** 交友宣言 (backend: motto). */
     val motto: String? = null,
     val city: String? = null,
-    /** 3 张生活照；photo_url 为 null / is_placeholder 时是占位 (backend: photos). */
+    /** Life-photo layers with per-user visibility (backend: photos).
+     * Unopened layers have photoUrl null — show the print's back. */
     val photos: List<CharacterPhotoDto>? = null,
-    /** 2 张随拍，后端已备好字段，供以后回信附图用；App 暂不展示 (backend: candid_photos). */
+    /** Candid stock layers, once stocked (backend: candid_photos). */
     val candidPhotos: List<CharacterPhotoDto>? = null,
-    /** True when this device may write to the character; locked ones are hidden. */
-    val unlocked: Boolean = true
+    /** P2: every photo layer (life + candid) with opened state. */
+    val photoLayers: List<CharacterPhotoDto>? = null,
+    /** Replies received from this character (album state). */
+    val replyCount: Int? = null,
+    /** True when this device may write to the character. */
+    val unlocked: Boolean = true,
+    /** "open" / "locked" (backend unlock_state). */
+    val unlockState: String? = null,
+    /** default / points_or_referral / member_choice / premium /
+     * communicated (never re-locks). */
+    val unlockSource: String? = null,
+    /** Member may open this pen pal right now, by choice. */
+    val canOpenNow: Boolean? = null,
+    val openPaths: OpenPathsDto? = null
 )
 
 // ---------- Letters (exists in M0) ----------
@@ -288,7 +339,15 @@ data class LetterDto(
     val deliveryStageText: String? = null,
     /** Present only on the send response for a crisis letter: hotlines
      * to show immediately in a dialog. Never persisted locally. */
-    val crisisResources: List<CrisisResourceDto>? = null
+    val crisisResources: List<CrisisResourceDto>? = null,
+    /** P2: photo enclosed with this reply (null = none travelled). */
+    val enclosedPhoto: CharacterPhotoDto? = null,
+    /** Postmark place snapshots from send time (user side is
+     * country + province/state only). */
+    val senderPlace: String? = null,
+    val senderCountry: String? = null,
+    val recipientPlace: String? = null,
+    val recipientCountry: String? = null
 )
 
 data class SendLetterRequest(
@@ -314,7 +373,12 @@ data class ReadLetterResponse(
     val expectedReplyAt: String? = null,
     val deliveryStage: String? = null,
     val deliveryStageText: String? = null,
-    val pointsAwarded: Int? = null
+    val pointsAwarded: Int? = null,
+    val enclosedPhoto: CharacterPhotoDto? = null,
+    val senderPlace: String? = null,
+    val senderCountry: String? = null,
+    val recipientPlace: String? = null,
+    val recipientCountry: String? = null
 )
 
 /** GET /api/v1/letters/unread-count returns {"unread_count": N}. */
@@ -356,13 +420,18 @@ data class ProcessDueResponse(
 // ---------- Membership / points / unlocks (exist in M0) ----------
 
 data class MembershipStatusDto(
-    /** "free" | "member" | "premium" (phase 1: everyone free). */
+    /** "free" | "member" | "premium". */
     val plan: String,
     val phase1Free: Boolean? = null,
     val paywalled: Boolean? = null,
+    /** Simultaneous relationships — distinct from opening pen pals. */
     val maxActiveCharacters: Int? = null,
     val dailySendCap: Int? = null,
     val replyIntervalDays: Int? = null,
+    /** Member: open any locked pen pal early, by choice. */
+    val canChooseOpen: Boolean? = null,
+    /** Premium: every pen pal open. */
+    val allCharactersOpen: Boolean? = null,
     val priceMemberCny: Double? = null,
     val pricePremiumCny: Double? = null
 )
@@ -388,7 +457,13 @@ data class UnlocksDto(
     val referralUnlocks: Int? = null,
     val entitledCharacterIds: List<String>? = null,
     val unlockedCharacterIds: List<String>? = null,
-    val thresholds: Map<String, List<Int>>? = null
+    val communicatedCharacterIds: List<String>? = null,
+    val thresholds: Map<String, List<Int>>? = null,
+    /** P2 membership unlock benefits (distinct from active slots). */
+    val plan: String? = null,
+    val canChooseOpen: Boolean? = null,
+    val allCharactersOpen: Boolean? = null,
+    val maxActiveCharacters: Int? = null
 )
 
 // ---------- Google Play Billing (subscription) ----------
@@ -429,7 +504,11 @@ data class EntitlementDto(
     val expiresAt: String? = null,
     val autoRenew: Boolean? = null,
     /** Verify response only: Play acknowledgement done server-side. */
-    val acknowledged: Boolean? = null
+    val acknowledged: Boolean? = null,
+    /** P2 unlock benefits, distinct from maxActiveCharacters. */
+    val canChooseOpen: Boolean? = null,
+    val allCharactersOpen: Boolean? = null,
+    val maxActiveCharacters: Int? = null
 ) {
     /** True only when the backend says a paid plan is in force. */
     val isPaid: Boolean
@@ -558,6 +637,13 @@ interface ApiService {
         @Body request: UpdateDisplayNameRequest
     ): ProfileDto
 
+    /** Set the account postmark region (country + province/state). */
+    @PATCH("auth/region")
+    suspend fun updateRegion(
+        @Header("Authorization") token: String,
+        @Body request: UpdateRegionRequest
+    ): ProfileDto
+
     @POST("auth/change-password")
     suspend fun changePassword(
         @Header("Authorization") token: String,
@@ -640,6 +726,15 @@ interface ApiService {
 
     @GET("unlocks")
     suspend fun getUnlocks(@Header("Authorization") token: String): UnlocksDto
+
+    /** Member early-open by choice: opens one locked pen pal now,
+     * permanently. Free accounts get 403
+     * member_required_for_early_open. Returns the character. */
+    @POST("unlocks/{character_id}/open")
+    suspend fun openCharacter(
+        @Header("Authorization") token: String,
+        @Path("character_id") characterId: String
+    ): CharacterDto
 
     // ---- Google Play Billing ----
 

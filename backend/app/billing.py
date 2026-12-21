@@ -97,6 +97,7 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
 
 from . import database
+from .membership import tier_for
 from .auth import get_current_device
 from .errors import ApiError
 
@@ -159,10 +160,17 @@ def _entitlement_from_rows(
             key=lambda s: (_TIER_RANK[s["tier"]],
                            _parse_dt(s["expires_at"]) or now),
         )
+        tier = tier_for(best["tier"])
         return {
             "tier": best["tier"],
             "plan": best["tier"],
             "entitled": True,
+            # P2 unlock benefits, distinct from max_active_characters
+            # (simultaneous relationships): member may open any pen
+            # pal early by choice; premium has everyone open.
+            "can_choose_open": tier["can_choose_open"],
+            "all_characters_open": tier["all_characters_open"],
+            "max_active_characters": tier["max_active_characters"],
             "status": best["status"],
             "product_id": best["product_id"],
             "platform": best["platform"],
@@ -174,6 +182,9 @@ def _entitlement_from_rows(
         "tier": "free",
         "plan": "free",
         "entitled": False,
+        "can_choose_open": False,
+        "all_characters_open": False,
+        "max_active_characters": tier_for("free")["max_active_characters"],
         "status": latest["status"] if latest else "none",
         "product_id": latest["product_id"] if latest else None,
         "platform": latest["platform"] if latest else None,

@@ -59,9 +59,10 @@ import kotlin.math.abs
  *
  * Honesty rules baked in here:
  * - The character's place comes from the backend `city` field as-is.
- * - The user's place is country-only, from the system region
- *   (Locale country). There is no backend province/city field yet,
- *   so we never invent one: no country -> blank postmark arc.
+ * - The user's place is country + province/state from the backend
+ *   postmark snapshot on the letter (P2), falling back to the system
+ *   region country for older letters. A precise city is never
+ *   invented: no region -> blank postmark arc.
  * - In-transit progress is the backend delivery stage, mapped to a
  *   fixed dot position; the client invents no finer progress.
  * - Expected arrival shows a DATE only, never a countdown.
@@ -398,7 +399,13 @@ fun EnvelopeCard(
     val inTransit = isInTransit(letter)
     val unread = received && (letter.userReadAt ?: letter.readAt).isNullOrBlank()
     val city = characterCity?.takeIf { it.isNotBlank() }.orEmpty()
-    val userRegion = currentUserRegionLabel()
+    // P2 postmark snapshots: sender/recipient places as stamped at
+    // send time; older letters fall back to city / system region.
+    val senderPlace = letter.senderPlace?.takeIf { it.isNotBlank() }
+        ?: if (received) city else currentUserRegionLabel()
+    val recipientPlace = letter.recipientPlace?.takeIf { it.isNotBlank() }
+        ?: if (received) currentUserRegionLabel() else city
+    val userRegion = if (received) recipientPlace else senderPlace
     val countryCode = countryCodeForCharacterId(letter.characterId)
     val addressee = if (received) {
         userDisplayName?.takeIf { it.isNotBlank() } ?: stringResource(R.string.envelope_me)
@@ -497,9 +504,10 @@ fun EnvelopeCard(
                         Stamp(characterId = letter.characterId)
                         // Sending postmark strikes across the stamp.
                         Postmark(
-                            place = if (received) city else userRegion,
+                            place = senderPlace,
                             dateRaw = letter.createdAt,
-                            bottom = if (received) countryCode else "",
+                            bottom = letter.senderCountry
+                                ?: if (received) countryCode else "",
                             color = MaterialTheme.colorScheme.primary,
                             tilt = postmarkTilt(letter.id),
                             diameter = 62.dp,
@@ -542,8 +550,8 @@ fun EnvelopeCard(
                             Spacer(modifier = Modifier.height(6.dp))
                         }
                         InTransitRoute(
-                            fromLabel = userRegion,
-                            toLabel = city,
+                            fromLabel = senderPlace,
+                            toLabel = recipientPlace.ifBlank { city },
                             stage = letter.deliveryStage
                         )
                         Spacer(modifier = Modifier.height(6.dp))
@@ -559,14 +567,14 @@ fun EnvelopeCard(
                 val receivingBottom: String
                 when {
                     received -> {
-                        receivingPlace = userRegion
+                        receivingPlace = recipientPlace
                         receivingDate = letter.createdAt
-                        receivingBottom = ""
+                        receivingBottom = letter.recipientCountry ?: ""
                     }
                     !letter.characterReadAt.isNullOrBlank() -> {
-                        receivingPlace = city
+                        receivingPlace = recipientPlace.ifBlank { city }
                         receivingDate = letter.characterReadAt
-                        receivingBottom = countryCode
+                        receivingBottom = letter.recipientCountry ?: countryCode
                     }
                     else -> {
                         receivingPlace = null

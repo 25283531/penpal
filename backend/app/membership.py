@@ -11,6 +11,16 @@ Tiers:
   member   1 active character, 1 letter/day, reply daily
   premium  5 active characters, 5 letters/day, reply daily
 
+Unlock benefits (P2, distinct from the simultaneous-active limit):
+  free     pen pals open by points / referrals, in queue order
+  member   may additionally open any locked pen pal early, by choice
+           (can_choose_open) — the grant is permanent
+  premium  every pen pal is open (all_characters_open) while premium;
+           anyone actually written to stays open forever after
+Opening a pen pal (communication right) is NOT the same as the
+max_active_characters slot limit (how many relationships run at
+once); the API carries both so the subscription page can say so.
+
 Reply schedule (slow letters — a reply is never instant): each
 character's FIRST letter replies about 1 hour after sending;
 afterwards free every 3 days, member/premium daily. The due moment
@@ -33,16 +43,22 @@ TIERS: dict[str, dict] = {
         "max_active_characters": 1,
         "daily_send_cap": 1,
         "reply_interval_days": 3,
+        "can_choose_open": False,
+        "all_characters_open": False,
     },
     "member": {
         "max_active_characters": 1,
         "daily_send_cap": 1,
         "reply_interval_days": 1,
+        "can_choose_open": True,
+        "all_characters_open": False,
     },
     "premium": {
         "max_active_characters": 5,
         "daily_send_cap": 5,
         "reply_interval_days": 1,
+        "can_choose_open": True,
+        "all_characters_open": True,
     },
 }
 

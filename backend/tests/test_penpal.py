@@ -176,7 +176,9 @@ def test_characters_seed_21_intl_default_six_locked_rest():
     assert us01["photo_url"] == "/static/photos/US01/avatar.jpg"
     assert us01["photo_status"] == "ready"
     assert len(us01["photos"]) == 3
-    assert all(p["photo_url"] for p in us01["photos"])
+    # P2: life layers start unopened (URL withheld) for a fresh user.
+    assert all(p["photo_url"] is None and p["opened"] is False
+               for p in us01["photos"])
     assert all(p["is_placeholder"] is False for p in us01["photos"])
     assert all(p["label"] == "AI 生成 · 虚拟人物" for p in us01["photos"])
     # Default pool is exactly the 6 default-unlocked characters.
@@ -496,7 +498,12 @@ def test_unlocks_entitlement_counts():
     assert entitled == ["US02"]
     assert "US02" in database.unlocked_character_ids(device_id)
     r = client.get("/api/v1/unlocks", headers=_auth(_new_device("unlock-device-002")))
-    assert r.json()["thresholds"] == {"points": [100, 300], "referrals": [1, 10, 30, 40, 50]}
+    # P2: 15 points tiers cover every locked pen pal.
+    assert r.json()["thresholds"] == {
+        "points": list(database.POINTS_UNLOCK_THRESHOLDS),
+        "referrals": [1, 10, 30, 40, 50],
+    }
+    assert len(database.POINTS_UNLOCK_THRESHOLDS) == 15
 
 
 # ---------- ending / reconnect / retention ----------

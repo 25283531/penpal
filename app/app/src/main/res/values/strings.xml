@@ -43,10 +43,10 @@
     <string name="character_thread_count">往来信件（%1$d）</string>
     <string name="character_topics">常聊的话题</string>
     <string name="character_locked">尚未解锁</string>
-    <string name="character_unlock_points">再得 %1$d 分可解锁</string>
-    <string name="character_unlock_referrals">再邀请 %1$d 人可解锁</string>
-    <string name="character_unlock_queue">再解锁 %1$d 位笔友后开放</string>
-    <string name="character_coming_soon">即将开放</string>
+    <string name="character_unlock_points">再得 %1$d 分可开放通信</string>
+    <string name="character_unlock_referrals">再邀请 %1$d 人可开放通信</string>
+    <string name="character_unlock_queue">积分到 %1$d 分可开放（会员可任选提前开放）</string>
+    <string name="character_coming_soon">积分或会员可开放通信</string>
     <string name="character_age">%1$d 岁</string>
     <string name="character_hobbies">爱好：%1$s</string>
     <string name="character_hobbies_title">兴趣爱好</string>
@@ -163,7 +163,7 @@
     <string name="me_points">积分</string>
     <string name="me_points_current">当前积分：%1$d</string>
     <string name="me_points_loading">积分加载中…</string>
-    <string name="me_points_hint">写信 +1 · 读完回信 +1 · 每日登录 +1；100 分解锁 1 位笔友，300 分再解锁 1 位</string>
+    <string name="me_points_hint">写信 +1 · 读完回信 +1 · 每日登录 +1；积分逐档开放笔友（100 分起，共 15 档覆盖全部），会员可任选提前开放</string>
     <string name="me_unlocks">解锁进度</string>
     <string name="me_unlocks_line">已解锁 %1$d 位（%2$s）</string>
     <string name="me_tag_activity">活动</string>
@@ -265,14 +265,14 @@
          here: the page shows Play's formatted price or the
          sub_price_unavailable placeholder. -->
     <string name="sub_title">订阅会员</string>
-    <string name="sub_intro">慢信也可以快一点到。订阅后回信每天到达，不再等三天。</string>
+    <string name="sub_intro">慢信也可以快一点到。订阅后回信每天到达，不再等三天；会员还能任选笔友提前开放通信，高级会员全部开放。</string>
     <string name="sub_current_plan">当前档位</string>
     <string name="sub_plan_free">免费版</string>
     <string name="sub_plan_member">会员</string>
     <string name="sub_plan_premium">高级会员</string>
     <string name="sub_expires_at">有效期至 %1$s</string>
-    <string name="sub_member_benefits">· 回信每天到达，不再等三天</string>
-    <string name="sub_premium_benefits">· 回信每天到达，不再等三天\n· 可同时与 5 位笔友交往\n· 每天可寄出 5 封信</string>
+    <string name="sub_member_benefits">· 回信每天到达，不再等三天\n· 任选笔友提前开放通信（开放后永久可写）\n· 同时交往仍为 1 位——开放通信与同时交往人数是两件事</string>
+    <string name="sub_premium_benefits">· 回信每天到达，不再等三天\n· 全部笔友开放通信（写过的永久可写）\n· 可同时与 5 位笔友交往\n· 每天可寄出 5 封信</string>
     <string name="sub_period_monthly">月付</string>
     <string name="sub_period_yearly">年付</string>
     <string name="sub_price_per_month">%1$s / 月</string>
@@ -296,7 +296,7 @@
     <string name="sub_register_first">订阅权益绑定邮箱账号，请先注册或登录</string>
     <string name="sub_manage_in_store">您已有付费订阅。如需更换档位、切换月付/年付或取消订阅，请前往应用商店的订阅管理中操作。</string>
     <string name="me_subscription_entry">订阅会员</string>
-    <string name="me_subscription_hint">回信每天到达；高级会员可同时与 5 位笔友交往</string>
+    <string name="me_subscription_hint">回信每天到达；会员任选提前开放，高级会员全部开放并可同时交往 5 位</string>
 
     <!-- Memory management (B4): per-pen-pal memories, delete, stop-all. -->
     <string name="me_memory_entry">记忆管理</string>
@@ -341,8 +341,6 @@
     <string name="stamp_slow">SLOW</string>
     <string name="letter_from_place">寄自 %1$s</string>
     <string name="letter_to_place">寄往 %1$s</string>
-    <string name="letter_photo_placeholder_title">随信相片</string>
-    <string name="letter_photo_placeholder_body">以后随回信寄来的相片，会夹在这张信纸里。</string>
     <string name="letter_rules_expand">回信节奏</string>
     <string name="letter_rules_collapse">收起回信节奏</string>
     <string name="me_stamp_album">邮票册</string>
@@ -383,4 +381,24 @@
     <string name="me_character_fonts_hint">称呼、落款和信封用每位笔友自己的字迹；正文始终统一</string>
     <string name="me_reduce_motion">减动效</string>
     <string name="me_reduce_motion_hint">发信动画改为短暂淡入淡出</string>
+    <!-- Slowfriend P2: enclosed photos / unlock paths / region -->
+    <string name="character_unlock_member">会员可任选提前开放，点下方按钮即可</string>
+    <string name="character_unlock_member_hint">会员任选提前开放 · 积分也可逐档开放</string>
+    <string name="character_open_now">提前开放通信</string>
+    <string name="character_opened">已开放通信，可以写信了</string>
+    <string name="character_photo_back_at">第 %1$d 封回信时，TA 会随信寄来</string>
+    <string name="character_photo_album_empty">还没有收到相片。通信到第 2 封回信时，第一张会随信寄来。</string>
+    <string name="letter_photo_enclosed">随信寄来的相片</string>
+    <string name="letter_photo_tap_zoom">点按放大</string>
+    <string name="letter_photo_close">关闭</string>
+    <string name="verify_banner_dismiss">关闭提示</string>
+    <string name="me_region_title">邮戳地区</string>
+    <string name="me_region_hint">只填国家与省/州，不精确到城市；会盖在你寄出的信封邮戳上</string>
+    <string name="me_region_country">国家代码（如 CN、US）</string>
+    <string name="me_region_state">省 / 州（如 河南、Ohio）</string>
+    <string name="me_region_saved">邮戳地区已保存</string>
+    <string name="me_region_current">当前：%1$s</string>
+    <string name="me_region_unset">尚未设置，暂用系统地区</string>
+    <string name="err_member_required">提前开放通信需要会员；积分逐档也能开放</string>
+    <string name="err_invalid_region">地区格式不对：国家填两位代码，省/州不超过 64 字</string>
 </resources>

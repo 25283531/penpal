@@ -40,6 +40,126 @@ PHOTO_FILES = ("avatar.jpg", "life1.jpg", "life2.jpg", "life3.jpg",
 
 PHOTO_SCENES = ("主生活照", "工作场景", "日常场景")
 
+# P2 photo layers (plan §8.2, user-approved): the avatar is public;
+# life photos travel WITH replies — life1 with the 2nd reply, life2
+# with the 5th, the work photo (life3) with the 9th. Ari has no life
+# photos: its two abstract images travel the same way (2nd / 5th).
+# Captions are handwritten-style notes printed under the print; they
+# describe the slot, never a fabricated moment.
+PHOTO_LAYER_DEFS = (
+    {"layer": "life1", "filename": "life1.jpg", "scene": "主生活照",
+     "required_replies": 2,
+     "caption": "随这封信寄给你——这是平日里的我。",
+     "caption_en": "Tucked in with this letter — this is me on an ordinary day."},
+    {"layer": "life2", "filename": "life2.jpg", "scene": "日常场景",
+     "required_replies": 5,
+     "caption": "这一张是日常的样子，也寄给你看看。",
+     "caption_en": "This one is everyday life, as it usually looks."},
+    {"layer": "life3", "filename": "life3.jpg", "scene": "工作场景",
+     "required_replies": 9,
+     "caption": "再熟一些了——这是工作时的我。",
+     "caption_en": "Now that we know each other better — this is me at work."},
+)
+
+# Future candid inventory (plan §8.2): when candid photos are stocked
+# (characters.candid_photos entries with a photo_url), they travel
+# after the three life layers, one every few replies. No new images
+# are generated in P2; this is the stock interface only.
+CANDID_FIRST_REQUIRED_REPLIES = 13
+CANDID_REPLY_STEP = 4
+
+
+def enclosed_photo_catalog(c: dict) -> list[dict]:
+    """Every photo that may travel with a reply, in sending order.
+
+    Each entry: photo_id ("US01:life1"), layer, filename, photo_url
+    (unsigned path — signing happens at the API boundary), scene,
+    caption / caption_en, label, required_replies. Ari stops at
+    life2 (abstract images, no work photo). Candid stock, when it
+    exists, follows the life layers.
+    """
+    cid = c["id"]
+    label = "AI 数字知己" if cid == "AI01" else "AI 生成 · 虚拟人物"
+    out: list[dict] = []
+    for d in PHOTO_LAYER_DEFS:
+        if cid == "AI01" and d["layer"] == "life3":
+            continue
+        caption = d["caption"]
+        caption_en = d["caption_en"]
+        scene = d["scene"]
+        if cid == "AI01":
+            scene = "抽象图"
+            caption = "随这封信寄给你的一张抽象图——这就是我的样子。"
+            caption_en = ("An abstract image tucked in with this letter — "
+                          "this is what I look like.")
+        out.append({
+            "photo_id": f"{cid}:{d['layer']}",
+            "layer": d["layer"],
+            "filename": d["filename"],
+            "photo_url": f"/static/photos/{cid}/{d['filename']}",
+            "scene": scene,
+            "caption": caption,
+            "caption_en": caption_en,
+            "label": label,
+            "required_replies": d["required_replies"],
+        })
+    candid = c.get("candid_photos")
+    if isinstance(candid, list):
+        stocked = [e for e in candid
+                   if isinstance(e, dict) and (e.get("photo_url") or e.get("url"))]
+        for i, e in enumerate(stocked):
+            url = e.get("photo_url") or e.get("url")
+            filename = str(url).rstrip("/").rsplit("/", 1)[-1]
+            out.append({
+                "photo_id": e.get("photo_id") or f"{cid}:candid{i + 1}",
+                "layer": f"candid{i + 1}",
+                "filename": filename,
+                "photo_url": url,
+                "scene": e.get("scene") or "随拍",
+                "caption": e.get("caption") or "随这封信寄给你的一张随拍。",
+                "caption_en": e.get("caption_en")
+                or "A candid snapshot tucked in with this letter.",
+                "label": e.get("label") or label,
+                "required_replies": CANDID_FIRST_REQUIRED_REPLIES
+                + i * CANDID_REPLY_STEP,
+            })
+    return out
+
+
+def photo_layer_states(c: dict, opened_photo_ids=None,
+                       reply_count: int = 0, sign_url=None) -> list[dict]:
+    """Per-user visibility of each photo layer (P2 §10.3 item 2).
+
+    A layer is open when its photo was actually enclosed with a
+    reply to this user (opened_photo_ids) OR the reply count has
+    reached its threshold — the second arm grandfathers users whose
+    correspondence predates enclosed photos, so nobody loses a photo
+    they could already see. Unopened layers carry NO photo_url and
+    no scene/caption: the client shows the back of the print.
+    Opened URLs pass through sign_url when given (signed, expiring).
+    """
+    opened = set(opened_photo_ids or [])
+    states = []
+    for entry in enclosed_photo_catalog(c):
+        is_open = (entry["photo_id"] in opened
+                   or reply_count >= entry["required_replies"])
+        url = entry["photo_url"] if is_open else None
+        if url and sign_url is not None:
+            url = sign_url(url)
+        states.append({
+            "photo_id": entry["photo_id"],
+            "layer": entry["layer"],
+            "required_replies": entry["required_replies"],
+            "opened": is_open,
+            "photo_url": url,
+            "is_placeholder": False,
+            "label": entry["label"],
+            "scene": entry["scene"] if is_open else None,
+            "caption": entry["caption"] if is_open else None,
+            "caption_en": entry["caption_en"] if is_open else None,
+        })
+    return states
+
 
 def placeholder_photos() -> list[dict]:
     """Three life-photo slots. No real photo exists yet: photo_url stays
@@ -932,20 +1052,28 @@ BY_ID: dict[str, dict] = {c["id"]: c for c in CHARACTERS}
 UNLOCK_ORDER = ["US02", "US03", "US04", "US05", "US06", "UK02", "UK03", "CA02", "CA03", "AU02", "AU03", "SG02", "TW01", "TW02", "HK01"]
 
 
-def public_character(c: dict, lang: str | None = None) -> dict:
+def public_character(c: dict, lang: str | None = None,
+                     opened_photo_ids=None, reply_count: int = 0,
+                     sign_url=None) -> dict:
     """What the app may show for a character. No internal fields.
 
-    `age` may be None (AI01 Ari). Photos are final (ready) with
-    /static/photos/<id>/... URLs; every photo is labelled AI.
+    `age` may be None (AI01 Ari). The avatar is public; life photos
+    are layered per user (P2): `photos` / `photo_layers` carry a URL
+    only for layers this user has opened (enclosed with a reply, or
+    grandfathered by reply count — see photo_layer_states). Unopened
+    layers have photo_url None; the client shows the back of the
+    print. Every photo is labelled AI.
 
     Bilingual: the *_en seed fields are always included (dual-field),
     and lang="en" additionally swaps the primary occupation / city /
     personality / hobbies / writing_style to English so an English UI
     never shows Chinese profile text. Chinese stays the default."""
-    photos = c.get("photos") or placeholder_photos()
-    candid = c.get("candid_photos")
-    if not isinstance(candid, list):
-        candid = []
+    layers = photo_layer_states(c, opened_photo_ids, reply_count,
+                                sign_url=sign_url)
+    # `photos` keeps its old shape (the life slots) but now reflects
+    # per-user visibility; candid stock is the tail of the layers.
+    photos = [l for l in layers if not l["layer"].startswith("candid")]
+    candid = [l for l in layers if l["layer"].startswith("candid")]
     seed_en = EN_FIELDS.get(c["id"], {})
     en = {k: c.get(k) or seed_en.get(k) for k in
           ("occupation_en", "city_en", "personality_en", "hobbies_en",
@@ -976,4 +1104,8 @@ def public_character(c: dict, lang: str | None = None) -> dict:
         "photo_status": c.get("photo_status") or "pending",
         "photos": photos,
         "candid_photos": candid,
+        # P2: per-user photo layers + how many replies this user has
+        # received from the character (drives the album backs).
+        "photo_layers": layers,
+        "reply_count": reply_count,
     }

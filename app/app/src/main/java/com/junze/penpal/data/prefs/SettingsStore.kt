@@ -94,6 +94,23 @@ class SettingsStore(context: Context) {
         store.edit { it[KEY_REDUCE_MOTION] = enabled }
     }
 
+    /** Email whose unverified banner the user dismissed (P2). Keyed
+     * by email so a different account sees its own banner again;
+     * verification itself stays reachable from the account page. */
+    val verifyBannerDismissedFor: Flow<String?> = store.data.map { prefs ->
+        prefs[KEY_VERIFY_BANNER_DISMISSED_FOR]
+    }
+
+    suspend fun saveVerifyBannerDismissedFor(email: String?) {
+        store.edit { prefs ->
+            if (email == null) {
+                prefs.remove(KEY_VERIFY_BANNER_DISMISSED_FOR)
+            } else {
+                prefs[KEY_VERIFY_BANNER_DISMISSED_FOR] = email
+            }
+        }
+    }
+
     /**
      * Unsent letter draft for one character (P1 §5.1), so leaving
      * the write page by accident never loses a letter. Stored
@@ -217,5 +234,7 @@ class SettingsStore(context: Context) {
             stringPreferencesKey("last_auto_update_check_date")
         private val KEY_CHARACTER_FONTS = booleanPreferencesKey("character_fonts_enabled")
         private val KEY_REDUCE_MOTION = booleanPreferencesKey("reduce_motion")
+        private val KEY_VERIFY_BANNER_DISMISSED_FOR =
+            stringPreferencesKey("verify_banner_dismissed_for")
     }
 }

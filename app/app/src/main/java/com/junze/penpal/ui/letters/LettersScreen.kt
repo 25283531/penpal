@@ -47,6 +47,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -70,6 +71,7 @@ import com.junze.penpal.data.api.CharacterDto
 import com.junze.penpal.data.api.CharacterPhotoDto
 import com.junze.penpal.data.api.CrisisResourceDto
 import com.junze.penpal.data.api.LetterDto
+import com.junze.penpal.data.api.OpenPathsDto
 import com.junze.penpal.data.api.UnlocksDto
 import com.junze.penpal.data.prefs.SettingsStore
 import com.junze.penpal.data.repository.MAX_LETTER_CHARS
@@ -161,7 +163,7 @@ class CharactersViewModel(
      * Unlock progress from GET /unlocks (points / referral count /
      * thresholds / entitled ids). Best-effort: a failed fetch leaves
      * the last good value (null = never loaded), and locked cards
-     * then fall back to the static "coming soon" copy instead of
+     * then fall back to the static points/membership copy instead of
      * inventing progress. Fetched on every refresh so the list's
      * unlock copy tracks the real balance.
      */
@@ -194,6 +196,20 @@ class CharactersViewModel(
 
     fun thread(characterId: String) = repository.lettersForCharacter(characterId)
 
+    /** Member early-open by choice (P2). On success the cached row is
+     * replaced and unlocks refresh; the caller reloads the detail. */
+    fun openCharacter(characterId: String, onOpened: () -> Unit = {}) {
+        viewModelScope.launch {
+            repository.openCharacter(characterId)
+                .onSuccess {
+                    _notice.value = Notice(R.string.character_opened)
+                    repository.getUnlocks().onSuccess { _unlocks.value = it }
+                    onOpened()
+                }
+                .onFailure { _notice.value = it.userNotice() }
+        }
+    }
+
     suspend fun loadCharacter(characterId: String): CharacterDto? {
         refresh()
         return repository.getCharacter(characterId)
@@ -219,75 +235,103 @@ class CharactersViewModel(
 /**
  * Unlock order for locked characters, matching the backend
  * (backend/app/characters.py UNLOCK_ORDER, database.evaluate_unlocks).
- * Entitlement = points unlocks (100 -> 1, 300 -> another 1) +
- * referral unlocks (1 / 10 / 30 / 40 / 50 referrals -> 1..5), so at
- * most 7 characters can ever be earned: US02–UK03 (the first 7
- * below). CA02–HK01 have no unlock path yet and are always "coming
- * soon" — never invent one. The other 6 (US01, UK01, CA01, AU01,
- * SG01, AI01) are unlocked by default and never appear here.
+ * P2: points tiers cover ALL 15 (100 / 300 / 400 … 1600), referrals
+ * accelerate the same queue, members may open any pen pal early by
+ * choice and premium has everyone open. Nobody is "coming soon"
+ * with no path any more. The other 6 (US01, UK01, CA01, AU01, SG01,
+ * AI01) are unlocked by default and never appear here.
  */
 val UNLOCK_ORDER = listOf(
     "US02", "US03", "US04", "US05", "US06", "UK02", "UK03", "CA02",
     "CA03", "AU02", "AU03", "SG02", "TW01", "TW02", "HK01"
 )
 
-/** How many locked characters an unlock path can ever grant (2 points + 5 referral). */
-const val MAX_EARNABLE_UNLOCKS = 7
+/** Every locked pen pal is reachable: 15 points tiers cover the queue. */
+const val MAX_EARNABLE_UNLOCKS = 15
 
-/** Fallback thresholds when GET /unlocks omits them (the server's own defaults). */
-val DEFAULT_POINTS_THRESHOLDS = listOf(100, 300)
+/** Fallback thresholds when GET /unlocks omits them (the server's own). */
+val DEFAULT_POINTS_THRESHOLDS = listOf(
+    100, 300, 400, 500, 600, 700, 800, 900,
+    1000, 1100, 1200, 1300, 1400, 1500, 1600
+)
 val DEFAULT_REFERRAL_MILESTONES = listOf(1, 10, 30, 40, 50)
 
-enum class UnlockHintKind { POINTS, REFERRALS, QUEUE, COMING_SOON }
+enum class UnlockHintKind { POINTS, REFERRALS, QUEUE, MEMBER, COMING_SOON }
 
 /**
  * What a locked card / detail page tells the user. [remaining] is the
- * points / people still needed (POINTS / REFERRALS) or the pen pals
- * still ahead in the queue (QUEUE); unused for COMING_SOON.
+ * points / people still needed (POINTS / REFERRALS) or the points
+ * threshold at which this pen pal opens (QUEUE); unused for MEMBER /
+ * COMING_SOON.
  */
 data class UnlockHint(val kind: UnlockHintKind, val remaining: Int = 0)
 
 /**
- * The unlock copy for one locked character, from GET /unlocks data.
- * - Next in line (US02–UK03, first not yet entitled): progress on the
- *   nearer of the two paths that would grant the next unlock — the
- *   smaller remaining count wins, ties go to points.
- * - Further back in the queue: how many pen pals are still ahead.
- * - CA02–HK01, or no unlocks data at all: static "coming soon".
- * Never called for unlocked characters; an id outside the unlock
- * order also falls back to "coming soon".
+ * The unlock copy for one locked character, from backend fields.
+ * - Member (canOpenNow): may open right now, by choice.
+ * - Next in line: progress on the nearer of points / referrals.
+ * - Further back: the points threshold that opens this pen pal
+ *   (backend open_paths wins when present).
+ * - No data at all: the static points-or-membership line — progress
+ *   is never invented.
  */
-fun unlockHintFor(characterId: String, unlocks: UnlocksDto?): UnlockHint {
+fun unlockHintFor(
+    characterId: String,
+    unlocks: UnlocksDto?,
+    canOpenNow: Boolean = false,
+    openPaths: OpenPathsDto? = null
+): UnlockHint {
+    if (canOpenNow || unlocks?.canChooseOpen == true) {
+        return UnlockHint(UnlockHintKind.MEMBER)
+    }
     val index = UNLOCK_ORDER.indexOf(characterId)
-    if (index < 0 || index >= MAX_EARNABLE_UNLOCKS) return UnlockHint(UnlockHintKind.COMING_SOON)
-    if (unlocks == null) return UnlockHint(UnlockHintKind.COMING_SOON)
-    val entitled = unlocks.entitledCharacterIds?.size
-        ?: ((unlocks.pointsUnlocks ?: 0) + (unlocks.referralUnlocks ?: 0))
-    if (index < entitled) return UnlockHint(UnlockHintKind.COMING_SOON)
-    if (index > entitled) return UnlockHint(UnlockHintKind.QUEUE, index - entitled)
-    // Next in line: nearest remaining milestone on either path.
-    val pointsThresholds = unlocks.thresholds?.get("points")
+    if (index < 0) return UnlockHint(UnlockHintKind.COMING_SOON)
+    val pointsThresholds = unlocks?.thresholds?.get("points")
         ?.filter { it > 0 }?.sorted()?.takeIf { it.isNotEmpty() }
         ?: DEFAULT_POINTS_THRESHOLDS
+    val thresholdForThis = openPaths?.pointsThreshold
+        ?: pointsThresholds.getOrNull(index)
+    if (unlocks == null) {
+        return thresholdForThis?.let { UnlockHint(UnlockHintKind.QUEUE, it) }
+            ?: UnlockHint(UnlockHintKind.COMING_SOON)
+    }
+    val entitled = unlocks.entitledCharacterIds?.size
+        ?: ((unlocks.pointsUnlocks ?: 0) + (unlocks.referralUnlocks ?: 0))
+    if (index > entitled) {
+        return thresholdForThis?.let { UnlockHint(UnlockHintKind.QUEUE, it) }
+            ?: UnlockHint(UnlockHintKind.COMING_SOON)
+    }
+    if (index < entitled) {
+        // Entitled but the row has not landed in the cache yet: the
+        // threshold line stays honest without inventing progress.
+        return thresholdForThis?.let { UnlockHint(UnlockHintKind.QUEUE, it) }
+            ?: UnlockHint(UnlockHintKind.COMING_SOON)
+    }
+    // Next in line: nearest remaining milestone on either path.
     val referralMilestones = unlocks.thresholds?.get("referrals")
         ?.filter { it > 0 }?.sorted()?.takeIf { it.isNotEmpty() }
         ?: DEFAULT_REFERRAL_MILESTONES
-    val pointsRemaining = unlocks.points?.let { points ->
-        pointsThresholds.firstOrNull { it > points }?.minus(points)
-    }
+    val pointsRemaining = openPaths?.pointsRemaining
+        ?: unlocks.points?.let { points ->
+            pointsThresholds.firstOrNull { it > points }?.minus(points)
+        }
     val referralsRemaining = unlocks.referralCount?.let { refs ->
         referralMilestones.firstOrNull { it > refs }?.minus(refs)
     }
     return when {
-        pointsRemaining != null && referralsRemaining != null ->
+        pointsRemaining != null && pointsRemaining > 0 &&
+            referralsRemaining != null ->
             if (pointsRemaining <= referralsRemaining) {
                 UnlockHint(UnlockHintKind.POINTS, pointsRemaining)
             } else {
                 UnlockHint(UnlockHintKind.REFERRALS, referralsRemaining)
             }
-        pointsRemaining != null -> UnlockHint(UnlockHintKind.POINTS, pointsRemaining)
-        referralsRemaining != null -> UnlockHint(UnlockHintKind.REFERRALS, referralsRemaining)
-        else -> UnlockHint(UnlockHintKind.COMING_SOON)
+        pointsRemaining != null && pointsRemaining > 0 ->
+            UnlockHint(UnlockHintKind.POINTS, pointsRemaining)
+        referralsRemaining != null ->
+            UnlockHint(UnlockHintKind.REFERRALS, referralsRemaining)
+        else -> thresholdForThis?.let { UnlockHint(UnlockHintKind.QUEUE, it) }
+            ?: UnlockHint(UnlockHintKind.COMING_SOON)
     }
 }
 
@@ -333,6 +377,7 @@ fun unlockHintText(hint: UnlockHint): String = when (hint.kind) {
     UnlockHintKind.POINTS -> stringResource(R.string.character_unlock_points, hint.remaining)
     UnlockHintKind.REFERRALS -> stringResource(R.string.character_unlock_referrals, hint.remaining)
     UnlockHintKind.QUEUE -> stringResource(R.string.character_unlock_queue, hint.remaining)
+    UnlockHintKind.MEMBER -> stringResource(R.string.character_unlock_member_hint)
     UnlockHintKind.COMING_SOON -> stringResource(R.string.character_coming_soon)
 }
 
@@ -576,7 +621,11 @@ fun CharactersScreen(
                         unlockHint = if (character.unlocked) {
                             null
                         } else {
-                            unlockHintFor(character.id, unlocks)
+                            unlockHintFor(
+                                character.id, unlocks,
+                                canOpenNow = character.canOpenNow == true,
+                                openPaths = character.openPaths
+                            )
                         }
                     )
                 }
@@ -644,12 +693,13 @@ fun resolvePhotoUrl(url: String?): String? {
 }
 
 /**
- * The life-photo slots for a character (3 for the fictional humans,
- * 1 abstract-avatar slot for Ari). Real photos (is_placeholder
- * false, photo_url set) are shown as images; slots without a real URL
- * stay labelled placeholders — never presented as a real photo.
+ * The photo layers for a character. P2: the backend photo_layers
+ * (life1/life2/life3, Ari's two abstract images, future candid
+ * stock) with per-user opened state are authoritative. Only an old
+ * backend without layers falls back to the photos list.
  */
 fun CharacterDto.photoSlots(): List<CharacterPhotoDto> {
+    photoLayers?.takeIf { it.isNotEmpty() }?.let { return it }
     val all = photos ?: emptyList()
     // Ari has one abstract avatar slot, not 3 life photos; likewise a
     // payload with a single photo renders as one image — never pad
@@ -888,17 +938,11 @@ fun CharacterCard(
 // ---------- Character detail + thread (P1 §6.2) ----------
 
 /**
- * Photo layers (plan §8.2): avatar public; life1 after the 2nd
- * reply, life2 after the 5th, work photo (life3) after the 9th.
- *
- * PRESENTATION LAYER ONLY for now: the backend has no per-user
- * photo-visibility field yet (that is P2 — see plan §10.3 item 2:
- * `photo_layers` / enclosed-photo ids on replies). Until it lands,
- * the layer is judged from what the client already knows — the
- * number of delivered replies in this thread. When the backend
- * field arrives, replace [deliveredReplyCount]-based judging with
- * the server value; the back-of-photo presentation stays.
- * Ari's abstract images are not life photos and stay visible.
+ * Photo layers (plan §8.2, P2 backend): avatar public; life1 with
+ * the 2nd reply, life2 with the 5th, work photo (life3) with the
+ * 9th; Ari's abstract images travel the same way. Visibility is the
+ * backend per-user `opened` field — the client no longer judges
+ * from the local reply count except as an old-backend fallback.
  */
 val PHOTO_LAYER_REPLY_THRESHOLDS = listOf(2, 5, 9)
 
@@ -908,10 +952,164 @@ fun photoLayerUnlocked(replyCount: Int, slotIndex: Int, isAiPersona: Boolean): B
     return replyCount >= threshold
 }
 
+/** Backend opened state wins; local reply-count judging is only the
+ * fallback for payloads without the field. */
+fun photoLayerOpened(
+    photo: CharacterPhotoDto,
+    replyCount: Int,
+    slotIndex: Int,
+    isAiPersona: Boolean
+): Boolean = photo.opened ?: photoLayerUnlocked(replyCount, slotIndex, isAiPersona)
+
+/** Caption in the UI language (backend sends both). */
+fun photoCaption(photo: CharacterPhotoDto): String? {
+    val en = Locale.getDefault().language == Locale.ENGLISH.language
+    return (if (en) photo.captionEn ?: photo.caption
+            else photo.caption ?: photo.captionEn)
+        ?.takeIf { it.isNotBlank() }
+}
+
+/** Photos actually enclosed in this thread, deduped by photo id —
+ * the album gathers what arrived with letters. */
+fun enclosedPhotosInThread(thread: List<LetterDto>): List<CharacterPhotoDto> =
+    thread.mapNotNull { it.enclosedPhoto }
+        .distinctBy { it.photoId ?: it.photoUrl }
+
 /** Delivered replies in a thread (in-transit replies do not count:
  * the photo travels with the letter, so it counts on arrival). */
 fun deliveredReplyCount(thread: List<LetterDto>): Int =
     thread.count { it.direction == "ai" && it.status != "in_transit" }
+
+/**
+ * A print tucked into a letter / album: white border, slight tilt,
+ * handwritten caption, scene tag and the AI label. Tap enlarges
+ * (the dialog keeps the AI label — compliance surface).
+ */
+@Composable
+fun EnclosedPhotoCard(
+    characterId: String,
+    photo: CharacterPhotoDto,
+    tilt: Float = -1f,
+    modifier: Modifier = Modifier
+) {
+    var zoomed by remember(photo.photoId, photo.photoUrl) { mutableStateOf(false) }
+    val photoUrl = resolvePhotoUrl(photo.photoUrl)
+    var photoFailed by remember(photoUrl) { mutableStateOf(false) }
+    val showReal = photoUrl != null && photo.isPlaceholder != true && !photoFailed
+    val caption = photoCaption(photo)
+    Column(
+        modifier = modifier
+            .rotate(tilt)
+            .background(PhotoPaperWhite)
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            .clickable(enabled = showReal) { zoomed = true }
+            .padding(10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        if (showReal) {
+            AsyncImage(
+                model = ImageRequest.Builder(LocalContext.current)
+                    .data(photoUrl)
+                    .crossfade(true)
+                    .build(),
+                contentDescription = photo.scene
+                    ?: stringResource(R.string.letter_photo_enclosed),
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(4f / 3f),
+                onError = { photoFailed = true }
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+        }
+        if (caption != null) {
+            Text(
+                text = caption,
+                style = characterHandStyle(characterId, caption, sizeSp = 20),
+                color = MaterialTheme.colorScheme.onSurface,
+                textAlign = TextAlign.Center
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+        }
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            PostmarkLabel(
+                text = photo.label
+                    ?: stringResource(R.string.character_ai_label)
+            )
+            photo.scene?.takeIf { it.isNotBlank() }?.let { scene ->
+                Text(
+                    text = scene,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (showReal) {
+                Text(
+                    text = stringResource(R.string.letter_photo_tap_zoom),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+        if (!showReal) {
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = stringResource(R.string.character_photo_not_live),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
+        }
+    }
+    if (zoomed && showReal) {
+        AlertDialog(
+            onDismissRequest = { zoomed = false },
+            confirmButton = {
+                TextButton(onClick = { zoomed = false }) {
+                    Text(text = stringResource(R.string.letter_photo_close))
+                }
+            },
+            title = {
+                Text(
+                    text = photo.scene
+                        ?: stringResource(R.string.letter_photo_enclosed)
+                )
+            },
+            text = {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    AsyncImage(
+                        model = ImageRequest.Builder(LocalContext.current)
+                            .data(photoUrl)
+                            .crossfade(true)
+                            .build(),
+                        contentDescription = photo.scene
+                            ?: stringResource(R.string.letter_photo_enclosed),
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    if (caption != null) {
+                        Text(
+                            text = caption,
+                            style = characterHandStyle(
+                                characterId, caption, sizeSp = 20
+                            ),
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                    }
+                    PostmarkLabel(
+                        text = photo.label
+                            ?: stringResource(R.string.character_ai_label)
+                    )
+                }
+            }
+        )
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -927,6 +1125,7 @@ fun CharacterDetailScreen(
     onRegisterClick: () -> Unit = {}
 ) {
     var character by remember { mutableStateOf<CharacterDto?>(null) }
+    val scope = rememberCoroutineScope()
     val thread by viewModel.thread(characterId).collectAsState(initial = emptyList())
     val notice by viewModel.notice.collectAsState()
     val unlocks by viewModel.unlocks.collectAsState()
@@ -975,10 +1174,37 @@ fun CharacterDetailScreen(
                         !current.unlocked -> {
                             PenPalStatusStamp(canWrite = false)
                             Text(
-                                text = unlockHintText(unlockHintFor(current.id, unlocks)),
+                                text = unlockHintText(
+                                    unlockHintFor(
+                                        current.id, unlocks,
+                                        canOpenNow = current.canOpenNow == true,
+                                        openPaths = current.openPaths
+                                    )
+                                ),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                            if (current.canOpenNow == true && isRegistered) {
+                                // Member early-open by choice (P2):
+                                // permanent grant, then write at once.
+                                Button(
+                                    onClick = {
+                                        viewModel.openCharacter(current.id) {
+                                            scope.launch {
+                                                character =
+                                                    viewModel.loadCharacter(current.id)
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth().height(48.dp)
+                                ) {
+                                    Text(
+                                        text = stringResource(
+                                            R.string.character_open_now
+                                        )
+                                    )
+                                }
+                            }
                         }
                         isRegistered -> {
                             Button(
@@ -1089,7 +1315,11 @@ fun CharacterDetailScreen(
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
                                     text = unlockHintText(
-                                        unlockHintFor(current.id, unlocks)
+                                        unlockHintFor(
+                                            current.id, unlocks,
+                                            canOpenNow = current.canOpenNow == true,
+                                            openPaths = current.openPaths
+                                        )
                                     ),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1187,8 +1417,10 @@ fun CharacterDetailScreen(
             items(thread, key = { it.id }) { letter ->
                 LetterRow(letter = letter, onClick = { onLetterClick(letter.id) })
             }
-            // ---- Photos: sent ones face-up, the rest as the back
-            // of a print tucked in an envelope (no mosaic, no lock) ----
+            // ---- Album (P2): photos that arrived enclosed with
+            // replies, gathered face-up; layers not yet sent show
+            // the back of the print with the reply they travel with.
+            // Backend opened state decides — never local guessing. ----
             item {
                 Column(modifier = Modifier.padding(top = 20.dp)) {
                     HorizontalDivider(
@@ -1197,92 +1429,55 @@ fun CharacterDetailScreen(
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = stringResource(
-                            if (current.isAiPersonaCharacter) {
-                                R.string.character_life_photos
-                            } else {
-                                R.string.character_photos_from
-                            }
-                        ),
+                        text = stringResource(R.string.character_photos_from),
                         style = MaterialTheme.typography.titleMedium,
                         letterSpacing = 2.sp
                     )
+                    val anyOpened = current.photoSlots().any { photo ->
+                        photoLayerOpened(
+                            photo, current.replyCount ?: replyCount,
+                            current.photoSlots().indexOf(photo),
+                            current.isAiPersonaCharacter
+                        )
+                    } || enclosedPhotosInThread(thread).isNotEmpty()
+                    if (!anyOpened) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = stringResource(
+                                R.string.character_photo_album_empty
+                            ),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     Spacer(modifier = Modifier.height(10.dp))
                 }
             }
             items(current.photoSlots().withIndex().toList()) { (index, photo) ->
-                val unlockedLayer = photoLayerUnlocked(
-                    replyCount, index, current.isAiPersonaCharacter
+                // A photo enclosed in the thread is face-up even if a
+                // stale cached layer still says unopened.
+                val enclosed = enclosedPhotosInThread(thread)
+                    .firstOrNull { it.photoId != null && it.photoId == photo.photoId }
+                val openedLayer = enclosed != null || photoLayerOpened(
+                    photo, current.replyCount ?: replyCount, index,
+                    current.isAiPersonaCharacter
                 )
-                if (unlockedLayer) {
-                    val photoUrl = resolvePhotoUrl(photo.photoUrl)
-                    var photoFailed by remember(photoUrl) { mutableStateOf(false) }
-                    val showReal = photoUrl != null && photo.isPlaceholder != true && !photoFailed
-                    Column(
+                if (openedLayer) {
+                    EnclosedPhotoCard(
+                        characterId = current.id,
+                        photo = enclosed ?: photo,
+                        tilt = if (index % 2 == 0) -1f else 1f,
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(bottom = PenpalSpacing.item)
-                            .background(PhotoPaperWhite)
-                            .border(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                            .padding(10.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        if (showReal) {
-                            AsyncImage(
-                                model = ImageRequest.Builder(LocalContext.current)
-                                    .data(photoUrl)
-                                    .crossfade(true)
-                                    .build(),
-                                contentDescription = photo.scene
-                                    ?: stringResource(R.string.character_photo_fallback),
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .aspectRatio(3f / 4f),
-                                onError = { photoFailed = true }
-                            )
-                            Spacer(modifier = Modifier.height(8.dp))
-                        }
-                        Text(
-                            text = photo.scene
-                                ?: stringResource(R.string.character_photo_fallback),
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            PostmarkLabel(
-                                text = photo.label
-                                    ?: stringResource(R.string.character_ai_label)
-                            )
-                            if (!current.isAiPersonaCharacter) {
-                                Text(
-                                    text = stringResource(
-                                        R.string.character_photo_received_note
-                                    ),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                        if (!showReal) {
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = stringResource(R.string.character_photo_not_live),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center
-                            )
-                        }
-                    }
+                    )
                 } else {
                     // Back of the print: aged paper, inner rule, a
-                    // stamp corner and a handwritten note. The scene
-                    // is not revealed and nothing is blurred or locked.
-                    val note = stringResource(
+                    // stamp corner and a handwritten note naming the
+                    // reply it will travel with. No mosaic, no lock.
+                    val note = photo.requiredReplies?.let { at ->
+                        stringResource(R.string.character_photo_back_at, at)
+                    } ?: stringResource(
                         if (index >= 2) {
                             R.string.character_photo_back_work
                         } else {
@@ -1321,7 +1516,13 @@ fun CharacterDetailScreen(
                                 .padding(horizontal = 36.dp)
                         )
                         PostmarkLabel(
-                            text = stringResource(R.string.character_ai_label),
+                            text = stringResource(
+                                if (current.isAiPersonaCharacter) {
+                                    R.string.character_ai_persona_label
+                                } else {
+                                    R.string.character_ai_label
+                                }
+                            ),
                             modifier = Modifier
                                 .align(Alignment.BottomStart)
                                 .padding(10.dp)
@@ -1955,6 +2156,20 @@ class LetterDetailViewModel(
      * the server allows the next letter only when no user letter for
      * this character is still in_transit (409 unanswered_letter). */
     fun thread(characterId: String) = repository.lettersForCharacter(characterId)
+
+    /** Member early-open by choice (P2). On success the cached row is
+     * replaced and unlocks refresh; the caller reloads the detail. */
+    fun openCharacter(characterId: String, onOpened: () -> Unit = {}) {
+        viewModelScope.launch {
+            repository.openCharacter(characterId)
+                .onSuccess {
+                    _notice.value = Notice(R.string.character_opened)
+                    repository.getUnlocks().onSuccess { _unlocks.value = it }
+                    onOpened()
+                }
+                .onFailure { _notice.value = it.userNotice() }
+        }
+    }
 }
 
 /**
@@ -2127,13 +2342,19 @@ fun LetterDetailScreen(
                                 }
                             }
                             Postmark(
-                                place = if (received) city else currentUserRegionLabel(),
+                                // P2 snapshot first; older letters
+                                // fall back to city / system region.
+                                place = current.senderPlace
+                                    ?.takeIf { it.isNotBlank() }
+                                    ?: if (received) city
+                                    else currentUserRegionLabel(),
                                 dateRaw = current.createdAt,
-                                bottom = if (received) {
-                                    countryCodeForCharacterId(current.characterId)
-                                } else {
-                                    ""
-                                },
+                                bottom = current.senderCountry
+                                    ?: if (received) {
+                                        countryCodeForCharacterId(current.characterId)
+                                    } else {
+                                        ""
+                                    },
                                 color = MaterialTheme.colorScheme.primary,
                                 tilt = postmarkTilt(current.id),
                                 diameter = 58.dp
@@ -2165,57 +2386,20 @@ fun LetterDetailScreen(
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                             }
-                        // Enclosed-photo slot (P0 placeholder): where a
-                        // photo sent with a future reply will sit, as a
-                        // white-bordered print tucked into the letter.
-                        if (received) {
+                        // Enclosed photo (P2): the print that
+                        // travelled with this reply — white border,
+                        // slight tilt, handwritten caption, AI label,
+                        // tap to enlarge. No photo, no empty slot.
+                        current.enclosedPhoto?.let { enclosed ->
                             Spacer(modifier = Modifier.height(PenpalSpacing.item))
-                            Box(
+                            EnclosedPhotoCard(
+                                characterId = current.characterId,
+                                photo = enclosed,
+                                tilt = -1f,
                                 modifier = Modifier
-                                    .fillMaxWidth(0.72f)
+                                    .fillMaxWidth(0.78f)
                                     .align(Alignment.CenterHorizontally)
-                                    .rotate(-1f)
-                                    .background(PhotoPaperWhite)
-                                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                                    .padding(10.dp)
-                            ) {
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .aspectRatio(4f / 3f)
-                                            .background(MaterialTheme.colorScheme.surfaceVariant),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = stringResource(
-                                                R.string.letter_photo_placeholder_title
-                                            ),
-                                            style = characterHandStyle(
-                                                current.characterId,
-                                                stringResource(
-                                                    R.string.letter_photo_placeholder_title
-                                                ),
-                                                sizeSp = 21
-                                            ),
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                    Spacer(modifier = Modifier.height(6.dp))
-                                    Text(
-                                        text = stringResource(
-                                            R.string.letter_photo_placeholder_body
-                                        ),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        textAlign = TextAlign.Center
-                                    )
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    PostmarkLabel(
-                                        text = stringResource(R.string.letter_ai_label)
-                                    )
-                                }
-                            }
+                            )
                         }
                         // Signature block, bottom right.
                         Spacer(modifier = Modifier.height(PenpalSpacing.item))
@@ -2266,8 +2450,11 @@ fun LetterDetailScreen(
                                 Spacer(modifier = Modifier.height(6.dp))
                             }
                             InTransitRoute(
-                                fromLabel = currentUserRegionLabel(),
-                                toLabel = city,
+                                fromLabel = current.senderPlace
+                                    ?.takeIf { it.isNotBlank() }
+                                    ?: currentUserRegionLabel(),
+                                toLabel = current.recipientPlace
+                                    ?.takeIf { it.isNotBlank() } ?: city,
                                 stage = current.deliveryStage
                             )
                             val arrival = expectedArrivalText(

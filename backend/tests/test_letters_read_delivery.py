@@ -129,7 +129,8 @@ def test_character_detail_fields_complete():
         assert c["photo_status"] == "ready", cid
         assert isinstance(c["photos"], list) and len(c["photos"]) == (2 if cid=="AI01" else 3), cid
         for p in c["photos"]:
-            assert p["photo_url"], cid
+            # P2: unopened layers withhold the URL.
+            assert p["photo_url"] is None and p["opened"] is False, cid
             assert p["is_placeholder"] is False, cid
             assert p["label"] in ("AI 生成 · 虚拟人物", "AI 数字知己"), cid
     # detail endpoint returns the same fields
