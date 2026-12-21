@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -52,16 +51,14 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.junze.penpal.R
-import com.junze.penpal.data.api.ActivityDto
 import com.junze.penpal.data.api.EntitlementDto
 import com.junze.penpal.data.api.MembershipStatusDto
-import com.junze.penpal.data.api.MessageDto
 import com.junze.penpal.data.api.UnlocksDto
 import com.junze.penpal.data.prefs.SettingsStore
 import com.junze.penpal.data.repository.PenpalRepository
 import com.junze.penpal.ui.components.LocaleHelper
 import com.junze.penpal.ui.components.PaperCard
-import com.junze.penpal.ui.components.PaperSectionTitle
+import com.junze.penpal.ui.components.Stamp
 import com.junze.penpal.ui.components.formatDateTimeShanghai
 import com.junze.penpal.ui.theme.PenpalSpacing
 import com.junze.penpal.ui.components.Notice
@@ -124,11 +121,6 @@ class MeViewModel(
     private val _unlocks = MutableStateFlow<UnlocksDto?>(null)
     val unlocks: StateFlow<UnlocksDto?> = _unlocks
 
-    private val _messages = MutableStateFlow<List<MessageDto>>(emptyList())
-    val messages: StateFlow<List<MessageDto>> = _messages
-
-    private val _activities = MutableStateFlow<List<ActivityDto>>(emptyList())
-    val activities: StateFlow<List<ActivityDto>> = _activities
 
     private val _notice = MutableStateFlow<Notice?>(null)
     val notice: StateFlow<Notice?> = _notice
@@ -140,7 +132,7 @@ class MeViewModel(
         refresh()
     }
 
-    /** Fetch-on-open: membership / points / unlocks / messages / activities.
+    /** Fetch-on-open: membership / points / unlocks.
      * Also syncs the virtual-world name from the server (GET /auth/me) so
      * the page never shows a stale name; that sync is best effort. */
     fun refresh() {
@@ -150,10 +142,6 @@ class MeViewModel(
             repository.getEntitlement().onSuccess { _entitlement.value = it }
             repository.refreshPoints()
             repository.getUnlocks().onSuccess { _unlocks.value = it }
-            repository.getMessages()
-                .onSuccess { _messages.value = it }
-                .onFailure { _notice.value = it.userNotice() }
-            repository.getActivities().onSuccess { _activities.value = it }
         }
     }
 
@@ -206,8 +194,6 @@ fun MeScreen(
     val points by viewModel.points.collectAsState()
     val pointsError by viewModel.pointsError.collectAsState()
     val unlocks by viewModel.unlocks.collectAsState()
-    val messages by viewModel.messages.collectAsState()
-    val activities by viewModel.activities.collectAsState()
     val notice by viewModel.notice.collectAsState()
     val busy by viewModel.busy.collectAsState()
     val accountEmail by viewModel.accountEmail.collectAsState()
@@ -224,10 +210,6 @@ fun MeScreen(
         }
     }
 
-    // Manual update check answers through the same snackbar ("already
-    // the latest" / check failed / download / verify / install
-    // failures). The update dialog itself is rendered at scaffold
-    // level, so this page only needs the message.
     val updateState by updateViewModel.state.collectAsState()
     val updateMessage by updateViewModel.manualMessage.collectAsState()
     val updateMessageText = updateMessage?.let {
@@ -256,9 +238,8 @@ fun MeScreen(
         ) {
             item { Spacer(modifier = Modifier.height(4.dp)) }
 
-            // ---- Profile header: avatar initial + virtual-world name
-            // (editable, applies immediately) + email + verified chip.
-            // Paper card; the avatar carries a postmark-style ring.
+            // ---- Profile: postmark-ring initial + virtual-world name
+            // (editable) + email + verified mark. ----
             item {
                 PaperCard(
                     containerColor = MaterialTheme.colorScheme.primaryContainer
@@ -268,8 +249,6 @@ fun MeScreen(
                             horizontalArrangement = Arrangement.spacedBy(16.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            // Postmark ring: cinnabar outline on paper,
-                            // ink initial — a stamp, not a filled disc.
                             Box(
                                 modifier = Modifier
                                     .size(64.dp)
@@ -366,125 +345,56 @@ fun MeScreen(
                 }
             }
 
-            // ---- Membership / subscription ----
-            // Current tier comes from GET /billing/entitlement when it
-            // loaded, else the membership-status plan. The entry row
-            // opens the subscription page (Play Billing).
+            // ---- Stamp album: membership + points + unlock progress
+            // in ONE card (they were three). A failed points load must
+            // NEVER render as 0: null = not loaded yet. ----
             item {
                 PaperCard(
                     modifier = Modifier.fillMaxWidth(),
-                    containerColor = MaterialTheme.colorScheme.primaryContainer
+                    containerColor = MaterialTheme.colorScheme.surface
                 ) {
                     Column(modifier = Modifier.padding(PenpalSpacing.card)) {
-                        Text(
-                            text = stringResource(R.string.me_membership),
-                            style = MaterialTheme.typography.titleMedium
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = membershipText(entitlement?.plan ?: membership?.plan),
-                            style = MaterialTheme.typography.bodyLarge,
-                            fontWeight = FontWeight.Medium
-                        )
-                        entitlement?.expiresAt?.takeIf { it.isNotBlank() }?.let { expiresAt ->
-                            Text(
-                                text = stringResource(
-                                    R.string.sub_expires_at,
-                                    formatDateTimeShanghai(expiresAt)
-                                ),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Text(
-                            text = stringResource(R.string.me_membership_plan),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Spacer(modifier = Modifier.height(PenpalSpacing.tight))
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable(onClick = onSubscriptionClick)
-                                .padding(vertical = 8.dp),
+                            modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                            verticalAlignment = Alignment.Top
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = stringResource(R.string.me_subscription_entry),
+                                    text = stringResource(R.string.me_stamp_album),
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = membershipText(entitlement?.plan ?: membership?.plan),
                                     style = MaterialTheme.typography.bodyLarge,
                                     fontWeight = FontWeight.Medium
                                 )
+                                entitlement?.expiresAt?.takeIf { it.isNotBlank() }?.let { expiresAt ->
+                                    Text(
+                                        text = stringResource(
+                                            R.string.sub_expires_at,
+                                            formatDateTimeShanghai(expiresAt)
+                                        ),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
                                 Text(
-                                    text = stringResource(R.string.me_subscription_hint),
+                                    text = stringResource(R.string.me_membership_plan),
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
-                            Icon(
-                                Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Stamp(characterId = "US01", width = 34.dp, height = 42.dp)
+                                Stamp(characterId = "UK01", width = 34.dp, height = 42.dp)
+                                Stamp(characterId = "AI01", width = 34.dp, height = 42.dp)
+                            }
                         }
-                    }
-                }
-            }
-
-            // ---- Memory management (B4) ----
-            // What each pen pal remembers: view per pen pal, delete
-            // single memories, or stop all memory use for them.
-            item {
-                PaperCard(
-                    modifier = Modifier.fillMaxWidth(),
-                    containerColor = MaterialTheme.colorScheme.surface
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable(onClick = onMemoryClick)
-                            .padding(PenpalSpacing.card),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = stringResource(R.string.me_memory_entry),
-                                style = MaterialTheme.typography.bodyLarge,
-                                fontWeight = FontWeight.Medium
-                            )
-                            Text(
-                                text = stringResource(R.string.me_memory_hint),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Icon(
-                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-            }
-
-            // ---- Points / unlocks ----
-            // Bug 2: a failed load must NEVER render as 0. Null means
-            // "not loaded yet": show loading, or the load error with a
-            // retry, until GET /points succeeds. The value itself comes
-            // from the shared balance Home reads too, so the two pages
-            // always agree.
-            item {
-                PaperCard(
-                    containerColor = MaterialTheme.colorScheme.surface
-                ) {
-                    Column(modifier = Modifier.padding(PenpalSpacing.card)) {
-                        Text(
-                            text = stringResource(R.string.me_points),
-                            style = MaterialTheme.typography.titleMedium
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
+                        Spacer(modifier = Modifier.height(PenpalSpacing.tight))
+                        Divider(color = MaterialTheme.colorScheme.outlineVariant)
+                        Spacer(modifier = Modifier.height(PenpalSpacing.tight))
                         val currentPoints = points
                         if (currentPoints != null) {
                             Text(
@@ -493,8 +403,6 @@ fun MeScreen(
                                 fontWeight = FontWeight.Medium
                             )
                             Spacer(modifier = Modifier.height(8.dp))
-                            // Progress to the next points unlock (thresholds
-                            // from the server when available, else 100 / 300).
                             val thresholds = unlocks?.thresholds?.get("points")
                                 ?.filter { it > 0 }?.sorted()?.takeIf { it.isNotEmpty() }
                                 ?: listOf(100, 300)
@@ -560,72 +468,90 @@ fun MeScreen(
                                 style = MaterialTheme.typography.bodyMedium
                             )
                         }
+                        Spacer(modifier = Modifier.height(PenpalSpacing.tight))
+                        EntryRow(
+                            title = stringResource(R.string.me_subscription_entry),
+                            subtitle = stringResource(R.string.me_subscription_hint),
+                            onClick = onSubscriptionClick
+                        )
                     }
                 }
             }
 
-            // ---- Account ----
+            // ---- Entries as one list: memory / account / language /
+            // update / privacy. (The old 消息 section is gone: it
+            // duplicated the mailbox's unread + in-transit state.) ----
             item {
                 PaperCard(
+                    modifier = Modifier.fillMaxWidth(),
                     containerColor = MaterialTheme.colorScheme.surface
                 ) {
-                    Column(modifier = Modifier.padding(PenpalSpacing.card)) {
-                        Text(
-                            text = stringResource(R.string.account_title),
-                            style = MaterialTheme.typography.titleMedium
+                    Column(
+                        modifier = Modifier.padding(
+                            horizontal = PenpalSpacing.card,
+                            vertical = PenpalSpacing.tight
                         )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text(
-                            text = accountEmail ?: stringResource(R.string.account_not_logged_in_short),
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Medium
+                    ) {
+                        EntryRow(
+                            title = stringResource(R.string.me_memory_entry),
+                            subtitle = stringResource(R.string.me_memory_hint),
+                            onClick = onMemoryClick
                         )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = when {
-                                accountEmail == null -> stringResource(R.string.account_not_logged_in)
+                        Divider(color = MaterialTheme.colorScheme.outlineVariant)
+                        EntryRow(
+                            title = stringResource(R.string.account_title),
+                            subtitle = when {
+                                accountEmail == null ->
+                                    stringResource(R.string.account_not_logged_in_short)
                                 emailVerified -> stringResource(R.string.account_verified)
                                 else -> stringResource(R.string.account_unverified)
                             },
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            onClick = onAccountClick
                         )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        // Entry row to the account page, where the
-                        // password / verify forms live. Only the row that
-                        // applies to this account state is shown — never
-                        // the forms themselves (they used to be embedded
-                        // here, so opening "我" read as opening the
-                        // change-password page).
-                        if (accountEmail != null) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable(onClick = onAccountClick)
-                                    .padding(vertical = 8.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = stringResource(
-                                        if (emailVerified) {
-                                            R.string.account_change_password
-                                        } else {
-                                            R.string.account_verify_email
-                                        }
-                                    ),
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    fontWeight = FontWeight.Medium
+                        Divider(color = MaterialTheme.colorScheme.outlineVariant)
+                        Column(modifier = Modifier.padding(vertical = 8.dp)) {
+                            Text(
+                                text = stringResource(R.string.me_language_title),
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                LanguageOption(
+                                    label = "中文",
+                                    selected = language != LocaleHelper.LANGUAGE_EN,
+                                    onClick = { onLanguageChange(LocaleHelper.LANGUAGE_ZH) },
+                                    modifier = Modifier.weight(1f)
                                 )
-                                Icon(
-                                    Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                LanguageOption(
+                                    label = "English",
+                                    selected = language == LocaleHelper.LANGUAGE_EN,
+                                    onClick = { onLanguageChange(LocaleHelper.LANGUAGE_EN) },
+                                    modifier = Modifier.weight(1f)
                                 )
                             }
-                            Spacer(modifier = Modifier.height(8.dp))
                         }
+                        Divider(color = MaterialTheme.colorScheme.outlineVariant)
+                        val updateBusy = updateState is UpdateUiState.Checking ||
+                            updateState is UpdateUiState.Downloading
+                        EntryRow(
+                            title = if (updateBusy) {
+                                stringResource(R.string.update_checking)
+                            } else {
+                                stringResource(R.string.update_check)
+                            },
+                            subtitle = stringResource(R.string.version),
+                            enabled = !updateBusy,
+                            onClick = { updateViewModel.checkManual() }
+                        )
+                        Divider(color = MaterialTheme.colorScheme.outlineVariant)
+                        EntryRow(
+                            title = stringResource(R.string.privacy_policy),
+                            subtitle = null,
+                            onClick = onPrivacyClick
+                        )
                         if (accountEmail != null) {
+                            Spacer(modifier = Modifier.height(8.dp))
                             OutlinedButton(
                                 onClick = { viewModel.logout() },
                                 enabled = !busy,
@@ -633,150 +559,87 @@ fun MeScreen(
                             ) {
                                 Text(text = stringResource(R.string.account_logout))
                             }
-                        } else {
-                            Button(
-                                onClick = onAccountClick,
-                                modifier = Modifier.fillMaxWidth().height(48.dp)
-                            ) {
-                                Text(text = stringResource(R.string.account_login_register))
-                            }
+                            Spacer(modifier = Modifier.height(8.dp))
                         }
                     }
                 }
             }
 
-            // ---- Language: Chinese (default) / English. Takes effect
-            // immediately — the Activity is recreated (not the app) and
-            // the choice is persisted, so it survives a force-stop. ----
+            // ---- Footer: small logo + about + version. The logo's
+            // home is here, not mid-page at 72dp. ----
             item {
-                PaperCard(
-                    containerColor = MaterialTheme.colorScheme.surface
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Column(modifier = Modifier.padding(PenpalSpacing.card)) {
-                        Text(
-                            text = stringResource(R.string.me_language_title),
-                            style = MaterialTheme.typography.titleMedium
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            // Language names are shown in their own language
-                            // (standard practice) in both locales.
-                            LanguageOption(
-                                label = "中文",
-                                selected = language != LocaleHelper.LANGUAGE_EN,
-                                onClick = { onLanguageChange(LocaleHelper.LANGUAGE_ZH) },
-                                modifier = Modifier.weight(1f)
-                            )
-                            LanguageOption(
-                                label = "English",
-                                selected = language == LocaleHelper.LANGUAGE_EN,
-                                onClick = { onLanguageChange(LocaleHelper.LANGUAGE_EN) },
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                    }
-                }
-            }
-
-            // NOTE: the change-password form and the verify-email entry
-            // used to be embedded here, so opening "我" read as opening
-            // the change-password page. They live only on the account
-            // page now (AccountScreen); this page links there through
-            // the "修改密码" / "验证邮箱" row in the account card above.
-
-            // ---- Messages & activities (fetch-on-open) ----
-            item {
-                PaperSectionTitle(text = stringResource(R.string.messages))
-            }
-            if (messages.isEmpty() && activities.isEmpty()) {
-                item {
+                    Spacer(modifier = Modifier.height(PenpalSpacing.tight))
+                    Image(
+                        painter = painterResource(R.drawable.ic_launcher_foreground),
+                        contentDescription = stringResource(R.string.me_icon_desc),
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = stringResource(R.string.messages_empty),
-                        style = MaterialTheme.typography.bodyMedium,
+                        text = stringResource(R.string.app_name),
+                        style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                }
-            }
-            items(activities, key = { "a-${it.id}" }) { activity ->
-                MessageRow(
-                    title = activity.title,
-                    content = activity.text(),
-                    tag = stringResource(R.string.me_tag_activity)
-                )
-            }
-            items(messages, key = { "m-${it.id}" }) { message ->
-                MessageRow(
-                    title = message.title,
-                    content = message.text(),
-                    tag = stringResource(R.string.me_tag_message)
-                )
-            }
-
-            // ---- About ----
-            item {
-                Divider()
-                // The app icon itself, so the "我" page shows the new
-                // postman artwork too (same foreground as the launcher).
-                Image(
-                    painter = painterResource(R.drawable.ic_launcher_foreground),
-                    contentDescription = stringResource(R.string.me_icon_desc),
-                    modifier = Modifier
-                        .size(72.dp)
-                        .clip(RoundedCornerShape(16.dp))
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = stringResource(R.string.about_title),
-                    style = MaterialTheme.typography.titleLarge
-                )
-                Text(
-                    text = stringResource(R.string.about_text),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Text(
-                    text = stringResource(R.string.version),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                // Manual update check: one tap, one check, always an
-                // answer (snackbar, or the update dialog). While a
-                // check / download is running the row is disabled.
-                val updateBusy = updateState is UpdateUiState.Checking ||
-                    updateState is UpdateUiState.Downloading
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(enabled = !updateBusy) {
-                            updateViewModel.checkManual()
-                        }
-                        .padding(vertical = 8.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+                    Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = if (updateBusy) {
-                            stringResource(R.string.update_checking)
-                        } else {
-                            stringResource(R.string.update_check)
-                        },
-                        style = MaterialTheme.typography.bodyLarge,
-                        fontWeight = FontWeight.Medium
+                        text = stringResource(R.string.about_text),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    Icon(
-                        Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = stringResource(R.string.version),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    Spacer(modifier = Modifier.height(16.dp))
                 }
-                Spacer(modifier = Modifier.height(8.dp))
-                OutlinedButton(onClick = onPrivacyClick) {
-                    Text(text = stringResource(R.string.privacy_policy))
-                }
-                Spacer(modifier = Modifier.height(16.dp))
             }
         }
+    }
+}
+
+/** One tappable entry row in a list card. */
+@Composable
+private fun EntryRow(
+    title: String,
+    subtitle: String?,
+    onClick: () -> Unit,
+    enabled: Boolean = true
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(vertical = 10.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium
+            )
+            if (subtitle != null) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+        Icon(
+            Icons.AutoMirrored.Filled.KeyboardArrowRight,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }
 
@@ -792,7 +655,7 @@ private fun LanguageOption(
         modifier = modifier
             .clickable(onClick = onClick)
             .padding(vertical = 4.dp),
-        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+        verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         RadioButton(selected = selected, onClick = onClick)
@@ -806,29 +669,5 @@ private fun membershipText(plan: String?): String {
         "member" -> stringResource(R.string.me_plan_member)
         "premium" -> stringResource(R.string.me_plan_premium)
         else -> stringResource(R.string.me_membership_free)
-    }
-}
-
-@Composable
-private fun MessageRow(title: String, content: String, tag: String) {
-    PaperCard(
-        containerColor = MaterialTheme.colorScheme.surface
-    ) {
-        Column(modifier = Modifier.padding(PenpalSpacing.card)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = tag,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                Text(text = title, fontWeight = FontWeight.Medium)
-            }
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = content,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
     }
 }

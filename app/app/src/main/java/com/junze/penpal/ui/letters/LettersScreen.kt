@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -51,6 +52,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -77,12 +79,24 @@ import com.junze.penpal.ui.components.PaperSectionTitle
 import com.junze.penpal.ui.components.PostmarkLabel
 import com.junze.penpal.ui.components.Notice
 import com.junze.penpal.ui.components.SessionExpiredException
+import com.junze.penpal.ui.components.InTransitRoute
+import com.junze.penpal.ui.components.PaperRule
+import com.junze.penpal.ui.components.Postmark
+import com.junze.penpal.ui.components.RuledPaper
+import com.junze.penpal.ui.components.countryCodeForCharacterId
+import com.junze.penpal.ui.components.currentUserRegionLabel
+import com.junze.penpal.ui.components.expectedArrivalText
 import com.junze.penpal.ui.components.expectedReplyText
+import com.junze.penpal.ui.components.formatDateShanghai
+import com.junze.penpal.ui.components.isInTransit
+import com.junze.penpal.ui.components.postmarkTilt
 import com.junze.penpal.ui.components.formatDateTimeShanghai
 import com.junze.penpal.ui.components.noticeAndCrisisResources
 import com.junze.penpal.ui.components.userNotice
 import com.junze.penpal.ui.home.letterReadLine
 import com.junze.penpal.ui.theme.LetterBodyStyle
+import com.junze.penpal.ui.theme.PhotoPaperWhite
+import com.junze.penpal.ui.theme.SignatureStyle
 import com.junze.penpal.ui.theme.PenpalSpacing
 import java.util.Locale
 import retrofit2.HttpException
@@ -1303,8 +1317,18 @@ fun WriteLetterScreen(
 // ---------- Letter detail ----------
 
 class LetterDetailViewModel(
-    private val repository: PenpalRepository
+    private val repository: PenpalRepository,
+    settings: SettingsStore? = null
 ) : ViewModel() {
+
+    /** Characters (name/city for the letter-paper header + postmark). */
+    val characters: StateFlow<List<CharacterDto>> = repository.characters
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    /** Virtual-world name for the signature of my own letters. */
+    val displayName: StateFlow<String?> = (settings?.displayName
+        ?: kotlinx.coroutines.flow.flowOf(null))
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     private val _letter = MutableStateFlow<LetterDto?>(null)
     val letter: StateFlow<LetterDto?> = _letter
@@ -1377,7 +1401,10 @@ fun LetterDetailScreen(
     onRegisterClick: () -> Unit = {}
 ) {
     val letter by viewModel.letter.collectAsState()
+    val characters by viewModel.characters.collectAsState()
+    val displayName by viewModel.displayName.collectAsState()
     val notice by viewModel.notice.collectAsState()
+    var rulesExpanded by remember { mutableStateOf(false) }
 
     // The character's thread, for the reply gate below. The flow only
     // emits the cached thread once the letter itself is loaded, so the
@@ -1407,6 +1434,7 @@ fun LetterDetailScreen(
     }
 
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = {
@@ -1442,6 +1470,10 @@ fun LetterDetailScreen(
             }
             return@Scaffold
         }
+        val character = characters.firstOrNull { it.id == current.characterId }
+        val characterName = character?.name ?: stringResource(R.string.home_friend_fallback)
+        val city = character?.city?.takeIf { it.isNotBlank() }.orEmpty()
+        val received = current.direction == "ai"
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -1450,90 +1482,237 @@ fun LetterDetailScreen(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(PenpalSpacing.item)
         ) {
-            PaperCard(
-                containerColor = MaterialTheme.colorScheme.surface
-            ) {
-                Column(modifier = Modifier.padding(PenpalSpacing.card)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = formatDateTimeShanghai(current.createdAt),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        if (current.direction == "ai") {
-                            PostmarkLabel(text = stringResource(R.string.letter_ai_label))
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(PenpalSpacing.item))
-                    HorizontalDivider(
-                        color = MaterialTheme.colorScheme.outlineVariant
-                    )
-                    Spacer(modifier = Modifier.height(PenpalSpacing.item))
-                    // Letter-paper typesetting: one Text per paragraph,
-                    // serif with roomy leading and a first-line indent
-                    // (LetterBodyStyle), paragraph gap between blocks.
-                    current.text.split("\n").map { it.trim() }
-                        .filter { it.isNotEmpty() }
-                        .forEachIndexed { index, paragraph ->
-                            if (index > 0) {
-                                Spacer(modifier = Modifier.height(PenpalSpacing.tight))
+            // ---- One sheet of ruled letter paper ----
+            PaperCard(containerColor = MaterialTheme.colorScheme.surface) {
+                RuledPaper {
+                    Column(modifier = Modifier.padding(PenpalSpacing.card)) {
+                        // Header: place + date on the left, the same
+                        // sending postmark as on the envelope (small)
+                        // and the AI label on the right. The AI label
+                        // is a compliance surface: kept, not weakened.
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (received) {
+                                        stringResource(
+                                            R.string.letter_from_place,
+                                            listOf(characterName, city)
+                                                .filter { it.isNotBlank() }
+                                                .joinToString(" · ")
+                                        )
+                                    } else {
+                                        stringResource(
+                                            R.string.letter_to_place,
+                                            listOf(characterName, city)
+                                                .filter { it.isNotBlank() }
+                                                .joinToString(" · ")
+                                        )
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = formatDateTimeShanghai(current.createdAt),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                if (received) {
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    PostmarkLabel(
+                                        text = stringResource(R.string.letter_ai_label)
+                                    )
+                                }
                             }
+                            Postmark(
+                                place = if (received) city else currentUserRegionLabel(),
+                                dateRaw = current.createdAt,
+                                bottom = if (received) {
+                                    countryCodeForCharacterId(current.characterId)
+                                } else {
+                                    ""
+                                },
+                                color = MaterialTheme.colorScheme.primary,
+                                tilt = postmarkTilt(current.id),
+                                size = 58.dp
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(PenpalSpacing.tight))
+                        PaperRule()
+                        Spacer(modifier = Modifier.height(PenpalSpacing.item))
+                        // Body: unified readable serif for everyone;
+                        // per-character voice lives in the signature
+                        // (placeholder handwriting until P1 fonts).
+                        current.text.split("\n").map { it.trim() }
+                            .filter { it.isNotEmpty() }
+                            .forEachIndexed { index, paragraph ->
+                                if (index > 0) {
+                                    Spacer(modifier = Modifier.height(PenpalSpacing.tight))
+                                }
+                                Text(
+                                    text = paragraph,
+                                    style = LetterBodyStyle,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        // Enclosed-photo slot (P0 placeholder): where a
+                        // photo sent with a future reply will sit, as a
+                        // white-bordered print tucked into the letter.
+                        if (received) {
+                            Spacer(modifier = Modifier.height(PenpalSpacing.item))
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(0.72f)
+                                    .align(Alignment.CenterHorizontally)
+                                    .rotate(-1f)
+                                    .background(PhotoPaperWhite)
+                                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                                    .padding(10.dp)
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .aspectRatio(4f / 3f)
+                                            .background(MaterialTheme.colorScheme.surfaceVariant),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = stringResource(
+                                                R.string.letter_photo_placeholder_title
+                                            ),
+                                            style = SignatureStyle,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Text(
+                                        text = stringResource(
+                                            R.string.letter_photo_placeholder_body
+                                        ),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        textAlign = TextAlign.Center
+                                    )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    PostmarkLabel(
+                                        text = stringResource(R.string.letter_ai_label)
+                                    )
+                                }
+                            }
+                        }
+                        // Signature block, bottom right.
+                        Spacer(modifier = Modifier.height(PenpalSpacing.item))
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.End
+                        ) {
+                            HorizontalDivider(
+                                modifier = Modifier.width(120.dp),
+                                color = MaterialTheme.colorScheme.outlineVariant
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = paragraph,
-                                style = LetterBodyStyle,
+                                text = if (received) {
+                                    characterName
+                                } else {
+                                    displayName?.takeIf { it.isNotBlank() }
+                                        ?: stringResource(R.string.envelope_me)
+                                },
+                                style = SignatureStyle,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
-                        }
-                    current.deliveryStageText?.takeIf { it.isNotBlank() }?.let { stage ->
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Text(
-                            text = stage,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                    val due = expectedReplyText(current.expectedReplyAt, current.replyDueAt)
-                    if (due.isNotBlank() && current.direction == "user") {
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Text(
-                            text = due,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        if (current.isFirst == true) {
                             Text(
-                                text = stringResource(R.string.letter_first_note),
-                                style = MaterialTheme.typography.bodyMedium,
+                                text = formatDateShanghai(current.createdAt),
+                                style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                        }
+                        // In transit: route + stage + expected arrival
+                        // DATE only; the pace rules fold away.
+                        if (isInTransit(current)) {
+                            Spacer(modifier = Modifier.height(PenpalSpacing.item))
+                            PaperRule()
+                            Spacer(modifier = Modifier.height(PenpalSpacing.tight))
+                            current.deliveryStageText?.takeIf { it.isNotBlank() }?.let { stage ->
+                                Text(
+                                    text = stage,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                            }
+                            InTransitRoute(
+                                fromLabel = currentUserRegionLabel(),
+                                toLabel = city,
+                                stage = current.deliveryStage
+                            )
+                            val arrival = expectedArrivalText(
+                                current.expectedReplyAt, current.replyDueAt
+                            )
+                            if (arrival.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = arrival,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            TextButton(onClick = { rulesExpanded = !rulesExpanded }) {
+                                Text(
+                                    text = stringResource(
+                                        if (rulesExpanded) {
+                                            R.string.letter_rules_collapse
+                                        } else {
+                                            R.string.letter_rules_expand
+                                        }
+                                    )
+                                )
+                            }
+                            if (rulesExpanded) {
+                                Text(
+                                    text = stringResource(
+                                        if (current.isFirst == true) {
+                                            R.string.letter_first_note
+                                        } else {
+                                            R.string.letter_detail_rule
+                                        }
+                                    ),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         } else {
+                            current.deliveryStageText?.takeIf { it.isNotBlank() }?.let { stage ->
+                                Spacer(modifier = Modifier.height(12.dp))
+                                Text(
+                                    text = stage,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                        if (received && current.status == "in_transit") {
+                            Spacer(modifier = Modifier.height(12.dp))
                             Text(
-                                text = stringResource(R.string.letter_detail_rule),
+                                text = stringResource(R.string.letter_reply_waiting),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                    }
-                    if (current.direction == "ai" && current.status == "in_transit") {
                         Spacer(modifier = Modifier.height(12.dp))
                         Text(
-                            text = stringResource(R.string.letter_reply_waiting),
+                            text = letterReadLine(current),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Text(
-                        text = letterReadLine(current),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
                 }
             }
-            if (current.direction == "ai") {
+            if (received) {
                 val alreadyRead = (current.userReadAt ?: current.readAt) != null
                 Button(
                     onClick = { viewModel.markRead { onMarkedRead() } },

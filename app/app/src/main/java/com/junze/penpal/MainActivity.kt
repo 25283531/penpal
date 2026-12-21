@@ -12,8 +12,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.MailOutline
+import androidx.compose.material.icons.filled.Email
+import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -146,9 +146,11 @@ private data class Tab(
     val icon: ImageVector
 )
 
+// P0: 首页 -> 信箱/Letters (the page is nothing but letters), with an
+// envelope icon; Pen Pals and Me keep their names.
 private val TABS = listOf(
-    Tab(Routes.HOME, R.string.nav_home, Icons.Filled.Home),
-    Tab(Routes.CHARACTERS, R.string.nav_letters, Icons.Filled.MailOutline),
+    Tab(Routes.HOME, R.string.nav_home, Icons.Filled.Email),
+    Tab(Routes.CHARACTERS, R.string.nav_letters, Icons.Filled.Face),
     Tab(Routes.ME, R.string.nav_me, Icons.Filled.Person)
 )
 
@@ -365,7 +367,8 @@ private fun MainScaffold(app: PenpalApp, onLanguageChange: (String) -> Unit) {
                     },
                     onVerifyClick = { navController.navigate(Routes.ACCOUNT) },
                     onRefreshUnread = { unreadViewModel.refresh() },
-                    onLoginClick = { navController.navigate(Routes.ACCOUNT) }
+                    onLoginClick = { navController.navigate(Routes.ACCOUNT) },
+                    onGoPenPals = { goTab(Routes.CHARACTERS) }
                 )
             }
             composable(Routes.CHARACTERS) {
@@ -470,7 +473,7 @@ private fun MainScaffold(app: PenpalApp, onLanguageChange: (String) -> Unit) {
                 val letterId = backStackEntry.arguments?.getInt("letterId")
                     ?: return@composable
                 val vm: LetterDetailViewModel = viewModel(
-                    factory = vmFactory { LetterDetailViewModel(app.repository) }
+                    factory = vmFactory { LetterDetailViewModel(app.repository, app.settings) }
                 )
                 LaunchedEffect(letterId) { vm.load(letterId) }
                 LetterDetailScreen(

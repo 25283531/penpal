@@ -2,9 +2,9 @@
 <!-- English strings. Must contain every key in values/strings.xml
      (see check_strings.py). Default locale is Chinese. -->
 <resources>
-    <string name="app_name">Penpal</string>
+    <string name="app_name">Slowfriend</string>
 
-    <string name="nav_home">Home</string>
+    <string name="nav_home">Letters</string>
     <string name="nav_letters">Pen Pals</string>
     <string name="nav_me">Me</string>
 
@@ -19,10 +19,10 @@
     <string name="server_unreachable">Can\'t reach the server. Please try again later.</string>
     <string name="unknown_error">Something went wrong. Please try again later.</string>
 
-    <string name="home_title">Penpal</string>
+    <string name="home_title">Slowfriend</string>
     <string name="home_subtitle">In the old days, horses were slow and letters travelled far,\nand a lifetime was enough for one true confidant.</string>
-    <string name="home_my_letters">Recent letters</string>
-    <string name="home_no_letters">No letters yet. Pick a confidant under “Pen Pals” and write your first letter.</string>
+    <string name="home_my_letters">Letters</string>
+    <string name="home_no_letters">Your mailbox is empty. Pick a pen pal under “Pen Pals” and write your first letter.</string>
     <string name="home_points">My points: %1$d</string>
     <string name="home_letter_received">Reply from %1$s</string>
     <string name="home_letter_sent">Letter to %1$s</string>
@@ -84,7 +84,7 @@
     <string name="crisis_dialog_body">We are worried about you. You do not have to carry this alone — the hotlines below are answered by trained people. Please contact someone who can really help, or tell a person you trust.</string>
     <string name="crisis_dialog_ok">I understand</string>
     <string name="letter_sent_rules">Your first letter gets a reply today; after that, free accounts get a reply every 3 days and members every day. This isn\'t instant messaging — it\'s slow mail, so please be patient.</string>
-    <string name="letter_sent_reminder">When the reply arrives it will show up in your Home timeline, and you\'ll get a reminder.</string>
+    <string name="letter_sent_reminder">When the reply arrives it will show up in your Letters timeline, and you\'ll get a reminder.</string>
     <string name="letter_write_intro">Your first letter gets a reply today; after that, free accounts get a reply every 3 days and members every day. This isn\'t instant messaging — it\'s slow mail. You can send at most 1 letter a day.</string>
     <string name="letter_detail_rule">First reply the same day; after that, free accounts get a reply every 3 days and members every day. This isn\'t instant messaging — it\'s slow mail.</string>
 
@@ -149,7 +149,7 @@
     <string name="account_register_hint">You\'re already signed in — no need to enter your password again. You can use the app without verifying your email; verification is only needed to change or recover your password.</string>
     <string name="account_register_check_email">Please check your email and follow the instructions there to verify, then sign in.</string>
     <string name="account_verify_later">Verify later</string>
-    <string name="account_verify_go_home">Verify later, back to Home</string>
+    <string name="account_verify_go_home">Verify later, back to Letters</string>
     <string name="account_go_write">Write a letter first</string>
     <string name="account_login_hint">You can use the app without a verified email; changing or recovering your password needs verification first.</string>
     <string name="account_forgot_hint">Enter your registered email and we\'ll send you a code (only verified emails receive it).</string>
@@ -168,7 +168,7 @@
     <string name="me_unlocks_line">Unlocked %1$d (%2$s)</string>
     <string name="me_tag_activity">Activity</string>
     <string name="me_tag_message">Message</string>
-    <string name="me_icon_desc">Penpal app icon</string>
+    <string name="me_icon_desc">Slowfriend icon</string>
     <string name="me_language_title">Language</string>
     <string name="me_points_next_unlock">%1$d more points to unlock a pen pal</string>
     <string name="me_points_all_unlocked">All points pen pals unlocked</string>
@@ -178,8 +178,8 @@
     <string name="privacy_policy">Privacy Policy</string>
     <string name="privacy_load_failed">Couldn\'t load the Privacy Policy. Please check your network and try again.</string>
     <string name="about_title">About</string>
-    <string name="about_text">Penpal · Slow letters + fictional pen pals: pick a fictional confidant, write slowly, and wait slowly for the reply.\nAll characters are AI-generated fictional people, not real people; replies are AI-generated and labelled “AI-generated”.\nLetters are stored encrypted — admins can\'t see any individual user\'s content.</string>
-    <string name="version">Version 0.2.0</string>
+    <string name="about_text">Slowfriend · Slow letters + fictional pen pals: pick a fictional confidant, write slowly, and wait slowly for the reply.\nAll characters are AI-generated fictional people, not real people; replies are AI-generated and labelled “AI-generated”.\nLetters are stored encrypted — admins can\'t see any individual user\'s content.</string>
+    <string name="version">Version 0.2.2</string>
 
     <!-- In-app update (version.json on Alist, DownloadManager, FileProvider install) -->
     <string name="update_check">Check for updates</string>
@@ -202,7 +202,7 @@
     <string name="unread_channel_name">Unread reply badge</string>
     <string name="unread_channel_desc">Number of unread replies (for the launcher icon badge; clears once read)</string>
     <string name="unread_notification_title">%1$d unread replies</string>
-    <string name="unread_notification_text">Open Penpal and see what your confidant wrote back.</string>
+    <string name="unread_notification_text">Open Slowfriend and see what your confidant wrote back.</string>
     <string name="reminder_morning_title">Your pen pal may have replied</string>
     <string name="reminder_morning_text">Open Penpal and see what your confidant wrote back.</string>
     <string name="reminder_evening_title">Did you write to your pen pal today?</string>
@@ -319,4 +319,29 @@
     <string name="memory_kind_note">Note</string>
     <string name="memory_kind_emotion">Mood</string>
     <string name="memory_kind_insight">Insight</string>
+
+    <!-- Slowfriend P0: mailbox / envelope / letter paper / stamp album -->
+    <string name="mailbox_in_transit">On the way</string>
+    <string name="mailbox_filter_all">All</string>
+    <string name="mailbox_filter_received">Received</string>
+    <string name="mailbox_filter_sent">Sent</string>
+    <string name="mailbox_filter_empty">No letters of this kind yet.</string>
+    <string name="mailbox_go_penpals">Choose a pen pal</string>
+    <string name="verify_tag">To verify</string>
+    <string name="envelope_from">From: %1$s</string>
+    <string name="envelope_to">To: %1$s</string>
+    <string name="envelope_me">Me</string>
+    <string name="envelope_unread">Unopened</string>
+    <string name="envelope_seal_initial">S</string>
+    <string name="envelope_expected_arrival">Expected to arrive %1$s</string>
+    <string name="envelope_expected_today">Expected to arrive today</string>
+    <string name="stamp_slow">SLOW</string>
+    <string name="letter_from_place">From %1$s</string>
+    <string name="letter_to_place">To %1$s</string>
+    <string name="letter_photo_placeholder_title">Photo enclosed</string>
+    <string name="letter_photo_placeholder_body">Photos sent with future replies will be tucked into this letter.</string>
+    <string name="letter_rules_expand">Reply pace</string>
+    <string name="letter_rules_collapse">Hide reply pace</string>
+    <string name="me_stamp_album">Stamp album</string>
+    <string name="me_entries">Shortcuts</string>
 </resources>
