@@ -200,9 +200,12 @@ class PenpalRepository(
      */
     private suspend fun anonymousLink(): Pair<String?, String?> {
         if (settings.accountEmail.first() != null) return null to null
-        val deviceId = settings.getOrCreateDeviceId().takeIf { it.isNotBlank() }
+        // Send the token ONLY. It proves ownership and identifies the
+        // anonymous device by itself; also sending the stored
+        // device_id broke registration ("device_mismatch") whenever
+        // the stored id had drifted from the token's device.
         val token = settings.token.first().takeIf { !it.isNullOrBlank() }
-        return deviceId to token
+        return null to token
     }
 
     /**

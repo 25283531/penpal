@@ -1,0 +1,18 @@
+# Only if nothing else serves 80/443 on this server.
+services:
+  slowfriend-caddy:
+    image: caddy:2
+    container_name: slowfriend-caddy
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+volumes:
+  caddy_data:
+  caddy_config:

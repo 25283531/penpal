@@ -12,6 +12,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.UUID
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "penpal_settings")
@@ -90,12 +92,16 @@ class SettingsStore(context: Context) {
     }
 
     /** Returns the stored device id, generating + persisting one on first run. */
-    suspend fun getOrCreateDeviceId(): String {
+    suspend fun getOrCreateDeviceId(): String = deviceIdMutex.withLock {
+        // Serialised: concurrent first-launch callers used to each
+        // generate a different UUID, so the token ended up bound to
+        // one id while another id stayed stored — registration then
+        // failed with device_mismatch.
         val existing = store.data.map { it[KEY_DEVICE_ID] }.first()
-        if (!existing.isNullOrBlank()) return existing
+        if (!existing.isNullOrBlank()) return@withLock existing
         val created = UUID.randomUUID().toString()
         store.edit { it[KEY_DEVICE_ID] = created }
-        return created
+        created
     }
 
     suspend fun saveToken(token: String?) {
@@ -144,6 +150,7 @@ class SettingsStore(context: Context) {
     }
 
     companion object {
+        private val deviceIdMutex = Mutex()
         const val LANGUAGE_DEFAULT = "zh"
         const val LANGUAGE_EN = "en"
         private val KEY_DEVICE_ID = stringPreferencesKey("device_id")

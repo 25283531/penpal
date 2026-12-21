@@ -1,0 +1,7 @@
+# Append to the server's Caddyfile (only if Caddy already serves 80/443;
+# otherwise run the bundled caddy service in docker-compose.caddy.yml).
+# DNS: api.slowfriend.app A -> 43.163.99.248, DNS-only (grey cloud) so
+# Caddy gets a Let's Encrypt cert and the app's LE root pins match.
+api.slowfriend.app {
+    reverse_proxy 127.0.0.1:7001
+}
