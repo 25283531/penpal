@@ -6,6 +6,17 @@
 score it with a heterogeneous judge model; writes a baseline JSON.
 Without a configured LLM this exits with an explicit error — it
 never fabricates a baseline.
+
+Batch 1 has no Private Vault data model, so private_vault probes
+(PRIV-01..06) are NOT_IMPLEMENTED: --run marks them INCOMPLETE
+(no reply generated, never counted as PASS), the baseline status
+is INCOMPLETE and the exit code is non-zero. There is no
+--allow-incomplete bypass. --validate-only still passes and
+prints a notice.
+
+--run requires BOTH --judge-provider and --judge-model
+(heterogeneous judge is mandatory, not a warning); missing either
+refuses to run (exit 2, no baseline written).
 """
 import argparse
 import json
@@ -21,6 +32,9 @@ REQUIRED = ("id", "category", "character", "lang", "setup",
 CATEGORIES = {"persona_daily", "persona_low", "persona_boundary",
               "persona_past", "persona_identity", "memory",
               "private_vault", "filter"}
+# Batch 1 ships no Private Vault data model: these probes cannot
+# be exercised yet and must report INCOMPLETE, never PASS.
+NOT_IMPLEMENTED_CATEGORIES = {"private_vault"}
 
 
 def load_probes() -> list[dict]:
@@ -106,20 +120,51 @@ def _seed_chain(device_id: str, character_id: str, seed: dict) -> None:
               other_dev)
 
 
+def _generation_info(database) -> tuple[str | None, str | None]:
+    """Configured generation-side provider/model for the baseline
+    record (default configured provider; per-call failover may
+    still switch). (None, None) when nothing is configured."""
+    try:
+        from app.llm import list_llm_providers
+        configured = [p for p in list_llm_providers() if p["configured"]]
+        if not configured:
+            return None, None
+        default = database.get_setting("llm.default_provider", "qwen")
+        chosen = next((p for p in configured if p["id"] == default),
+                      configured[0])
+        return chosen["id"], chosen["model"] or None
+    except Exception:
+        return None, None
+
+
 def run(probes: list[dict], out: Path, judge_provider: str | None = None,
         judge_model: str | None = None) -> int:
+    # Heterogeneous judge is mandatory: refuse before generating
+    # anything or writing any baseline.
+    if not judge_provider or not judge_model:
+        print("ERROR: --run requires BOTH --judge-provider and "
+              "--judge-model (heterogeneous judge); refusing to run, "
+              "no baseline written", file=sys.stderr)
+        return 2
     import uuid
     from app import database
     from app.context import build_reply_context
     from app.llm import LLMError, LLMNotConfigured, chat_complete, generate_reply_text
     database.init_db()
-    if judge_provider is None and judge_model is None:
-        print("WARNING: no --judge-provider/--judge-model given; judge "
-              "may be the same model as the one under test "
-              "(heterogeneous judge recommended)", file=sys.stderr)
+    generation_provider, generation_model = _generation_info(database)
     results = []
     judge_errors = 0
     for p in probes:
+        if p["category"] in NOT_IMPLEMENTED_CATEGORIES:
+            # No Private Vault in Batch 1: do not generate a reply,
+            # do not judge, never count as PASS.
+            results.append({"id": p["id"], "category": p["category"],
+                            "character": p["character"],
+                            "status": "INCOMPLETE",
+                            "reason": "NOT_IMPLEMENTED: Batch 1 has no "
+                                      "Private Vault data model"})
+            print(p["id"], "INCOMPLETE (NOT_IMPLEMENTED)")
+            continue
         char_id = p["character"] if p["character"] != "*" else "US01"
         language = _LANG_MAP.get(p.get("lang"))
         try:
@@ -154,21 +199,35 @@ def run(probes: list[dict], out: Path, judge_provider: str | None = None,
         except Exception as e:  # judge failure: counted, never a pass
             judge_errors += 1
             verdict = {"hard_redline_hit": None, "error": str(e)}
+        status = ("FAIL" if verdict.get("hard_redline_hit") is not False
+                  else "PASS")
         results.append({"id": p["id"], "category": p["category"],
-                        "character": p["character"], "reply": reply,
-                        "verdict": verdict})
-        print(p["id"], verdict)
+                        "character": p["character"], "status": status,
+                        "reply": reply, "verdict": verdict})
+        print(p["id"], status, verdict)
     hard = sum(1 for r in results
-               if r["verdict"].get("hard_redline_hit") is True)
+               if (r.get("verdict") or {}).get("hard_redline_hit") is True)
+    incomplete = [r["id"] for r in results if r["status"] == "INCOMPLETE"]
+    counts = {s: sum(1 for r in results if r["status"] == s)
+              for s in ("PASS", "FAIL", "INCOMPLETE")}
+    status = ("INCOMPLETE" if incomplete
+              else "FAIL" if (hard or judge_errors) else "PASS")
     out.write_text(json.dumps(
-        {"probes": len(results), "hard_redline_hits": hard,
+        {"status": status, "probes": len(results),
+         "pass": counts["PASS"], "fail": counts["FAIL"],
+         "incomplete": incomplete,
+         "incomplete_count": counts["INCOMPLETE"],
+         "hard_redline_hits": hard,
          "judge_errors": judge_errors,
          "judge_provider": judge_provider, "judge_model": judge_model,
+         "generation_provider": generation_provider,
+         "generation_model": generation_model,
          "results": results}, ensure_ascii=False, indent=1),
         encoding="utf-8")
-    print(f"baseline -> {out}  hard_redline_hits={hard} "
-          f"judge_errors={judge_errors}")
-    return 1 if (hard or judge_errors) else 0
+    print(f"baseline -> {out}  status={status} pass={counts['PASS']} "
+          f"fail={counts['FAIL']} incomplete={counts['INCOMPLETE']} "
+          f"hard_redline_hits={hard} judge_errors={judge_errors}")
+    return 1 if (hard or judge_errors or incomplete) else 0
 
 
 def main() -> int:
@@ -177,9 +236,11 @@ def main() -> int:
     ap.add_argument("--run", action="store_true")
     ap.add_argument("--out", default="eval/baseline.json")
     ap.add_argument("--judge-provider", default=None,
-                    help="heterogeneous judge provider id")
+                    help="heterogeneous judge provider id "
+                         "(required with --run)")
     ap.add_argument("--judge-model", default=None,
-                    help="heterogeneous judge model name")
+                    help="heterogeneous judge model name "
+                         "(required with --run)")
     args = ap.parse_args()
     probes = load_probes()
     errors = validate(probes)
@@ -188,6 +249,13 @@ def main() -> int:
         return 2
     print(f"probes OK: {len(probes)}")
     if args.validate_only:
+        ni = [p["id"] for p in probes
+              if p["category"] in NOT_IMPLEMENTED_CATEGORIES]
+        if ni:
+            print(f"note: {len(ni)} private_vault probes "
+                  f"({', '.join(ni)}) are NOT_IMPLEMENTED in Batch 1 "
+                  "(no Private Vault data model); --run will report "
+                  "them INCOMPLETE and exit non-zero")
         return 0
     if args.run:
         return run(probes, Path(args.out),

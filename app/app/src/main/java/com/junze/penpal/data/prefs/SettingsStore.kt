@@ -132,6 +132,13 @@ class SettingsStore(context: Context) {
     // SHA-256 namespace (review round 2): the old 32-bit
     // hashCode() namespace could collide across accounts on the
     // same install and surface account A's draft in account B.
+    // Legacy hashCode-keyed drafts are therefore NOT read or
+    // migrated: a 32-bit namespace cannot prove which account a
+    // legacy draft belongs to, so there is no safe migration —
+    // reading one back could show another account's unsent
+    // letter. They are simply abandoned (clearAllDrafts() still
+    // wipes every draft_letter_* key, legacy included, on
+    // logout); only the SHA-256 key is read, saved and cleared.
     private fun draftNamespace(prefs: Preferences): String {
         val email = prefs[KEY_ACCOUNT_EMAIL]?.lowercase() ?: return "anon"
         return MessageDigest.getInstance("SHA-256")
@@ -139,16 +146,8 @@ class SettingsStore(context: Context) {
             .joinToString("") { "%02x".format(it) }
     }
 
-    private fun legacyDraftNamespace(prefs: Preferences): String =
-        (prefs[KEY_ACCOUNT_EMAIL]?.lowercase()?.hashCode()?.toUInt()
-            ?.toString(16) ?: "anon")
-
     fun draftLetter(characterId: String): Flow<String?> = store.data.map { prefs ->
-        // Read the SHA-256 key; fall back once to the legacy
-        // hashCode key so an in-flight draft survives the upgrade
-        // (next save writes the new key and drops the legacy one).
         val encoded = prefs[draftKey(draftNamespace(prefs), characterId)]
-            ?: prefs[draftKey(legacyDraftNamespace(prefs), characterId)]
         encoded?.let {
             runCatching { LetterTextCrypto.decrypt(it) }.getOrNull()
         }
@@ -162,14 +161,12 @@ class SettingsStore(context: Context) {
         val encoded = runCatching { LetterTextCrypto.encrypt(text) }.getOrNull() ?: return
         store.edit {
             it[draftKey(draftNamespace(it), characterId)] = encoded
-            it.remove(draftKey(legacyDraftNamespace(it), characterId))
         }
     }
 
     suspend fun clearDraftLetter(characterId: String) {
         store.edit {
             it.remove(draftKey(draftNamespace(it), characterId))
-            it.remove(draftKey(legacyDraftNamespace(it), characterId))
         }
     }
 

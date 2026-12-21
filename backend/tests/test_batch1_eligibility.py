@@ -630,3 +630,255 @@ def test_member_choice_quota_atomic_and_remaining():
               if c in database.unlock_sources(dev)]
     assert database.grant_member_choice_unlock(dev, opened[0]) == 0
     assert database.member_choice_opens_last_30d(dev) == 3
+
+
+def test_member_choice_30d_boundary_uses_real_timestamps():
+    """Round 2 C: the rolling-30-day window compares real
+    timestamps (julianday), not ISO strings — a choice open
+    30 days + 5 minutes ago is outside the window even though
+    its 'T'-separated ISO string sorts after the space-separated
+    datetime('now', '-30 days') cutoff on the boundary date.
+    Both the remaining-quota read and the atomic grant use the
+    same boundary."""
+    def seed(dev, modifiers, cids):
+        with database.connect() as conn:
+            for cid in cids:
+                conn.execute(
+                    "INSERT INTO unlocks (device_id, character_id,"
+                    " source, created_at) VALUES (?, ?,"
+                    " 'member_choice', strftime("
+                    "'%Y-%m-%dT%H:%M:%S+00:00', 'now',"
+                    + ", ".join("?" for _ in modifiers) + "))",
+                    (dev, cid, *modifiers))
+
+    # Just inside the window: counts, quota exhausted.
+    dev_in = _dev("quota-in")
+    seed(dev_in, ("-30 days", "+5 minutes"),
+         ["UK02", "UK03", "CA02"])
+    assert database.member_choice_opens_last_30d(dev_in) == 3
+    assert database.member_choice_remaining(dev_in) == 0
+    assert database.grant_member_choice_unlock(dev_in, "CA03") is None
+
+    # Just outside the window: does not count, grant succeeds.
+    dev_out = _dev("quota-out")
+    seed(dev_out, ("-30 days", "-5 minutes"),
+         ["UK02", "UK03", "CA02"])
+    assert database.member_choice_opens_last_30d(dev_out) == 0
+    assert database.member_choice_remaining(dev_out) == 3
+    assert database.grant_member_choice_unlock(dev_out, "CA03") == 2
+    assert database.member_choice_opens_last_30d(dev_out) == 1
+
+    # Mixed ages: only the in-window row counts.
+    dev_mixed = _dev("quota-mixed")
+    seed(dev_mixed, ("-29 days",), ["UK02"])
+    seed(dev_mixed, ("-31 days",), ["UK03"])
+    assert database.member_choice_opens_last_30d(dev_mixed) == 1
+    assert database.member_choice_remaining(dev_mixed) == 2
+
+
+# ---------- review round 2 A: summary body atomicity + old-summary lineage ----------
+
+def _second_consolidation_payload():
+    return ('{"memories": [{"kind": "note", "text": "他开始每天晨跑",'
+            ' "emotion": "坚定", "importance": 0.7}],'
+            ' "persona_summary": "我是Maggie，我们聊过晨跑，越来越默契。"}')
+
+
+def test_content_writer_failure_rolls_back_body_edges_and_record():
+    """P0: content_writer runs in the publish transaction — a crash
+    inside it leaves old body, old edges and old record untouched."""
+    dev = _dev("writer-crash")
+    l1 = _user_letter(dev, "第一封信，聊聊阳台的薄荷。")
+    eligibility.evaluate_letter(l1)
+    summary_id = eligibility.persona_summary_id(dev, CHAR)
+    snap = eligibility.snapshot_versions([(l1["id"], "letter")])
+    assert eligibility.commit_lineage_and_publish(
+        summary_id, "persona_summary", [(l1["id"], "letter")], snap,
+        replace=True,
+        content_writer=evolution._persona_summary_writer(
+            dev, CHAR, "旧摘要正文", "llm")) is True
+    assert database.get_persona(dev, CHAR)["summary"] == "旧摘要正文"
+    old_version = eligibility.get_eligibility(
+        summary_id, "persona_summary")["eligibility_version"]
+
+    l2 = _user_letter(dev, "第二封信，聊聊周末爬山。")
+    eligibility.evaluate_letter(l2)
+    snap2 = eligibility.snapshot_versions(
+        [(l1["id"], "letter"), (l2["id"], "letter")])
+
+    def crashing_writer(conn):
+        conn.execute(
+            "UPDATE persona SET summary = ?, summary_source = 'llm'"
+            " WHERE device_id = ? AND character_id = ?",
+            (database.encrypt_text("新摘要正文"), dev, CHAR))
+        raise RuntimeError("simulated crash inside writer")
+
+    with pytest.raises(RuntimeError):
+        eligibility.commit_lineage_and_publish(
+            summary_id, "persona_summary",
+            [(l1["id"], "letter"), (l2["id"], "letter")], snap2,
+            content_writer=crashing_writer)
+    persona = database.get_persona(dev, CHAR)
+    assert persona["summary"] == "旧摘要正文"
+    assert eligibility.lineage_sources(summary_id, "persona_summary") == [
+        (str(l1["id"]), "letter")]
+    record = eligibility.get_eligibility(summary_id, "persona_summary")
+    assert record["eligibility"] == "eligible"
+    assert record["eligibility_version"] == old_version
+
+    def sqlite_writer(conn):
+        conn.execute(
+            "UPDATE persona SET summary = ?"
+            " WHERE device_id = ? AND character_id = ?",
+            (database.encrypt_text("新摘要正文"), dev, CHAR))
+        conn.execute("INSERT INTO no_such_table VALUES (1)")
+
+    # sqlite3.Error inside the writer: False after rollback.
+    assert eligibility.commit_lineage_and_publish(
+        summary_id, "persona_summary",
+        [(l1["id"], "letter"), (l2["id"], "letter")], snap2,
+        content_writer=sqlite_writer) is False
+    assert database.get_persona(dev, CHAR)["summary"] == "旧摘要正文"
+    assert eligibility.lineage_sources(summary_id, "persona_summary") == [
+        (str(l1["id"]), "letter")]
+    assert eligibility.get_eligibility(
+        summary_id, "persona_summary")["eligibility_version"] == old_version
+
+    # Success: body, edges and record swap together.
+    assert eligibility.commit_lineage_and_publish(
+        summary_id, "persona_summary",
+        [(l1["id"], "letter"), (l2["id"], "letter")], snap2,
+        content_writer=evolution._persona_summary_writer(
+            dev, CHAR, "新摘要正文", "llm")) is True
+    assert database.get_persona(dev, CHAR)["summary"] == "新摘要正文"
+    assert set(eligibility.lineage_sources(
+        summary_id, "persona_summary")) == {
+            (str(l1["id"]), "letter"), (str(l2["id"]), "letter")}
+    assert eligibility.get_eligibility(
+        summary_id, "persona_summary")["eligibility_version"] == \
+        old_version + 1
+
+
+def test_old_summary_version_only_change_during_generation_rejects():
+    """P0: the snapshot covers the old summary object itself — a
+    pure version bump during generation rejects the publish."""
+    dev = _dev("summary-toctou")
+    _user_letter(dev, "最近在阳台种了薄荷，长得很好，心情也不错。")
+    with patch("app.evolution.chat_complete",
+               return_value=_fake_consolidation_payload()):
+        out = evolution.run_consolidation(dev, CHAR, force=True)
+    assert out["status"] == "done", out
+    old_summary = database.get_persona(dev, CHAR)["summary"]
+    summary_id = eligibility.persona_summary_id(dev, CHAR)
+    old_edges = eligibility.lineage_sources(summary_id, "persona_summary")
+
+    _user_letter(dev, "我开始每天晨跑了，跑完神清气爽。")
+    bumped = {}
+
+    def fake_chat(system, user, **kw):
+        # Only the old summary's own version moves (still eligible).
+        bumped["version"] = eligibility.set_eligibility(
+            summary_id, "persona_summary", "eligible"
+        )["eligibility_version"]
+        return _second_consolidation_payload()
+
+    with patch("app.evolution.chat_complete", side_effect=fake_chat):
+        out2 = evolution.run_consolidation(dev, CHAR, force=True)
+    assert out2["status"] == "pending", out2
+    assert database.get_consolidation_applied(
+        out2["idempotency_key"]) is None
+    assert len(database.list_consolidation_pending(dev, CHAR)) == 1
+    # New memory never published; old summary body/edges untouched,
+    # record version is exactly the manual bump (publish added none).
+    new = [m for m in database.list_memories(dev, CHAR)
+           if m["text"] == "他开始每天晨跑"]
+    assert len(new) == 1
+    assert eligibility.is_eligible(new[0]["id"], "memory") is False
+    assert database.get_persona(dev, CHAR)["summary"] == old_summary
+    assert eligibility.lineage_sources(
+        summary_id, "persona_summary") == old_edges
+    record = eligibility.get_eligibility(summary_id, "persona_summary")
+    assert record["eligibility"] == "eligible"
+    assert record["eligibility_version"] == bumped["version"]
+    # The unpublished memory text stays out (the letter excerpt
+    # itself, "我开始每天晨跑了", is ordinary context).
+    assert "他开始每天晨跑" not in build_reply_context(
+        dev, CHAR, query_text="晨跑")
+
+
+def test_old_summary_source_invalidated_excludes_new_memory():
+    """P0: distilled memories lineage to the old summary object;
+    the new summary keeps old edges + new sources, never itself."""
+    dev = _dev("summary-lineage")
+    l1 = _user_letter(dev, "最近在阳台种了薄荷，长得很好，心情也不错。")
+    with patch("app.evolution.chat_complete",
+               return_value=_fake_consolidation_payload()):
+        assert evolution.run_consolidation(
+            dev, CHAR, force=True)["status"] == "done"
+    # Keep round-1 memory out of round-2 input so the only path
+    # from l1 to the new memory is through the old summary.
+    memory1 = database.list_memories(dev, CHAR)[0]
+    database.update_memory(memory1["id"], {"disabled": 1})
+    # Pin l1/last_run into the past so round-2 events contain l2
+    # only (second-resolution timestamps would otherwise re-include
+    # l1 and give the new memory a direct l1 edge).
+    conn = database.connect()
+    try:
+        conn.execute(
+            "UPDATE letters SET created_at = '2020-01-01 00:00:00'"
+            " WHERE id = ?", (l1["id"],))
+        conn.commit()
+    finally:
+        conn.close()
+    database.set_consolidation_last_run(
+        dev, CHAR, "2020-06-01 00:00:00")
+
+    l2 = _user_letter(dev, "我开始每天晨跑了，跑完神清气爽。")
+    with patch("app.evolution.chat_complete",
+               return_value=_second_consolidation_payload()):
+        out = evolution.run_consolidation(dev, CHAR, force=True)
+    assert out["status"] == "done", out
+    summary_id = eligibility.persona_summary_id(dev, CHAR)
+    memory2 = [m for m in database.list_memories(dev, CHAR)
+               if m["text"] == "他开始每天晨跑"][0]
+    assert set(eligibility.lineage_sources(memory2["id"], "memory")) == {
+        (str(l2["id"]), "letter"), (summary_id, "persona_summary")}
+    summary_sources = set(eligibility.lineage_sources(
+        summary_id, "persona_summary"))
+    assert summary_sources == {
+        (str(l1["id"]), "letter"), (str(l2["id"]), "letter")}
+    assert (summary_id, "persona_summary") not in summary_sources
+    assert eligibility.is_eligible(memory2["id"], "memory") is True
+
+    # The old summary's source falls: summary and the memory
+    # distilled with it in the prompt fall too, even though l2
+    # itself is still eligible.
+    eligibility.set_eligibility(l1["id"], "letter", "ineligible")
+    assert eligibility.is_eligible(l2["id"], "letter") is True
+    assert eligibility.is_eligible(summary_id, "persona_summary") is False
+    assert eligibility.is_eligible(memory2["id"], "memory") is False
+    kept = eligibility.filter_eligible_memories(
+        database.list_memories(dev, CHAR))
+    assert memory2["id"] not in [m["id"] for m in kept]
+    ctx = build_reply_context(dev, CHAR, query_text="晨跑")
+    assert "他开始每天晨跑" not in ctx
+    assert "越来越默契" not in ctx
+
+
+def test_rule_summary_written_atomically_with_lineage():
+    """P0: the rule-based summary also goes through content_writer
+    (body + lineage + eligibility together), not update_persona."""
+    dev = _dev("rule-writer")
+    letter = _user_letter(dev, "最近在阳台种了薄荷，长得很好。")
+    with patch("app.evolution.chat_complete",
+               side_effect=evolution.LLMNotConfigured("no key")):
+        out = evolution.run_consolidation(dev, CHAR, force=True)
+    assert out["status"] == "done", out
+    assert out["persona_updated"] is True
+    persona = database.get_persona(dev, CHAR)
+    assert persona["summary_source"] == "rule"
+    assert persona["summary"]
+    summary_id = eligibility.persona_summary_id(dev, CHAR)
+    assert eligibility.lineage_sources(summary_id, "persona_summary") == [
+        (str(letter["id"]), "letter")]
+    assert eligibility.is_eligible(summary_id, "persona_summary") is True

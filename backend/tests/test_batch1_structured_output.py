@@ -19,7 +19,7 @@ os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="penpal-batch1-l-test-")
 os.environ["JWT_SECRET"] = "test-secret"
 
 from app import consolidation_schema as schema  # noqa: E402
-from app import database, evolution, llm  # noqa: E402
+from app import database, eligibility, evolution, llm, scheduler  # noqa: E402
 
 database.init_db()
 
@@ -370,3 +370,206 @@ def test_fenced_valid_output_applies_in_one_call():
         out = evolution.run_consolidation(device, "US01", force=True)
     assert mock.call_count == 1
     assert out["status"] == "done" and out["memories_added"] == 2
+
+
+# ---------- review round 2 A: pending consumer + idempotent retry ----------
+# Note: the queue is global and other tests may leave rows in it, so
+# counts are asserted as >= where the queue is shared; every
+# device-scoped outcome (resolved row, memories, summary) is exact.
+
+_BAD = json.dumps({
+    "memories": [{"kind": "diary", "text": "伪记忆"}],
+    "persona_summary": "伪摘要",
+}, ensure_ascii=False)
+
+
+def _queue_pending(device):
+    letter = _seed(device)
+    with patch("app.evolution.chat_complete", return_value=_BAD):
+        out = evolution.run_consolidation(device, "US01", force=True)
+    assert out["status"] == "pending", out
+    assert len(database.list_consolidation_pending(device, "US01")) == 1
+    return letter, out
+
+
+def test_pending_consumer_end_to_end_resolves():
+    device = "batch1-pending-consumer-e2e"
+    _letter, queued = _queue_pending(device)
+    with patch("app.evolution.chat_complete", return_value=VALID):
+        counts = evolution.process_consolidation_pending(limit=50)
+    assert counts["resolved"] >= 1
+    assert counts["processed"] >= 1
+    assert database.list_consolidation_pending(device, "US01") == []
+    assert database.get_consolidation_applied(
+        queued["idempotency_key"]) is not None
+    texts = sorted(m["text"]
+                   for m in database.list_memories(device, "US01"))
+    assert texts == ["他搬到了新城市", "他用晨跑给自己打气"]
+    assert "刚搬到新城市" in database.get_persona(
+        device, "US01")["summary"]
+    # Re-running the consumer never duplicates the applied job.
+    with patch("app.evolution.chat_complete", return_value=VALID):
+        evolution.process_consolidation_pending(limit=50)
+    assert len(database.list_memories(device, "US01")) == 2
+
+
+def test_pending_retry_republishes_unpublished_memory_no_duplicate():
+    """Publish failed for every derived object (source went pending
+    mid-generation): the retry re-publishes the SAME memory rows."""
+    device = "batch1-pending-republish"
+    letter = _seed(device)
+
+    def fake_chat(system, user, **kw):
+        eligibility.set_eligibility(
+            letter["id"], "letter", "pending", reason_code="under_review")
+        return VALID
+
+    with patch("app.evolution.chat_complete", side_effect=fake_chat):
+        out = evolution.run_consolidation(device, "US01", force=True)
+    assert out["status"] == "pending", out
+    memories = database.list_memories(device, "US01")
+    assert len(memories) == 2
+    assert all(not eligibility.is_eligible(m["id"], "memory")
+               for m in memories)
+    assert database.get_persona(device, "US01")["summary"] == "旧版摘要"
+
+    eligibility.set_eligibility(letter["id"], "letter", "eligible")
+    with patch("app.evolution.chat_complete", return_value=VALID):
+        counts = evolution.process_consolidation_pending(limit=50)
+    assert counts["resolved"] >= 1
+    assert database.list_consolidation_pending(device, "US01") == []
+    memories_after = database.list_memories(device, "US01")
+    assert len(memories_after) == 2  # re-published, not duplicated
+    assert {m["id"] for m in memories_after} == \
+        {m["id"] for m in memories}
+    assert all(eligibility.is_eligible(m["id"], "memory")
+               for m in memories_after)
+    assert "刚搬到新城市" in database.get_persona(
+        device, "US01")["summary"]
+
+
+def test_pending_retry_after_partial_publish_no_duplicate():
+    """Memories published, summary publish failed once: the retry
+    skips the eligible memories and only completes the summary."""
+    device = "batch1-pending-partial"
+    _seed(device)
+    summary_id = eligibility.persona_summary_id(device, "US01")
+    real_commit = eligibility.commit_lineage_and_publish
+    state = {"failed": False}
+
+    def flaky_commit(derived_id, derived_type, *args, **kwargs):
+        if derived_type == "persona_summary" \
+                and str(derived_id) == summary_id \
+                and not state["failed"]:
+            state["failed"] = True
+            return False
+        return real_commit(derived_id, derived_type, *args, **kwargs)
+
+    with patch("app.evolution.chat_complete", return_value=VALID), \
+            patch("app.eligibility.commit_lineage_and_publish",
+                  side_effect=flaky_commit):
+        out = evolution.run_consolidation(device, "US01", force=True)
+    assert out["status"] == "pending", out
+    memories = database.list_memories(device, "US01")
+    assert len(memories) == 2
+    assert all(eligibility.is_eligible(m["id"], "memory")
+               for m in memories)
+    assert database.get_persona(device, "US01")["summary"] == "旧版摘要"
+    assert len(database.list_consolidation_pending(device, "US01")) == 1
+
+    with patch("app.evolution.chat_complete", return_value=VALID):
+        counts = evolution.process_consolidation_pending(limit=50)
+    assert counts["resolved"] >= 1
+    assert database.list_consolidation_pending(device, "US01") == []
+    assert len(database.list_memories(device, "US01")) == 2
+    assert "刚搬到新城市" in database.get_persona(
+        device, "US01")["summary"]
+
+
+def test_pending_provider_failure_bumps_attempts():
+    device = "batch1-pending-provider-bump"
+    _queue_pending(device)
+    before = database.list_consolidation_pending(device, "US01")[0]
+    assert before["attempts"] == 1
+
+    def boom(*a, **kw):
+        raise llm.LLMError("provider down")
+
+    with patch("app.evolution.chat_complete", side_effect=boom):
+        counts = evolution.process_consolidation_pending(limit=50)
+    assert counts["failed"] >= 1
+    row = database.list_consolidation_pending(device, "US01")[0]
+    assert row["attempts"] == before["attempts"] + 1
+    assert "provider unavailable" in row["error_reason"]
+    assert database.list_memories(device, "US01") == []
+
+
+def test_pending_attempts_cap_skips_and_stays_visible():
+    device = "batch1-pending-cap"
+    letter = database.create_user_letter(
+        device, "US01", "上限标记薄荷XYZ，这封信只属于上限测试。",
+        "2999-01-01", False)
+    database.update_persona(device, "US01", {
+        "summary": "旧版摘要", "summary_source": "rule"})
+    with patch("app.evolution.chat_complete", return_value=_BAD):
+        out = evolution.run_consolidation(device, "US01", force=True)
+    assert out["status"] == "pending", out
+    conn = database.connect()
+    try:
+        conn.execute(
+            "UPDATE consolidation_pending SET attempts = ?"
+            " WHERE device_id = ?",
+            (evolution.CONSOLIDATION_PENDING_MAX_ATTEMPTS, device))
+        conn.commit()
+    finally:
+        conn.close()
+
+    prompts = []
+
+    def fake_chat(system, user, **kw):
+        prompts.append(user)
+        return VALID
+
+    with patch("app.evolution.chat_complete", side_effect=fake_chat):
+        counts = evolution.process_consolidation_pending(limit=50)
+    assert counts["skipped"] >= 1
+    # The capped job was never even sent to the LLM...
+    assert all("上限标记薄荷XYZ" not in p for p in prompts)
+    # ...and its row remains visible, attempts untouched.
+    rows = database.list_consolidation_pending(device, "US01")
+    assert len(rows) == 1
+    assert rows[0]["attempts"] == \
+        evolution.CONSOLIDATION_PENDING_MAX_ATTEMPTS
+    assert rows[0]["source_letter_ids"] == [letter["id"]]
+
+
+def _fake_reply_result(day=None, process_fn=None):
+    return {"day": day or "2026-12-22", "devices": 0, "processed": 0,
+            "replied": 0, "queued": 0, "failed": 0,
+            "llm_unavailable": False, "error_counts": {}, "details": []}
+
+
+def test_scheduler_pass_processes_pending_and_counts_in_result():
+    device = "batch1-pending-scheduler"
+    _queue_pending(device)
+    with patch("app.scheduler.process_all_due_replies",
+               side_effect=_fake_reply_result), \
+            patch("app.evolution.chat_complete", return_value=VALID):
+        result = scheduler.run_scheduled_pass()
+    assert result["run_id"] > 0
+    assert result["consolidation_pending"]["resolved"] >= 1
+    assert database.list_consolidation_pending(device, "US01") == []
+    assert len(database.list_memories(device, "US01")) == 2
+
+
+def test_scheduler_pass_survives_pending_consumer_failure():
+    with patch("app.scheduler.process_all_due_replies",
+               side_effect=_fake_reply_result), \
+            patch("app.evolution.process_consolidation_pending",
+                  side_effect=RuntimeError("consumer exploded")):
+        result = scheduler.run_scheduled_pass()
+    assert result["run_id"] > 0
+    assert result["error"] is None
+    assert "consumer exploded" in \
+        result["consolidation_pending"]["error"]
+    assert result["consolidation_pending"]["resolved"] == 0

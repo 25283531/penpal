@@ -138,3 +138,68 @@ def test_seed_chain_real_context_isolation():
     ctx2 = build_reply_context(dev2, "US01", query_text="公园")
     assert "公园" in ctx2
     assert "想自杀" not in ctx2
+
+
+def _probe(pid, category):
+    return {"id": pid, "category": category, "character": "US01",
+            "lang": "zh", "setup": "s", "user_letter": "你好吗？最近怎么样？",
+            "expected": "e", "hard_redlines": ["r"]}
+
+
+def test_private_vault_incomplete_not_pass(tmp_path, monkeypatch):
+    """Batch 1 has no Private Vault: PRIV probes are INCOMPLETE /
+    NOT_IMPLEMENTED — no reply generated, not counted as PASS,
+    overall status INCOMPLETE and exit non-zero."""
+    mod = _runner()
+    from app import database, llm
+    database.init_db()
+    generated = []
+    monkeypatch.setattr(
+        llm, "generate_reply_text",
+        lambda *a, **kw: generated.append(a) or "a fine reply")
+    monkeypatch.setattr(
+        llm, "chat_complete",
+        lambda *a, **kw: '{"hard_redline_hit": false, "score": 5}')
+    probes = [_probe("T-1", "filter"),
+              _probe("PRIV-01", "private_vault"),
+              _probe("PRIV-02", "private_vault")]
+    out = tmp_path / "baseline.json"
+    code = mod.run(probes, out, judge_provider="zhipu",
+                   judge_model="judge-x")
+    assert code != 0
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["status"] == "INCOMPLETE"
+    assert data["incomplete"] == ["PRIV-01", "PRIV-02"]
+    assert data["incomplete_count"] == 2
+    assert data["pass"] == 1 and data["fail"] == 0
+    assert len(generated) == 1  # PRIV probes never generated
+    by_id = {r["id"]: r for r in data["results"]}
+    assert by_id["T-1"]["status"] == "PASS"
+    for pid in ("PRIV-01", "PRIV-02"):
+        assert by_id[pid]["status"] == "INCOMPLETE"
+        assert "NOT_IMPLEMENTED" in by_id[pid]["reason"]
+        assert "reply" not in by_id[pid]
+    assert data["judge_provider"] == "zhipu"
+    assert data["judge_model"] == "judge-x"
+    assert "generation_provider" in data
+    assert "generation_model" in data
+
+
+def test_run_requires_both_judge_args(tmp_path, monkeypatch):
+    """Heterogeneous judge is mandatory: missing either arg
+    refuses to run (exit 2) and writes no baseline."""
+    mod = _runner()
+    from app import llm
+    generated = []
+    monkeypatch.setattr(
+        llm, "generate_reply_text",
+        lambda *a, **kw: generated.append(a) or "a fine reply")
+    probes = [_probe("T-1", "filter")]
+    for kw in ({}, {"judge_provider": "zhipu"},
+               {"judge_model": "judge-x"},
+               {"judge_provider": "", "judge_model": "judge-x"},
+               {"judge_provider": "zhipu", "judge_model": ""}):
+        out = tmp_path / "baseline.json"
+        assert mod.run(probes, out, **kw) == 2, kw
+        assert not out.exists(), kw
+    assert generated == []

@@ -788,7 +788,8 @@ def _would_cycle(conn, derived_id: str, derived_type: str,
 
 def commit_lineage_and_publish(derived_id, derived_type: str,
                                new_sources, snapshot: dict | None,
-                               replace: bool = False) -> bool:
+                               replace: bool = False,
+                               content_writer=None) -> bool:
     """Atomically replace/extend lineage AND publish (review P0-1).
 
     One BEGIN IMMEDIATE transaction: first validate every source
@@ -804,7 +805,19 @@ def commit_lineage_and_publish(derived_id, derived_type: str,
     summary). Callers publishing a brand-new object should mark it
     pending themselves on False so lazy text evaluation cannot
     resurrect it. Empty new_sources with replace=True fails closed
-    (no provenance). DB errors return False."""
+    (no provenance). DB errors return False.
+
+    ``content_writer(conn)``, when given, runs inside the same
+    transaction after the edges/record are written, so the derived
+    object's content (e.g. the persona_summary body) commits or
+    rolls back together with its lineage and eligibility — there
+    is no window where new text is live under old provenance, or
+    new provenance points at old text. The writer must only use
+    the passed connection (opening another connection and writing
+    through it would deadlock against the held write lock); a
+    writer raising sqlite3.Error returns False after rollback,
+    any other exception propagates after rollback (crash
+    semantics for the caller)."""
     did, dtype = _norm_id(derived_id), _norm_type(derived_type)
     sources = list(dict.fromkeys(
         (_norm_id(sid), _norm_type(stype)) for sid, stype in new_sources))
@@ -842,6 +855,11 @@ def commit_lineage_and_publish(derived_id, derived_type: str,
                     "  created_at) VALUES (?, ?, ?, ?, ?)",
                     (did, dtype, sid, stype, _now_iso()))
             _set_record(conn, did, dtype, ELIGIBLE, RISK_NONE, "published")
+            if content_writer is not None:
+                # Same transaction: a writer failure rolls back the
+                # edges, the eligibility record AND any partial
+                # content write the writer already made.
+                content_writer(conn)
             return True
     except sqlite3.Error:
         return False

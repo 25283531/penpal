@@ -3119,11 +3119,16 @@ CHOICE_UNLOCK_SOURCES = ("member_choice", "premium_choice")
 
 
 def member_choice_opens_last_30d(device_id: str) -> int:
+    # julianday() both sides: created_at is ISO-8601 with a 'T'
+    # separator and offset, so a string comparison against
+    # datetime('now', ...) misjudges rows on the boundary date
+    # ('T' > ' ' makes any time that day look >= the cutoff).
     with connect() as conn:
         row = conn.execute(
             "SELECT COUNT(*) AS n FROM unlocks WHERE device_id = ?"
             " AND source = 'member_choice'"
-            " AND created_at >= datetime('now', '-30 days')",
+            " AND julianday(created_at)"
+            " >= julianday('now', '-30 days')",
             (device_id,),
         ).fetchone()
     return int(row["n"])
@@ -3155,7 +3160,8 @@ def grant_member_choice_unlock(device_id: str,
             used = conn.execute(
                 "SELECT COUNT(*) AS n FROM unlocks WHERE device_id = ?"
                 " AND source = 'member_choice'"
-                " AND created_at >= datetime('now', '-30 days')",
+                " AND julianday(created_at)"
+                " >= julianday('now', '-30 days')",
                 (device_id,)).fetchone()["n"]
             if existing is None and used >= MEMBER_CHOICE_OPENS_PER_30D:
                 conn.execute("ROLLBACK")

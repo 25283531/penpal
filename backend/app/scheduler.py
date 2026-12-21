@@ -18,7 +18,10 @@ no new dependency):
   concurrently with the next one.
 
 Each pass calls replies.process_all_due_replies (every device with a
-due letter), logs the outcome, and records it in the scheduler_runs
+due letter) and evolution.process_consolidation_pending (retrying
+queued memory-consolidation jobs; its counts ride along in the pass
+result as ``consolidation_pending`` and its failures never kill the
+pass), logs the outcome, and records it in the scheduler_runs
 table (counts only — see database.record_scheduler_run — surfaced in
 the admin dashboard aggregates). A letter is only marked replied when
 the LLM actually generated and stored a reply: with no LLM configured
@@ -35,12 +38,16 @@ import os
 import threading
 from datetime import datetime, timezone
 
-from . import database
+from . import database, evolution
 from .replies import process_all_due_replies
 
 logger = logging.getLogger("penpal.scheduler")
 
 DEFAULT_INTERVAL_SECONDS = 300
+# Pending consolidation jobs reprocessed per pass (bounded so a
+# large queue cannot starve reply generation; attempts are capped
+# inside evolution.process_consolidation_pending).
+CONSOLIDATION_PENDING_LIMIT = 20
 
 
 def interval_seconds() -> int:
@@ -76,6 +83,20 @@ def run_scheduled_pass(day: str | None = None, process_fn=None) -> dict:
             "failed": 0, "llm_unavailable": False, "error_counts": {},
             "details": [],
         }
+    # Drain the consolidation_pending queue every pass: jobs whose
+    # structured output failed validation / publish are retried
+    # here instead of waiting for a future letter. A failure in
+    # this step is counted in the result and never kills the pass.
+    try:
+        result["consolidation_pending"] = \
+            evolution.process_consolidation_pending(
+                limit=CONSOLIDATION_PENDING_LIMIT)
+    except Exception as e:  # noqa: BLE001 — must not kill the pass
+        logger.exception("consolidation pending processing failed")
+        result["consolidation_pending"] = {
+            "processed": 0, "resolved": 0, "failed": 0, "skipped": 0,
+            "memories_added": 0, "error": str(e)[:500],
+        }
     finished_at = datetime.now(timezone.utc).isoformat()
     record = database.record_scheduler_run({
         "started_at": started_at,
@@ -92,10 +113,12 @@ def run_scheduled_pass(day: str | None = None, process_fn=None) -> dict:
     })
     logger.info(
         "penpal scheduler pass: day=%s devices=%s processed=%s replied=%s "
-        "queued=%s failed=%s llm_unavailable=%s errors=%s run_id=%s",
+        "queued=%s failed=%s llm_unavailable=%s errors=%s "
+        "consolidation_pending=%s run_id=%s",
         result["day"], result["devices"], result["processed"],
         result["replied"], result["queued"], result["failed"],
-        result["llm_unavailable"], result["error_counts"], record["id"],
+        result["llm_unavailable"], result["error_counts"],
+        result.get("consolidation_pending"), record["id"],
     )
     return {**result, "run_id": record["id"], "started_at": started_at,
             "finished_at": finished_at, "error": error}
