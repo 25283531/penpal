@@ -1,7 +1,14 @@
-# Append to the server's Caddyfile (only if Caddy already serves 80/443;
-# otherwise run the bundled caddy service in docker-compose.caddy.yml).
-# DNS: api.slowfriend.app A -> 43.163.99.248, DNS-only (grey cloud) so
-# Caddy gets a Let's Encrypt cert and the app's LE root pins match.
+# CURRENT TOPOLOGY (2026-12-21): Cloudflare Tunnel is the public
+# entry — api.slowfriend.app CNAME -> tunnel (orange cloud), the
+# cloudflared connector on the server forwards to 127.0.0.1:7001.
+# The app trusts the system CA + hostname (no cert pinning), so
+# Cloudflare edge cert rotation is safe. No Caddy needed.
+#
+# This snippet is only for the ALTERNATIVE direct topology (no
+# tunnel): DNS-only A record to the server, Caddy terminating TLS
+# with a Let's Encrypt cert on 80/443. Do not run both entries for
+# the same hostname; if Caddy is used behind the tunnel, bind it
+# to 127.0.0.1 only so the tunnel is the sole public path.
 api.slowfriend.app {
     reverse_proxy 127.0.0.1:7001
 }

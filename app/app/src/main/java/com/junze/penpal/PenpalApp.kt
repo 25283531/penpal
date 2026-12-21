@@ -40,7 +40,20 @@ class PenpalApp : Application(), ImageLoaderFactory {
 
     /** Coil image loading (character photos) over the shared client. */
     override fun newImageLoader(): ImageLoader = ImageLoader.Builder(this)
-        .okHttpClient { HttpClients.sharedClientBuilder().build() }
+        .okHttpClient {
+            HttpClients.sharedClientBuilder()
+                .addInterceptor { chain ->
+                    // Life/candid photos are per-user entitlements:
+                    // the server checks the bearer token, a forwarded
+                    // signed URL alone grants nothing (review2 P1).
+                    val token = settings.currentToken()
+                    val request = if (token.isNullOrBlank()) chain.request()
+                    else chain.request().newBuilder()
+                        .header("Authorization", "Bearer $token").build()
+                    chain.proceed(request)
+                }
+                .build()
+        }
         .build()
 
     override fun onCreate() {

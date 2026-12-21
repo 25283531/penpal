@@ -216,7 +216,13 @@ class PenpalRepository(
         // anonymous device by itself; also sending the stored
         // device_id broke registration ("device_mismatch") whenever
         // the stored id had drifted from the token's device.
-        val token = settings.token.first().takeIf { !it.isNullOrBlank() }
+        var token = settings.token.first().takeIf { !it.isNullOrBlank() }
+        if (token == null && !isAnonymousRetired()) {
+            // Anonymous session without a token (review2 P2): re-auth
+            // instead of silently registering without migrating.
+            token = runCatching { authenticate() }.getOrNull()
+                ?.takeIf { it.isNotBlank() }
+        }
         return null to token
     }
 
@@ -352,6 +358,7 @@ class PenpalRepository(
         settings.saveAccountEmail(null)
         settings.saveEmailVerified(false)
         settings.saveDisplayName(null)
+        settings.clearAllDrafts()
         db.letterDao().clearAll()
         db.characterDao().clearAll()
         if (!retired) authenticate()

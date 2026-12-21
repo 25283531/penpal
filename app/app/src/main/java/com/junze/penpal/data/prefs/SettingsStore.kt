@@ -48,6 +48,10 @@ class SettingsStore(context: Context) {
     private val _token = MutableStateFlow(tokenStore.getToken())
     val token: Flow<String?> = _token.asStateFlow()
 
+    /** Synchronous token for the Coil interceptor (photo requests
+     * carry Authorization; life layers are per-user, review2 P1). */
+    fun currentToken(): String? = _token.value
+
     val accountEmail: Flow<String?> = store.data.map { prefs -> prefs[KEY_ACCOUNT_EMAIL] }
 
     val emailVerified: Flow<Boolean> = store.data.map { prefs ->
@@ -120,8 +124,16 @@ class SettingsStore(context: Context) {
      * corrupt) reads as no draft, never as garbage. Cleared on a
      * successful send; a failed send keeps it for the retry.
      */
+    // Drafts are namespaced by account (review2 P1): account A's
+    // unsent letter must never surface in account B on the same
+    // install. Legacy un-namespaced keys are never read again and
+    // are wiped by clearAllDrafts() on logout.
+    private fun draftNamespace(prefs: Preferences): String =
+        (prefs[KEY_ACCOUNT_EMAIL]?.lowercase()?.hashCode()?.toUInt()
+            ?.toString(16) ?: "anon")
+
     fun draftLetter(characterId: String): Flow<String?> = store.data.map { prefs ->
-        prefs[draftKey(characterId)]?.let { encoded ->
+        prefs[draftKey(draftNamespace(prefs), characterId)]?.let { encoded ->
             runCatching { LetterTextCrypto.decrypt(encoded) }.getOrNull()
         }
     }
@@ -132,15 +144,24 @@ class SettingsStore(context: Context) {
             return
         }
         val encoded = runCatching { LetterTextCrypto.encrypt(text) }.getOrNull() ?: return
-        store.edit { it[draftKey(characterId)] = encoded }
+        store.edit { it[draftKey(draftNamespace(it), characterId)] = encoded }
     }
 
     suspend fun clearDraftLetter(characterId: String) {
-        store.edit { it.remove(draftKey(characterId)) }
+        store.edit { it.remove(draftKey(draftNamespace(it), characterId)) }
     }
 
-    private fun draftKey(characterId: String) =
-        stringPreferencesKey("draft_letter_" + characterId)
+    /** Wipe every draft (all accounts + legacy keys) on logout. */
+    suspend fun clearAllDrafts() {
+        store.edit { prefs ->
+            prefs.asMap().keys
+                .filter { it.name.startsWith("draft_letter_") }
+                .forEach { prefs.remove(it) }
+        }
+    }
+
+    private fun draftKey(namespace: String, characterId: String) =
+        stringPreferencesKey("draft_letter_" + namespace + "_" + characterId)
 
     /**
      * Date (yyyy-MM-dd) of the last automatic update check that got a

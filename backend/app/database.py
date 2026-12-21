@@ -2210,8 +2210,9 @@ def _due_bound(day: str) -> str:
     stored reply_due_at values (new rows: full UTC ISO timestamps;
     legacy rows: date-only, due that day). A date-only bound means
     "end of that day" (internal/test time simulation); a timestamp
-    bound is used as-is. Legacy date-only stored values compare
-    correctly against either form."""
+    bound is used as-is. Legacy date-only stored values are read as end of that day
+    (same as membership.delivery_stage) via the CASE in the due
+    queries — one semantics everywhere (review2 P2)."""
     text = str(day).strip()
     if len(text) == 10:
         return text + "T23:59:59+00:00"
@@ -2225,7 +2226,10 @@ def due_user_letters(device_id: str, day: str) -> list[dict]:
         rows = conn.execute(
             f"SELECT {LETTER_COLUMNS} FROM letters"
             " WHERE device_id = ? AND direction = 'user' AND status = 'in_transit'"
-            " AND reply_due_at IS NOT NULL AND reply_due_at <= ? ORDER BY id ASC",
+            " AND reply_due_at IS NOT NULL AND"
+            " (CASE WHEN length(reply_due_at) = 10"
+            "  THEN reply_due_at || 'T23:59:59+00:00'"
+            "  ELSE reply_due_at END) <= ? ORDER BY id ASC",
             (device_id, _due_bound(day)),
         ).fetchall()
     return [_decode_letter(r) for r in _decrypt_rows([dict(r) for r in rows])]
@@ -2241,7 +2245,10 @@ def devices_with_due_letters(day: str) -> list[str]:
         rows = conn.execute(
             "SELECT DISTINCT device_id FROM letters"
             " WHERE direction = 'user' AND status = 'in_transit'"
-            " AND reply_due_at IS NOT NULL AND reply_due_at <= ? ORDER BY device_id",
+            " AND reply_due_at IS NOT NULL AND"
+            " (CASE WHEN length(reply_due_at) = 10"
+            "  THEN reply_due_at || 'T23:59:59+00:00'"
+            "  ELSE reply_due_at END) <= ? ORDER BY device_id",
             (_due_bound(day),),
         ).fetchall()
     return [r["device_id"] for r in rows]

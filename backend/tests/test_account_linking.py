@@ -19,7 +19,7 @@ Run with: python -m pytest tests/ -q
 """
 import os
 import tempfile
-from datetime import date
+from datetime import date, timedelta
 from unittest.mock import patch
 
 os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="penpal-linking-test-")
@@ -77,7 +77,10 @@ def _seed_legacy_anon(device_id: str) -> dict:
     database.get_or_create_device(device_id, birth_date="1990-01-01")
     database.start_relationship(device_id, "US01", max_active=1)
     letter = database.create_user_letter(
-        device_id, "US01", "你好，我是老版本的匿名笔友。", date.today().isoformat(), True,
+        # Legacy date-only due = end of that day (review2 P2 unified
+        # semantics), so seed yesterday for an already-due letter.
+        device_id, "US01", "你好，我是老版本的匿名笔友。",
+        (date.today() - timedelta(days=1)).isoformat(), True,
     )
     database.award_point(device_id, "write", ref_id=str(letter["id"]))
     database.award_point(device_id, "login")

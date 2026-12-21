@@ -146,7 +146,9 @@ def test_letter_api_enclosed_signed_url_and_places():
     assert ep["photo_url"].startswith("/static/photos/US01/life1.jpg?exp=")
     assert "&sig=" in ep["photo_url"]
     # The signed URL serves; the unsigned guess does not.
-    assert client.get(ep["photo_url"]).status_code == 200
+    assert client.get(ep["photo_url"], headers=_auth(tok)).status_code == 200
+    # Forwarded signed URL without the entitled token: 401.
+    assert client.get(ep["photo_url"]).status_code == 401
     assert client.get("/static/photos/US01/life1.jpg").status_code == 403
     assert replies[-1]["sender_country"] == "US"
     assert replies[-1]["recipient_place"] == "河南"

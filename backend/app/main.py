@@ -60,9 +60,12 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Resp
 from pydantic import BaseModel, Field
 
 from . import admin, billing, crisis, database, email_auth, evolution, scheduler
-from .auth import get_current_device, issue_token, verify_token
+from .auth import (
+    get_current_device, get_optional_device, issue_token, verify_token,
+)
 from .characters import (
-    BY_ID, CHARACTERS, PHOTO_FILES, UNLOCK_ORDER, public_character,
+    BY_ID, CHARACTERS, PHOTO_FILES, UNLOCK_ORDER, enclosed_photo_catalog,
+    public_character,
 )
 from .content_filter import contains_banned, validate_user_letter
 from .lang import detect_language
@@ -174,22 +177,49 @@ def _photo_signature_valid(character_id: str, filename: str,
     return hmac.compare_digest(expected, sig)
 
 
+def _photo_open_for(device_id: str, character_id: str,
+                    filename: str) -> bool:
+    """Per-user layer check (review2 P1): enclosed to THIS user, or
+    grandfathered by their (non-crisis) reply count."""
+    char = BY_ID.get(character_id) or {}
+    entry = next((e for e in enclosed_photo_catalog(char)
+                  if e["filename"] == filename), None)
+    if entry is None:
+        return False
+    if entry["photo_id"] in database.sent_photo_ids(device_id, character_id):
+        return True
+    counts = database.reply_counts_by_character(device_id)
+    return counts.get(character_id, 0) >= entry["required_replies"]
+
+
 @app.get("/static/photos/{character_id}/{filename}", include_in_schema=False)
 def character_photo(character_id: str, filename: str,
-                    exp: int | None = None, sig: str | None = None):
+                    exp: int | None = None, sig: str | None = None,
+                    device_id: str | None = Depends(get_optional_device)):
     if character_id not in BY_ID or filename not in PHOTO_FILES:
         raise ApiError(404, "photo_not_found", "photo not found")
     path = PHOTOS_DIR / character_id / filename
     if not path.is_file():
         raise ApiError(404, "photo_not_found", "photo not found")
-    if filename != "avatar.jpg" and not _photo_signature_valid(
-            character_id, filename, exp, sig):
+    if filename == "avatar.jpg":
+        return FileResponse(
+            path, media_type="image/jpeg",
+            headers={"Cache-Control": "public, max-age=86400"})
+    # Life/candid layers are per-user entitlements, not shareable
+    # links: a forwarded signed URL alone grants nothing — the
+    # request must carry the entitled user's bearer token.
+    if not _photo_signature_valid(character_id, filename, exp, sig):
+        raise ApiError(403, "photo_locked",
+                       "this photo layer has not been opened yet")
+    if device_id is None:
+        raise ApiError(401, "missing_token", "missing bearer <redacted>")
+    if not _photo_open_for(device_id, character_id, filename):
         raise ApiError(403, "photo_locked",
                        "this photo layer has not been opened yet")
     return FileResponse(
         path,
         media_type="image/jpeg",
-        headers={"Cache-Control": "public, max-age=86400"},
+        headers={"Cache-Control": "private, max-age=86400"},
     )
 
 
@@ -693,6 +723,12 @@ def _require_registered(device_id: str) -> None:
         )
 
 
+# SECURITY DEBT (review2, 2026-12-21): the bare device_id path below
+# is a legacy trust model — a client-supplied UUID is not proof of
+# ownership, and /auth/device will issue a token for a submitted id.
+# New clients always send device_token. Sunset plan: after the
+# closed-test cohort is on token-sending builds (target: first
+# production release + 90 days), reject bare-id linking entirely.
 def _resolve_link_device(device_id: str | None, device_token: str | None) -> str | None:
     """Anonymous device the client asks to migrate, if any. A
     device_token (anonymous bearer token) proves ownership and wins; a
