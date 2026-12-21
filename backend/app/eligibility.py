@@ -405,42 +405,71 @@ def evaluate_text(source_id, source_type: str, text: str | None) -> dict:
         conn.close()
 
 
-def filter_eligible_letters(letters: list[dict]) -> list[dict]:
-    """Evaluate each letter and keep only the effectively eligible
-    ones, in input order. Fail-closed per letter (malformed letter
-    excluded) and as a whole (DB failure -> empty list, never an
-    unfiltered pass-through)."""
+def _needs_write(row: dict | None, detected: bool) -> bool:
+    """Mirror _evaluate_conn: would recording this verdict write?
+    Used by the read-first filter path so steady-state context
+    assembly (all rows evaluated, policy current) never takes the
+    BEGIN IMMEDIATE write lock."""
+    if row is None:
+        return True
+    if detected:
+        return row["eligibility"] != INELIGIBLE or \
+            row["policy_version"] != POLICY_VERSION
+    return row["eligibility"] == ELIGIBLE and \
+        row["policy_version"] != POLICY_VERSION
+
+
+def _filter_eligible(items, source_type, detect):
+    """Shared filter_eligible_* core. detect(item) -> (detected,
+    reason). Read-first: detections run outside any transaction,
+    a read snapshot decides whether any verdict needs recording;
+    only then is the write lock taken (and verdicts re-checked
+    inside it, since state may have moved). Fail-closed per item
+    and as a whole."""
+    prepared = []
+    for item in items:
+        try:
+            item_id = _norm_id(item.get("id"))
+            detected, reason = detect(item)
+        except Exception:
+            continue  # evaluation failure: fail closed, exclude
+        prepared.append((item, item_id, detected, reason))
     conn = _connect()
     try:
         ensure_tables(conn)
+        with _read_txn(conn):
+            needs_write = any(
+                _needs_write(_get_row(conn, item_id, source_type), detected)
+                for _item, item_id, detected, _reason in prepared)
+            if not needs_write:
+                return [item for item, item_id, _d, _r in prepared
+                        if _effective(conn, item_id, source_type,
+                                      frozenset()) == ELIGIBLE]
         kept: list[dict] = []
         with _write_txn(conn):
-            for letter in letters:
-                try:
-                    letter_id = _norm_id(letter.get("id"))
-                    text = letter.get("text") or ""
-                    if letter.get("direction") == "user":
-                        detected, reason = (crisis.detect_crisis(text),
-                                            "crisis_detected")
-                    else:
-                        detected, reason = (crisis.is_crisis_template(text),
-                                            "crisis_template")
-                    _evaluate_conn(conn, letter_id, TYPE_LETTER,
-                                   detected, reason)
-                except sqlite3.Error:
-                    raise
-                except Exception:
-                    # Evaluation failure for this letter: fail closed,
-                    # exclude it rather than crashing context assembly.
-                    continue
-                if _effective(conn, letter_id, TYPE_LETTER,
+            for item, item_id, detected, reason in prepared:
+                _evaluate_conn(conn, item_id, source_type, detected, reason)
+                if _effective(conn, item_id, source_type,
                               frozenset()) == ELIGIBLE:
-                    kept.append(letter)
+                    kept.append(item)
         return kept
     except sqlite3.Error:
         return []
     finally:
         conn.close()
+
+
+def filter_eligible_letters(letters: list[dict]) -> list[dict]:
+    """Evaluate each letter and keep only the effectively eligible
+    ones, in input order. Fail-closed per letter (malformed letter
+    excluded) and as a whole (DB failure -> empty list, never an
+    unfiltered pass-through). Steady state is read-only (P2)."""
+    def detect(letter):
+        text = letter.get("text") or ""
+        if letter.get("direction") == "user":
+            return crisis.detect_crisis(text), "crisis_detected"
+        return crisis.is_crisis_template(text), "crisis_template"
+    return _filter_eligible(letters, TYPE_LETTER, detect)
 
 
 def filter_eligible_memories(memories: list[dict]) -> list[dict]:
@@ -448,31 +477,11 @@ def filter_eligible_memories(memories: list[dict]) -> list[dict]:
     eligible memories (own record + lineage inheritance), in input
     order. A memory distilled from a since-invalidated letter is
     excluded even if its own text is clean. Fail-closed like
-    filter_eligible_letters."""
-    conn = _connect()
-    try:
-        ensure_tables(conn)
-        kept: list[dict] = []
-        with _write_txn(conn):
-            for memory in memories:
-                try:
-                    memory_id = _norm_id(memory.get("id"))
-                    _evaluate_conn(
-                        conn, memory_id, TYPE_MEMORY,
-                        crisis.contains_crisis_content(memory.get("text")),
-                        "crisis_content")
-                except sqlite3.Error:
-                    raise
-                except Exception:
-                    continue  # evaluation failure: fail closed, exclude
-                if _effective(conn, memory_id, TYPE_MEMORY,
-                              frozenset()) == ELIGIBLE:
-                    kept.append(memory)
-        return kept
-    except sqlite3.Error:
-        return []
-    finally:
-        conn.close()
+    filter_eligible_letters; steady state is read-only (P2)."""
+    def detect(memory):
+        return (crisis.contains_crisis_content(memory.get("text")),
+                "crisis_content")
+    return _filter_eligible(memories, TYPE_MEMORY, detect)
 
 
 # ---- explicit state control ----
@@ -750,6 +759,88 @@ def publish_derived(derived_id, derived_type: str,
                 return False
             if version_mismatch:
                 return False
+            _set_record(conn, did, dtype, ELIGIBLE, RISK_NONE, "published")
+            return True
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+
+
+def _would_cycle(conn, derived_id: str, derived_type: str,
+                 source_id: str, source_type: str) -> bool:
+    """True if source transitively derives from derived (adding
+    derived <- source would close a cycle). Caller owns txn."""
+    if (derived_id, derived_type) == (source_id, source_type):
+        return True
+    row = conn.execute(
+        "WITH RECURSIVE reach(id, type) AS ("
+        " SELECT ?, ?"
+        " UNION"
+        " SELECT l.source_id, l.source_type FROM content_lineage l"
+        " JOIN reach r ON l.derived_id = r.id"
+        "              AND l.derived_type = r.type"
+        ") SELECT 1 FROM reach WHERE id = ? AND type = ? LIMIT 1",
+        (source_id, source_type, derived_id, derived_type),
+    ).fetchone()
+    return row is not None
+
+
+def commit_lineage_and_publish(derived_id, derived_type: str,
+                               new_sources, snapshot: dict | None,
+                               replace: bool = False) -> bool:
+    """Atomically replace/extend lineage AND publish (review P0-1).
+
+    One BEGIN IMMEDIATE transaction: first validate every source
+    (new sources, plus existing edges when replace=False, plus any
+    extra snapshot entries) — effectively eligible AND current
+    eligibility_version equal to the generation snapshot — and
+    reject cycles. Only when ALL checks pass are edges written
+    (deleted first when replace=True) and the derived record set
+    eligible. Any failure rolls back untouched: a rebuilt summary
+    whose publish fails keeps its old text, old edges and old
+    record exactly as they were (the previous clear-then-add-then-
+    publish sequence could strip/tighten the still-live old
+    summary). Callers publishing a brand-new object should mark it
+    pending themselves on False so lazy text evaluation cannot
+    resurrect it. Empty new_sources with replace=True fails closed
+    (no provenance). DB errors return False."""
+    did, dtype = _norm_id(derived_id), _norm_type(derived_type)
+    sources = list(dict.fromkeys(
+        (_norm_id(sid), _norm_type(stype)) for sid, stype in new_sources))
+    snap: dict[tuple[str, str], int | None] = {}
+    for (sid, stype), version in (snapshot or {}).items():
+        snap[(_norm_id(sid), _norm_type(stype))] = version
+    conn = _connect()
+    try:
+        ensure_tables(conn)
+        with _write_txn(conn):
+            existing = [] if replace else _sources(conn, did, dtype)
+            check_keys = list(dict.fromkeys(
+                [*sources, *existing, *snap.keys()]))
+            if not sources and not existing:
+                return False
+            for sid, stype in sources:
+                if _would_cycle(conn, did, dtype, sid, stype):
+                    return False
+            for sid, stype in check_keys:
+                if _effective(conn, sid, stype, frozenset()) != ELIGIBLE:
+                    return False
+                row = _get_row(conn, sid, stype)
+                current = row["eligibility_version"] if row else None
+                if (sid, stype) not in snap or snap[(sid, stype)] != current:
+                    return False
+            if replace:
+                conn.execute(
+                    "DELETE FROM content_lineage"
+                    " WHERE derived_id = ? AND derived_type = ?",
+                    (did, dtype))
+            for sid, stype in sources:
+                conn.execute(
+                    "INSERT OR IGNORE INTO content_lineage"
+                    " (derived_id, derived_type, source_id, source_type,"
+                    "  created_at) VALUES (?, ?, ?, ?, ?)",
+                    (did, dtype, sid, stype, _now_iso()))
             _set_record(conn, did, dtype, ELIGIBLE, RISK_NONE, "published")
             return True
     except sqlite3.Error:

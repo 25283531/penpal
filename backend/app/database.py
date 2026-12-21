@@ -2543,8 +2543,12 @@ def _evict_weakest_memory(conn, device_id: str, character_id: str) -> None:
 
 def create_memory(
     device_id: str, character_id: str, kind: str, text: str, importance: float = 0.5,
-    emotion: str | None = None,
+    emotion: str | None = None, eligibility_pending: bool = False,
 ) -> dict:
+    """eligibility_pending=True writes the memory row AND its
+    content_eligibility pending record in ONE transaction (review
+    round 2): a crash can never leave a derived memory with no
+    eligibility record for lazy text evaluation to resurrect."""
     if kind not in MEMORY_KINDS:
         raise ValueError(f"unknown memory kind: {kind}")
     now = _now_iso()
@@ -2555,6 +2559,9 @@ def create_memory(
         while count >= MAX_MEMORIES_PER_CHARACTER:
             _evict_weakest_memory(conn, device_id, character_id)
             count -= 1
+        if eligibility_pending:
+            from . import eligibility as _eligibility
+            _eligibility.ensure_tables(conn)
         cur = conn.execute(
             "INSERT INTO memories (device_id, character_id, kind, text, importance,"
             " emotion, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -2562,6 +2569,14 @@ def create_memory(
              normalize_importance(importance), emotion, now, now),
         )
         row_id = cur.lastrowid
+        if eligibility_pending:
+            conn.execute(
+                "INSERT INTO content_eligibility (source_id, source_type,"
+                " risk_class, eligibility, reason_code, policy_version,"
+                " eligibility_version, evaluated_at)"
+                " VALUES (?, 'memory', 'unknown', 'pending',"
+                " 'pending_publish', 1, 1, ?)",
+                (str(row_id), now))
     return get_memory(row_id)
 
 
@@ -3112,6 +3127,53 @@ def member_choice_opens_last_30d(device_id: str) -> int:
             (device_id,),
         ).fetchone()
     return int(row["n"])
+
+
+def member_choice_remaining(device_id: str) -> int:
+    """Choice opens left in the rolling 30-day window."""
+    return max(0, MEMBER_CHOICE_OPENS_PER_30D
+               - member_choice_opens_last_30d(device_id))
+
+
+def grant_member_choice_unlock(device_id: str,
+                               character_id: str) -> int | None:
+    """Atomically check the 30-day quota and grant a member-choice
+    unlock (BEGIN IMMEDIATE: concurrent opens cannot jointly pass
+    the count check and exceed the cap). Returns remaining quota
+    after the grant, or None when the quota is exhausted. An
+    already-granted character consumes no quota."""
+    conn = connect()
+    conn.isolation_level = None
+    try:
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            existing = conn.execute(
+                "SELECT source FROM unlocks WHERE device_id = ?"
+                " AND character_id = ?",
+                (device_id, character_id)).fetchone()
+            used = conn.execute(
+                "SELECT COUNT(*) AS n FROM unlocks WHERE device_id = ?"
+                " AND source = 'member_choice'"
+                " AND created_at >= datetime('now', '-30 days')",
+                (device_id,)).fetchone()["n"]
+            if existing is None and used >= MEMBER_CHOICE_OPENS_PER_30D:
+                conn.execute("ROLLBACK")
+                return None
+            if existing is None:
+                conn.execute(
+                    "INSERT INTO unlocks (device_id, character_id,"
+                    " source, created_at) VALUES (?, ?,"
+                    " 'member_choice', ?)",
+                    (device_id, character_id, _now_iso()))
+                used += 1
+            conn.execute("COMMIT")
+            return max(0, MEMBER_CHOICE_OPENS_PER_30D - used)
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+    finally:
+        conn.close()
 
 
 def grant_unlock(device_id: str, character_id: str, source: str) -> None:

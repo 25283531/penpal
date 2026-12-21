@@ -432,7 +432,8 @@ def _dedupe_memories(device_id: str, character_id: str) -> int:
 
 
 def _rule_based_summary(device_id: str, character_id: str,
-                        language: str | None = None) -> str:
+                        language: str | None = None,
+                        top_memories: list[dict] | None = None) -> str:
     """Fallback persona summary when no LLM consolidation has run.
 
     Never promises permanent memory ("我会一直记得" is exactly the
@@ -443,8 +444,9 @@ def _rule_based_summary(device_id: str, character_id: str,
     char = database.get_character(character_id) or {}
     persona = database.get_persona(device_id, character_id)
     letters = database.count_user_letters(device_id, character_id)
-    top = eligibility.filter_eligible_memories(
-        database.list_memories(device_id, character_id))
+    top = top_memories if top_memories is not None else \
+        eligibility.filter_eligible_memories(
+            database.list_memories(device_id, character_id))
     name = char.get("name", "your pen pal")
     if language == EN:
         if char.get("is_ai_persona"):
@@ -496,6 +498,7 @@ def _banned(text: str) -> bool:
 def _apply_llm_consolidation(device_id: str, character_id: str, data: dict,
                              language: str | None = None,
                              source_letter_ids: list[int] | None = None,
+                             source_memory_ids: list[int] | None = None,
                              snapshot: dict | None = None,
                              summary_replace_lineage: bool = False) -> dict:
     """Apply a schema-validated consolidation payload (see
@@ -505,8 +508,11 @@ def _apply_llm_consolidation(device_id: str, character_id: str, data: dict,
 
     When source_letter_ids is given (production path), every
     distilled memory and the persona_summary record lineage to
-    those letters and must pass eligibility.publish_derived with
-    the version snapshot captured before generation started
+    those letters AND to the existing memories fed into the
+    prompt (source_memory_ids — review P0-2: an input memory later
+    invalidated must cascade into everything distilled from it),
+    published atomically via eligibility.commit_lineage_and_publish
+    against the version snapshot captured before generation
     (定稿 §1.1): a memory whose publish fails stays pending/
     ineligible and never enters ordinary context; a summary whose
     publish fails is not written at all. summary_replace_lineage
@@ -516,13 +522,14 @@ def _apply_llm_consolidation(device_id: str, character_id: str, data: dict,
     no lineage, text evaluated for eligibility only."""
     added = 0
     published = 0
-    letter_snapshot = None
+    publish_failed = 0
+    summary_attempted = False
+    sources: list[tuple] = []
     if source_letter_ids is not None:
-        letter_snapshot = {
-            (str(lid), eligibility.TYPE_LETTER):
-                (snapshot or {}).get((str(lid), eligibility.TYPE_LETTER))
-            for lid in source_letter_ids
-        }
+        sources = ([(lid, eligibility.TYPE_LETTER)
+                    for lid in source_letter_ids]
+                   + [(mid, eligibility.TYPE_MEMORY)
+                      for mid in (source_memory_ids or [])])
     insight_written = False
     reflection = _reflection_enabled()
     existing = {(m["kind"], m["text"]) for m in database.list_memories(device_id, character_id, include_faded=True,
@@ -547,8 +554,11 @@ def _apply_llm_consolidation(device_id: str, character_id: str, data: dict,
             insight_written = True
         if (kind, text) in existing:
             continue
+        raw_importance = item.get("importance")
         try:
-            importance = float(item.get("importance") or 0.6)
+            # importance=0 is a real value, not "missing" (falsy bug).
+            importance = (0.6 if raw_importance is None
+                          else float(raw_importance))
         except (TypeError, ValueError):
             importance = 0.6
         emotion = item.get("emotion") if kind != "insight" else None
@@ -558,18 +568,25 @@ def _apply_llm_consolidation(device_id: str, character_id: str, data: dict,
             device_id, character_id, kind, text,
             importance=database.normalize_importance(importance),
             emotion=emotion,
+            # Production path: row + pending record atomically, so
+            # a crash before publish leaves it fail-closed.
+            eligibility_pending=source_letter_ids is not None,
         )
         existing.add((kind, text))
         added += 1
         if source_letter_ids is not None:
-            for lid in source_letter_ids:
-                eligibility.add_lineage_edge(
+            if eligibility.commit_lineage_and_publish(
                     created["id"], eligibility.TYPE_MEMORY,
-                    lid, eligibility.TYPE_LETTER)
-            if eligibility.publish_derived(
-                    created["id"], eligibility.TYPE_MEMORY,
-                    letter_snapshot):
+                    sources, snapshot):
                 published += 1
+            else:
+                publish_failed += 1
+                # Brand-new unpublished row: mark pending so lazy
+                # text evaluation can never resurrect it.
+                eligibility.set_eligibility(
+                    created["id"], eligibility.TYPE_MEMORY,
+                    eligibility.PENDING,
+                    reason_code="publish_rejected")
         else:
             eligibility.evaluate_text(
                 created["id"], eligibility.TYPE_MEMORY, text)
@@ -579,22 +596,21 @@ def _apply_llm_consolidation(device_id: str, character_id: str, data: dict,
             and not _banned(summary)
             and not crisis.contains_crisis_content(summary)):
         if source_letter_ids is not None:
+            summary_attempted = True
             summary_id = eligibility.persona_summary_id(
                 device_id, character_id)
-            if summary_replace_lineage:
-                eligibility.clear_lineage_edges(
-                    summary_id, eligibility.TYPE_PERSONA_SUMMARY)
-            for lid in source_letter_ids:
-                eligibility.add_lineage_edge(
+            # Atomic: on failure the old summary text/edges/record
+            # are untouched (P0-1); only success swaps lineage.
+            if eligibility.commit_lineage_and_publish(
                     summary_id, eligibility.TYPE_PERSONA_SUMMARY,
-                    lid, eligibility.TYPE_LETTER)
-            if eligibility.publish_derived(
-                    summary_id, eligibility.TYPE_PERSONA_SUMMARY,
-                    snapshot):
+                    sources, snapshot,
+                    replace=summary_replace_lineage):
                 database.update_persona(
                     device_id, character_id,
                     {"summary": summary, "summary_source": "llm"})
                 persona_updated = True
+            else:
+                publish_failed += 1
         else:
             eligibility.evaluate_text(
                 eligibility.persona_summary_id(device_id, character_id),
@@ -603,6 +619,8 @@ def _apply_llm_consolidation(device_id: str, character_id: str, data: dict,
                                     {"summary": summary, "summary_source": "llm"})
             persona_updated = True
     return {"added": added, "published": published,
+            "publish_failed": publish_failed,
+            "summary_attempted": summary_attempted,
             "insight": insight_written, "persona_updated": persona_updated}
 
 
@@ -739,7 +757,8 @@ def _structured_consolidation(device_id: str, character_id: str,
         events, memories, character_id=character_id,
         language=language, old_summary=old_summary)
     try:
-        raw = chat_complete(system, user, max_tokens=800, temperature=0.7)
+        raw = chat_complete(system, user, max_tokens=800,
+                            temperature=0.15, json_mode=True)
     except (LLMNotConfigured, LLMError):
         return outcome
     try:
@@ -751,7 +770,7 @@ def _structured_consolidation(device_id: str, character_id: str,
                 system,
                 user + consolidation_schema.correction_prompt(
                     first_error.errors, language=language),
-                max_tokens=800, temperature=0.7)
+                max_tokens=800, temperature=0.15, json_mode=True)
         except (LLMNotConfigured, LLMError) as provider_error:
             return _queue_pending(
                 raw,
@@ -768,8 +787,21 @@ def _structured_consolidation(device_id: str, character_id: str,
                 + " | attempt 2: " + "; ".join(second_error.errors))
     applied = _apply_llm_consolidation(
         device_id, character_id, data, language=language,
-        source_letter_ids=source_letter_ids, snapshot=snapshot,
+        source_letter_ids=source_letter_ids,
+        source_memory_ids=[m["id"] for m in memories[:20]],
+        snapshot=snapshot,
         summary_replace_lineage=summary_replace_lineage)
+    if applied["publish_failed"]:
+        # P1-1: a publish rejection (TOCTOU/invalidated source)
+        # must NOT record applied — that would permanently skip
+        # these letters. Queue pending for reprocessing instead;
+        # already-published parts dedupe on the rerun.
+        outcome.update(applied)
+        return _queue_pending(
+            raw,
+            f"publish_rejected: {applied['publish_failed']} derived"
+            " object(s) failed lineage publish (source changed or"
+            " ineligible during generation)")
     database.record_consolidation_applied(
         job_id=job_id, idempotency_key=key, device_id=device_id,
         character_id=character_id, source_letter_ids=source_letter_ids,
@@ -853,9 +885,11 @@ def run_consolidation(device_id: str, character_id: str, force: bool = False) ->
             # before the LLM call: publish_derived re-checks it, so
             # a source invalidated/changed mid-generation cannot be
             # published against stale state (§1.1 TOCTOU).
-            snapshot_sources = [
-                (lid, eligibility.TYPE_LETTER)
-                for lid in source_letter_ids]
+            snapshot_sources = (
+                [(lid, eligibility.TYPE_LETTER)
+                 for lid in source_letter_ids]
+                + [(m["id"], eligibility.TYPE_MEMORY)
+                   for m in memories[:20]])
             if not summary_replace_lineage:
                 snapshot_sources += eligibility.lineage_sources(
                     summary_id, eligibility.TYPE_PERSONA_SUMMARY)
@@ -880,35 +914,36 @@ def run_consolidation(device_id: str, character_id: str, force: bool = False) ->
             # the warmth nudge below): queued means persona is not
             # touched at all. A replay likewise writes nothing.
             if persona_before.get("summary_source") != "llm" or not persona_before.get("summary"):
+                # Snapshot every generation input BEFORE generating
+                # (P0-1: the old order snapshotted after generation
+                # and cleared edges before publish).
+                rule_top = eligibility.filter_eligible_memories(
+                    database.list_memories(device_id, character_id))
+                rule_sources = (
+                    [(lid, eligibility.TYPE_LETTER)
+                     for lid in source_letter_ids]
+                    + ([(rule_top[0]["id"], eligibility.TYPE_MEMORY)]
+                       if rule_top else []))
+                rule_snapshot = eligibility.snapshot_versions(rule_sources)
                 rule_summary = _rule_based_summary(
-                    device_id, character_id, language=language)
-                if source_letter_ids:
-                    # The rule summary is also a derived object:
-                    # lineage to the eligible input letters, publish
-                    # before writing (it does not reuse the old
-                    # summary text, so edges are replaced).
-                    summary_id = eligibility.persona_summary_id(
-                        device_id, character_id)
-                    eligibility.clear_lineage_edges(
-                        summary_id, eligibility.TYPE_PERSONA_SUMMARY)
-                    for lid in source_letter_ids:
-                        eligibility.add_lineage_edge(
+                    device_id, character_id, language=language,
+                    top_memories=rule_top)
+                summary_id = eligibility.persona_summary_id(
+                    device_id, character_id)
+                if rule_sources:
+                    if eligibility.commit_lineage_and_publish(
                             summary_id,
                             eligibility.TYPE_PERSONA_SUMMARY,
-                            lid, eligibility.TYPE_LETTER)
-                    rule_snapshot = eligibility.snapshot_versions(
-                        [(lid, eligibility.TYPE_LETTER)
-                         for lid in source_letter_ids])
-                    if eligibility.publish_derived(
-                            summary_id,
-                            eligibility.TYPE_PERSONA_SUMMARY,
-                            rule_snapshot):
+                            rule_sources, rule_snapshot, replace=True):
                         database.update_persona(
                             device_id, character_id,
                             {"summary": rule_summary,
                              "summary_source": "rule"})
                         persona_updated = True
                 else:
+                    eligibility.evaluate_text(
+                        summary_id,
+                        eligibility.TYPE_PERSONA_SUMMARY, rule_summary)
                     database.update_persona(
                         device_id, character_id,
                         {"summary": rule_summary,

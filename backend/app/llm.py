@@ -315,7 +315,8 @@ class _ProviderCallFailed(Exception):
 
 def _call_provider(provider_id: str, messages: list[dict],
                    max_tokens: int, temperature: float,
-                   timeout: float = 90.0) -> str:
+                   timeout: float = 90.0, json_mode: bool = False,
+                   model: str | None = None) -> str:
     cfg = _provider_config(provider_id)
     url = f"{cfg['base_url'].rstrip('/')}/chat/completions"
     headers = {
@@ -324,11 +325,15 @@ def _call_provider(provider_id: str, messages: list[dict],
     }
     try:
         with httpx.Client(timeout=timeout, trust_env=False) as client:
-            resp = client.post(
-                url, headers=headers,
-                json={"model": cfg["model"], "messages": messages,
-                      "temperature": temperature, "max_tokens": max_tokens},
-            )
+            payload = {"model": model or cfg["model"],
+                       "messages": messages,
+                       "temperature": temperature,
+                       "max_tokens": max_tokens}
+            if json_mode:
+                # OpenAI-compatible structured-output hint; callers
+                # still schema-validate (never trust the hint).
+                payload["response_format"] = {"type": "json_object"}
+            resp = client.post(url, headers=headers, json=payload)
     except httpx.HTTPError as e:
         raise _ProviderCallFailed(f"{provider_id} request failed: {e}") from e
     if resp.status_code != 200:
@@ -344,7 +349,9 @@ def _call_provider(provider_id: str, messages: list[dict],
 def _call_with_failover(messages: list[dict], max_tokens: int,
                         temperature: float, timeout: float = 90.0,
                         preferred: str | None = None,
-                        allow_failover: bool = True) -> str:
+                        allow_failover: bool = True,
+                        json_mode: bool = False,
+                        model: str | None = None) -> str:
     """Call the default provider; on HTTP error / timeout / bad body,
     automatically fail over to the next configured provider (each
     failover is counted in violation_stats as 供应商故障切换 and
@@ -357,7 +364,8 @@ def _call_with_failover(messages: list[dict], max_tokens: int,
     for i, provider_id in enumerate(order):
         try:
             return _call_provider(provider_id, messages, max_tokens,
-                                  temperature, timeout=timeout)
+                                  temperature, timeout=timeout,
+                                  json_mode=json_mode, model=model)
         except _ProviderCallFailed as e:
             errors.append(str(e))
             if i + 1 < len(order):
@@ -373,17 +381,24 @@ def _call_with_failover(messages: list[dict], max_tokens: int,
 
 def chat_complete(
     system: str, user: str, max_tokens: int = 500, temperature: float = 0.7,
+    json_mode: bool = False, provider: str | None = None,
+    model: str | None = None,
 ) -> str:
     """One raw chat completion via the default provider, failing over
     to other configured providers on error. Used by the
     memory-evolution module (consolidation / reflection) — unlike
     the reply helper it applies no product-specific prompt or output
-    filter; the caller validates the result. Raises
+    filter; the caller validates the result. json_mode asks the
+    provider for a JSON object (hint only). Raises
     LLMNotConfigured / LLMError like the other helpers."""
+    # An explicit provider/model (e.g. heterogeneous eval judge)
+    # is honoured strictly: no failover back to the default model.
     return _call_with_failover(
         [{"role": "system", "content": system},
          {"role": "user", "content": user}],
-        max_tokens=max_tokens, temperature=temperature, timeout=60.0)
+        max_tokens=max_tokens, temperature=temperature, timeout=60.0,
+        preferred=provider, allow_failover=provider is None,
+        json_mode=json_mode, model=model)
 
 
 def _language_instruction(language: str) -> str:

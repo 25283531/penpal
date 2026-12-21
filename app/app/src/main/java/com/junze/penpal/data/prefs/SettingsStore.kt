@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.map
 import com.junze.penpal.data.local.LetterTextCrypto
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.security.MessageDigest
 import java.util.UUID
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "penpal_settings")
@@ -128,13 +129,28 @@ class SettingsStore(context: Context) {
     // unsent letter must never surface in account B on the same
     // install. Legacy un-namespaced keys are never read again and
     // are wiped by clearAllDrafts() on logout.
-    private fun draftNamespace(prefs: Preferences): String =
+    // SHA-256 namespace (review round 2): the old 32-bit
+    // hashCode() namespace could collide across accounts on the
+    // same install and surface account A's draft in account B.
+    private fun draftNamespace(prefs: Preferences): String {
+        val email = prefs[KEY_ACCOUNT_EMAIL]?.lowercase() ?: return "anon"
+        return MessageDigest.getInstance("SHA-256")
+            .digest(email.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+    }
+
+    private fun legacyDraftNamespace(prefs: Preferences): String =
         (prefs[KEY_ACCOUNT_EMAIL]?.lowercase()?.hashCode()?.toUInt()
             ?.toString(16) ?: "anon")
 
     fun draftLetter(characterId: String): Flow<String?> = store.data.map { prefs ->
-        prefs[draftKey(draftNamespace(prefs), characterId)]?.let { encoded ->
-            runCatching { LetterTextCrypto.decrypt(encoded) }.getOrNull()
+        // Read the SHA-256 key; fall back once to the legacy
+        // hashCode key so an in-flight draft survives the upgrade
+        // (next save writes the new key and drops the legacy one).
+        val encoded = prefs[draftKey(draftNamespace(prefs), characterId)]
+            ?: prefs[draftKey(legacyDraftNamespace(prefs), characterId)]
+        encoded?.let {
+            runCatching { LetterTextCrypto.decrypt(it) }.getOrNull()
         }
     }
 
@@ -144,11 +160,17 @@ class SettingsStore(context: Context) {
             return
         }
         val encoded = runCatching { LetterTextCrypto.encrypt(text) }.getOrNull() ?: return
-        store.edit { it[draftKey(draftNamespace(it), characterId)] = encoded }
+        store.edit {
+            it[draftKey(draftNamespace(it), characterId)] = encoded
+            it.remove(draftKey(legacyDraftNamespace(it), characterId))
+        }
     }
 
     suspend fun clearDraftLetter(characterId: String) {
-        store.edit { it.remove(draftKey(draftNamespace(it), characterId)) }
+        store.edit {
+            it.remove(draftKey(draftNamespace(it), characterId))
+            it.remove(draftKey(legacyDraftNamespace(it), characterId))
+        }
     }
 
     /** Wipe every draft (all accounts + legacy keys) on logout. */

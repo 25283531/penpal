@@ -382,6 +382,8 @@ def _unlock_context(device_id: str) -> dict:
         "entitled": entitled,
         "points": points,
         "referral_count": refs,
+        "member_choice_remaining":
+            database.member_choice_remaining(device_id),
         "reply_counts": database.reply_counts_by_character(device_id),
         "sent_photos": database.sent_photos_by_character(device_id),
     }
@@ -426,6 +428,7 @@ def _character_unlock_fields(char: dict, ctx: dict) -> dict:
                 max(0, queue_index - entitled_n + 1)
                 if queue_index is not None and not unlocked else None),
             "member_choice": bool(ctx["tier"]["can_choose_open"]),
+            "member_choice_remaining": ctx.get("member_choice_remaining"),
             "premium_all_open": bool(ctx["tier"]["all_characters_open"]),
         },
     }
@@ -1510,15 +1513,19 @@ def open_character(character_id: str,
             "early opening a pen pal by choice needs a membership; "
             "points and referrals also open pen pals")
     if plan == "member" and character_id not in database.unlocked_character_ids(device_id, plan):
-        if (database.member_choice_opens_last_30d(device_id)
-                >= database.MEMBER_CHOICE_OPENS_PER_30D):
+        # Quota check + grant in one BEGIN IMMEDIATE transaction:
+        # concurrent opens cannot exceed the 30-day cap.
+        remaining = database.grant_member_choice_unlock(
+            device_id, character_id)
+        if remaining is None:
             raise ApiError(
                 403, "member_choice_quota_exceeded",
                 "member early-open quota for this period is used up; "
                 "points and referrals also open pen pals")
-    database.grant_unlock(
-        device_id, character_id,
-        "premium_choice" if plan == "premium" else "member_choice")
+    else:
+        database.grant_unlock(
+            device_id, character_id,
+            "premium_choice" if plan == "premium" else "member_choice")
     return _public_character_for(char, _unlock_context(device_id))
 
 
@@ -1584,5 +1591,7 @@ def membership_status(device_id: str = Depends(get_current_device)):
         # P2: opening pen pals early (member choice / premium all)
         # is a separate benefit from max_active_characters.
         "can_choose_open": tier["can_choose_open"],
+        "member_choice_remaining":
+            database.member_choice_remaining(device_id),
         "all_characters_open": tier["all_characters_open"],
     }

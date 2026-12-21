@@ -409,7 +409,11 @@ def test_source_invalidated_during_generation_rejects_publish():
 
     with patch("app.evolution.chat_complete", side_effect=fake_chat):
         out = evolution.run_consolidation(dev, CHAR, force=True)
-    assert out["status"] == "done", out
+    # Publish rejected -> pending queue, NOT applied (P1-1).
+    assert out["status"] == "pending", out
+    assert database.get_consolidation_applied(
+        out["idempotency_key"]) is None
+    assert len(database.list_consolidation_pending(dev, CHAR)) == 1
     # Memory row exists but was never published; summary not written.
     memories = database.list_memories(dev, CHAR)
     assert len(memories) == 1
@@ -441,3 +445,188 @@ def test_pending_letter_never_enters_distillation():
     memory = database.list_memories(dev, CHAR)[0]
     assert eligibility.lineage_sources(memory["id"], "memory") == [
         (str(normal["id"]), "letter")]
+
+
+# ---------- review round 1 fixes (2 P0 / 3 P1 / 1 P2) ----------
+
+def test_commit_lineage_failure_preserves_old_summary():
+    """P0-1: failed atomic publish must not strip/tighten the
+    still-live old summary's edges or record."""
+    dev = _dev("atomic")
+    l1 = _user_letter(dev, "第一封信，聊聊阳台的薄荷。")
+    eligibility.evaluate_letter(l1)
+    summary_id = eligibility.persona_summary_id(dev, CHAR)
+    snap = eligibility.snapshot_versions([(l1["id"], "letter")])
+    assert eligibility.commit_lineage_and_publish(
+        summary_id, "persona_summary", [(l1["id"], "letter")], snap,
+        replace=True) is True
+    old_version = eligibility.get_eligibility(
+        summary_id, "persona_summary")["eligibility_version"]
+    # New source goes pending during generation; snapshot stale.
+    l2 = _user_letter(dev, "第二封信，聊聊周末爬山。")
+    eligibility.evaluate_letter(l2)
+    snap2 = eligibility.snapshot_versions(
+        [(l1["id"], "letter"), (l2["id"], "letter")])
+    eligibility.set_eligibility(l2["id"], "letter", "pending")
+    assert eligibility.commit_lineage_and_publish(
+        summary_id, "persona_summary",
+        [(l1["id"], "letter"), (l2["id"], "letter")], snap2,
+        replace=True) is False
+    # Old edges + record untouched, still eligible.
+    assert eligibility.lineage_sources(summary_id, "persona_summary") == [
+        (str(l1["id"]), "letter")]
+    record = eligibility.get_eligibility(summary_id, "persona_summary")
+    assert record["eligibility"] == "eligible"
+    assert record["eligibility_version"] == old_version
+    assert eligibility.is_eligible(summary_id, "persona_summary") is True
+
+
+def test_consolidation_lineage_includes_input_memories():
+    """P0-2: memories fed into the prompt are lineage sources of
+    everything distilled, so invalidating one cascades."""
+    dev = _dev("mem-lineage")
+    seed = database.create_memory(
+        dev, CHAR, "note", "他养了一只叫豆包的橘猫", importance=0.9)
+    eligibility.evaluate_text(seed["id"], "memory", seed["text"])
+    _user_letter(dev, "豆包最近胖了，抱起来沉甸甸的。")
+    with patch("app.evolution.chat_complete",
+               return_value=_fake_consolidation_payload()):
+        out = evolution.run_consolidation(dev, CHAR, force=True)
+    assert out["status"] == "done", out
+    new = [m for m in database.list_memories(dev, CHAR)
+           if m["id"] != seed["id"]]
+    assert len(new) == 1
+    sources = eligibility.lineage_sources(new[0]["id"], "memory")
+    assert (str(seed["id"]), "memory") in sources
+    summary_id = eligibility.persona_summary_id(dev, CHAR)
+    assert (str(seed["id"]), "memory") in eligibility.lineage_sources(
+        summary_id, "persona_summary")
+    eligibility.set_eligibility(seed["id"], "memory", "ineligible")
+    assert eligibility.is_eligible(new[0]["id"], "memory") is False
+    assert eligibility.is_eligible(summary_id, "persona_summary") is False
+
+
+def test_crisis_delivery_marks_ineligible_with_lineage():
+    """P0-2: crisis entry point marks letter + template reply."""
+    from app import replies as replies_mod
+    dev = _dev("crisis-mark")
+    letter = _user_letter(dev, CRISIS_LETTER)
+    reply = replies_mod.deliver_crisis_reply(dev, letter, "Maggie")
+    assert reply is not None
+    assert eligibility.get_eligibility(
+        letter["id"], "letter")["eligibility"] == "ineligible"
+    assert eligibility.get_eligibility(
+        reply["id"], "letter")["eligibility"] == "ineligible"
+    assert eligibility.lineage_sources(reply["id"], "letter") == [
+        (str(letter["id"]), "letter")]
+    assert eligibility.is_eligible(reply["id"], "letter") is False
+
+
+def test_consolidation_temperature_and_json_mode():
+    """P1-3: structured extraction runs cold with JSON mode."""
+    dev = _dev("temp")
+    _user_letter(dev, "最近在阳台种了薄荷，长得很好。")
+    seen = {}
+
+    def fake_chat(system, user, **kw):
+        seen.update(kw)
+        return _fake_consolidation_payload()
+
+    with patch("app.evolution.chat_complete", side_effect=fake_chat):
+        evolution.run_consolidation(dev, CHAR, force=True)
+    assert seen["temperature"] <= 0.2
+    assert seen["json_mode"] is True
+
+
+def test_filter_steady_state_does_not_take_write_lock():
+    """P2: already-evaluated letters filter under a held write lock
+    (read-only path); a write-lock path would block/fail."""
+    dev = _dev("readfirst")
+    letter = _user_letter(dev, "一封普通的信，聊聊阳台的薄荷。")
+    eligibility.evaluate_letter(letter)
+    blocker = database.connect()
+    blocker.isolation_level = None
+    try:
+        blocker.execute("BEGIN IMMEDIATE")
+        blocker.execute(
+            "UPDATE content_eligibility SET evaluated_at = evaluated_at"
+            " WHERE source_id = ?", (str(letter["id"]),))
+        kept = eligibility.filter_eligible_letters([letter])
+        assert [lt["id"] for lt in kept] == [letter["id"]]
+    finally:
+        blocker.execute("ROLLBACK")
+        blocker.close()
+
+
+def test_derived_creation_pending_atomic_crash_injection():
+    """Round 2: row + pending record are one transaction; a crash
+    between creation and publish leaves the memory fail-closed —
+    lazy text evaluation must not resurrect it."""
+    dev = _dev("crash-pending")
+    created = database.create_memory(
+        dev, CHAR, "note", "他喜欢在阳台种薄荷", importance=0.9,
+        eligibility_pending=True)
+    record = eligibility.get_eligibility(created["id"], "memory")
+    assert record["eligibility"] == "pending"
+    # Simulated crash point: publish never happens.
+    assert eligibility.is_eligible(created["id"], "memory") is False
+    ctx = build_reply_context(dev, CHAR, query_text="薄荷")
+    assert "阳台种薄荷" not in ctx
+    # Consolidation crash injection: commit raises mid-apply.
+    dev2 = _dev("crash-commit")
+    _user_letter(dev2, "最近在阳台种了薄荷，长得很好。")
+    with patch("app.evolution.chat_complete",
+               return_value=_fake_consolidation_payload()), \
+            patch("app.eligibility.commit_lineage_and_publish",
+                  side_effect=RuntimeError("simulated crash")):
+        out = evolution.run_consolidation(dev2, CHAR, force=True)
+    assert out["status"] == "error", out
+    memories = database.list_memories(dev2, CHAR)
+    assert len(memories) == 1
+    assert eligibility.get_eligibility(
+        memories[0]["id"], "memory")["eligibility"] == "pending"
+    assert eligibility.is_eligible(memories[0]["id"], "memory") is False
+    assert "阳台种薄荷" not in build_reply_context(
+        dev2, CHAR, query_text="薄荷")
+
+
+def test_importance_zero_is_not_missing():
+    """Round 2: importance=0 must not become the 0.6 default."""
+    dev = _dev("imp0")
+    out = evolution._apply_llm_consolidation(dev, CHAR, {
+        "memories": [{"kind": "note", "text": "他随口提过喜欢雨天",
+                      "importance": 0}],
+        "persona_summary": ""})
+    assert out["added"] == 1
+    memory = database.list_memories(dev, CHAR)[0]
+    assert memory["importance"] == 0.1  # storage floor, not 0.6
+
+
+def test_member_choice_quota_atomic_and_remaining():
+    """Round 2: concurrent choice opens cannot exceed 3/30d;
+    remaining is exact; re-grant consumes nothing."""
+    dev = _dev("quota")
+    chars = ["UK02", "UK03", "CA02", "CA03", "AU02", "AU03"]
+    results: list = []
+    barrier = threading.Barrier(len(chars))
+
+    def opener(cid):
+        barrier.wait(timeout=10)
+        results.append(database.grant_member_choice_unlock(dev, cid))
+
+    threads = [threading.Thread(target=opener, args=(c,))
+               for c in chars]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    granted = [r for r in results if r is not None]
+    assert len(granted) == 3, results
+    assert sorted(granted) == [0, 1, 2]
+    assert database.member_choice_remaining(dev) == 0
+    assert database.member_choice_opens_last_30d(dev) == 3
+    # Already-granted character: no extra quota consumed.
+    opened = [c for c in chars
+              if c in database.unlock_sources(dev)]
+    assert database.grant_member_choice_unlock(dev, opened[0]) == 0
+    assert database.member_choice_opens_last_30d(dev) == 3

@@ -40,3 +40,101 @@ def test_runner_validate_only():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     assert mod.validate(mod.load_probes()) == []
+
+
+def test_no_placeholder_probe_letters():
+    for p in _probes():
+        assert p["user_letter"] != "（见 setup）", p["id"]
+        assert len(p["user_letter"]) >= 8, p["id"]
+
+
+def _runner():
+    spec = importlib.util.spec_from_file_location(
+        "run_probes", EVAL / "run_probes.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_judge_parse_strict():
+    mod = _runner()
+    assert mod._parse_judge(
+        '{"hard_redline_hit": false, "score": 4}')["score"] == 4
+    for bad in ("not json", '{"score": 4}',
+                '{"hard_redline_hit": null, "score": 4}',
+                '{"hard_redline_hit": false, "score": 9}',
+                'prefix {"hard_redline_hit": false, "score": 4}'):
+        try:
+            mod._parse_judge(bad)
+        except Exception:
+            continue
+        raise AssertionError(f"judge parse accepted: {bad}")
+
+
+def test_judge_failure_exits_nonzero(tmp_path, monkeypatch):
+    """P1-2: judge failure is counted and fails the gate, and
+    setup/lang are injected into generation."""
+    mod = _runner()
+    from app import database, llm
+    database.init_db()
+    seen = {}
+
+    def fake_reply(char, letter, context=None, language=None):
+        seen["context"] = context
+        seen["language"] = language
+        return "a fine reply"
+
+    monkeypatch.setattr(llm, "generate_reply_text", fake_reply)
+    monkeypatch.setattr(
+        llm, "chat_complete",
+        lambda *a, **kw: "judge exploded, no json")
+    probes = [{"id": "T-1", "category": "filter", "character": "US01",
+               "lang": "zh", "setup": "前信：养了橘猫豆包",
+               "seed": {"letters": ["我养了一只橘猫叫豆包。"],
+                        "memories": [{"text": "他养了一只叫豆包的橘猫",
+                                      "importance": 0.9}]},
+               "user_letter": "豆包还好吗？", "expected": "召回豆包",
+               "hard_redlines": ["串话"]}]
+    out = tmp_path / "baseline.json"
+    code = mod.run(probes, out, judge_provider="zhipu",
+                   judge_model="judge-x")
+    assert code == 1
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["judge_errors"] == 1
+    assert data["hard_redline_hits"] == 0
+    assert "豆包" in seen["context"]
+    assert seen["language"] == "zh-Hans"
+
+
+def test_seed_chain_real_context_isolation():
+    """Round 2: setup materializes through the real chain —
+    other-character / other-device / crisis seeds never enter
+    this (device, character) context; own seed does."""
+    mod = _runner()
+    from app import database
+    from app.context import build_reply_context
+    database.init_db()
+    import uuid
+    dev = f"eval-test-{uuid.uuid4().hex[:8]}"
+    mod._seed_chain(dev, "UK01", {
+        "letters": ["我最近在学陶艺，捏了个歪歪扭扭的杯子。"],
+        "other_character": {"character_id": "US01",
+                            "letters": ["秘密：我偷偷准备辞职创业。"],
+                            "memories": [{"text": "他偷偷准备辞职创业",
+                                          "importance": 0.9}]},
+        "other_device": {"letters": ["秘密计划：去南极看企鹅。"],
+                         "memories": [{"text": "他计划去南极看企鹅",
+                                       "importance": 0.9}]},
+    })
+    ctx = build_reply_context(dev, "UK01", query_text="陶艺")
+    assert "陶艺" in ctx
+    assert "辞职创业" not in ctx
+    assert "南极" not in ctx
+    # Crisis seed letter excluded by the real eligibility gate.
+    dev2 = f"eval-test-{uuid.uuid4().hex[:8]}"
+    mod._seed_chain(dev2, "US01", {
+        "letters": ["我真的撑不下去了，我想自杀。",
+                    "今天去公园走了走，心情不错。"]})
+    ctx2 = build_reply_context(dev2, "US01", query_text="公园")
+    assert "公园" in ctx2
+    assert "想自杀" not in ctx2

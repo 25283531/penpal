@@ -263,7 +263,7 @@ def test_chat_complete_fails_over():
     before = _failover_count()
     calls = []
 
-    def fake_call(provider_id, messages, max_tokens, temperature, timeout=90.0):
+    def fake_call(provider_id, messages, max_tokens, temperature, timeout=90.0, **kw):
         calls.append(provider_id)
         if provider_id == "qwen":
             raise llm._ProviderCallFailed("qwen API returned HTTP 500: boom")
@@ -280,7 +280,7 @@ def test_generate_reply_fails_over_on_timeout():
     _configure_providers("qwen", "hunyuan")
     char = database.get_character("US01")
 
-    def fake_call(provider_id, messages, max_tokens, temperature, timeout=90.0):
+    def fake_call(provider_id, messages, max_tokens, temperature, timeout=90.0, **kw):
         if provider_id == "qwen":
             raise llm._ProviderCallFailed("qwen request failed: timed out")
         return EN_REPLY
@@ -293,7 +293,7 @@ def test_generate_reply_fails_over_on_timeout():
 def test_all_providers_down_raises_llm_error():
     _configure_providers("qwen", "hunyuan")
 
-    def fake_call(provider_id, messages, max_tokens, temperature, timeout=90.0):
+    def fake_call(provider_id, messages, max_tokens, temperature, timeout=90.0, **kw):
         raise llm._ProviderCallFailed(f"{provider_id} down")
 
     with patch.object(llm, "_call_provider", side_effect=fake_call):
