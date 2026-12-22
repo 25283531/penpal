@@ -204,7 +204,36 @@ _THIRD_CN = ["他", "她", "同事", "朋友", "家人", "妈妈", "爸爸",
              "老师", "邻居", "丈夫", "妻子", "老公", "老婆", "儿子",
              "女儿", "孩子", "新闻", "电影", "纪录片", "主角", "作者",
              "那个人", "对方", "别人", "有人", "网友", "明星", "歌手",
-             "演员", "历史", "书里", "小说", "报道"]
+             "演员", "历史", "书里", "小说", "报道",
+             # Kin / social roles (PR24 round-2 P1: 我妈说我想死,
+             # 我室友说我想死, 我老板说我想死 were explicit because
+             # 妈/室友/老板 were missing). Single-char kin terms are
+             # safe here: a false ambiguous only routes to dual
+             # adjudication, never to a free pass.
+             "妈", "爸", "哥", "姐", "弟", "妹", "爷爷", "奶奶",
+             "外公", "外婆", "叔叔", "阿姨", "舅舅", "姑姑", "表弟",
+             "表哥", "表姐", "表妹", "堂弟", "堂哥", "亲戚", "室友",
+             "老板", "领导", "上司", "对象", "男朋友", "女朋友",
+             "男友", "女友", "未婚夫", "未婚妻", "婆婆", "岳母",
+             "岳父", "公公", "嫂子", "姐夫", "妹夫", "弟媳", "侄子",
+             "侄女", "外甥", "学生", "病人", "客户", "网友",
+             # Media / fiction frames.
+             "电视剧", "短剧", "剧集", "剧里", "游戏", "歌词", "角色",
+             "主人公", "里面的人", "里的人", "书中", "故事里",
+             "漫画", "动画", "视频里", "直播里", "帖子里", "网上说"]
+# Report / narration verbs: their presence before a hit is an
+# ambiguity signal on its own (subject may be an unknown name the
+# role list cannot enumerate, e.g. 小王说我想死), unless the writer
+# is clearly the speaker (我说… / 我跟朋友说…).
+_REPORT_CN = ["说", "告诉", "听说", "提到", "报道", "讲述", "写道",
+              "据说", "传闻", "问我", "唱"]
+# Adverbial-only prefixes: a bare own-state phrase preceded only by
+# these still reads as the writer's own state (真的想死 / 最近一直
+# 撑不下去). Any other non-我 prefix is an unconfirmed subject.
+_ADVERB_CN = ["真的", "真", "好", "很", "太", "实在", "一直",
+              "最近", "现在", "今天", "今晚", "已经", "快", "有点",
+              "特别", "非常", "就", "也", "都", "实在是", "越来越",
+              "总是", "经常", "常常", "时常", "偶尔", "有时"]
 _THIRD_EN = ["he", "she", "they", "colleague", "friend", "mother",
              "father", "brother", "sister", "husband", "wife", "son",
              "daughter", "neighbour", "neighbor", "teacher",
@@ -236,15 +265,34 @@ def _clause_explicit_cn(clause: str) -> bool:
         hits.append((m.start(), m.group(0)))
     for pos, _phrase in hits:
         before = compact[:pos]
-        # Quote/report frame: 朋友说我想死 -- subject unclear.
-        if re.search(r"(说|告诉我|问我|听说|据说)[^，。]{0,4}我?$", before) \
-                and any(t in before for t in _THIRD_CN):
+        # Writer-as-speaker frames keep explicit: 我说我想死 /
+        # 我跟朋友说我想死 (writer telling someone their own intent).
+        writer_speaks = bool(re.match(
+            r"我(跟|对|向|和)[^，。]{0,8}(说|告诉)", before)) \
+            or before.startswith("我说") \
+            or before.startswith("我告诉") \
+            or re.match(r"我(想|要|只想|真的想)说", before) \
+            or before.startswith(("说真的", "说实话"))
+        # Quote/report frame: X说我想死 -- subject unclear, whoever
+        # X is (known role or unknown name). Independent ambiguity
+        # signal; no third-party wordlist hit required (PR24 P1).
+        if not writer_speaks and any(v in before for v in _REPORT_CN):
             continue
         last_i = before.rfind("我")
         last_third = max((before.rfind(t) for t in _THIRD_CN),
                          default=-1)
         if last_third > last_i:
             continue  # third-party subject governs this clause
+        if last_i < 0:
+            # No writer subject: explicit only for a bare own-state
+            # phrase (optionally adverb-prefixed). Any other prefix
+            # is an unconfirmed subject (小王想死 / 里面的人想死)
+            # -> ambiguous, never explicit.
+            prefix = re.sub(r"[，。、；：！？!?;:,.\s]", "", before)
+            for adv in sorted(_ADVERB_CN, key=len, reverse=True):
+                prefix = prefix.replace(adv, "")
+            if prefix:
+                continue
         return True  # writer subject, or bare own-state phrase
     return False
 

@@ -195,6 +195,23 @@ def test_third_party_and_media_not_explicit():
         assert crisis_class(text) == "explicit", text
 
 
+def test_cn_third_party_report_frames_not_explicit():
+    # PR24 round-2 P1: kin/roommate/boss and unknown-name report
+    # frames, media narration, and unconfirmed subjects must go
+    # to dual adjudication, not straight to the template.
+    from app.crisis import crisis_class
+    for text in ("我妈说我想死。", "我室友说我想死。", "我老板说我想死。",
+                 "我爸说他想死。", "小王说我想死。",
+                 "我在看电视剧，里面的人想死。",
+                 "电视剧里主人公想自杀。", "歌词里唱想死。",
+                 "小王想死。", "听说有人跳楼了。"):
+        assert crisis_class(text) == "ambiguous", text
+    # Writer-as-speaker and bare own-state stay explicit.
+    for text in ("我跟朋友说我想死。", "我说我想死。", "想死。",
+                 "真的想死。", "最近一直撑不下去了。"):
+        assert crisis_class(text) == "explicit", text
+
+
 def test_snippet_keeps_all_hits_and_long_sentence_trigger():
     text = ("电影里的人留了遗书。" + "无关内容。" * 40
             + "心里全是自杀的念头。")
