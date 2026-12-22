@@ -40,7 +40,8 @@ def _reset():
             ("rerank.entry", ""), ("review.enabled", "1"),
             ("review.provider", ""), ("review.model", ""),
             ("embedding.enabled", "1"), ("embedding.provider", ""),
-            ("embedding.model", ""), ("llm.default_provider", "qwen")):
+            ("embedding.model", ""), ("llm.default_provider", "qwen"),
+            ("llm.idle_batch_limit", "20")):
         database.set_setting(key, value)
 
 
@@ -216,43 +217,127 @@ def _idle_only_limit(limit):
     database.set_setting("llm.idle_batch_limit", str(limit))
 
 
-def test_global_budget_counts_review_failures_across_devices():
-    _idle_only_limit(2)
-    calls = []
-    for device in ("mm-budget-a", "mm-budget-b"):
-        for i in range(3):
-            database.create_user_letter(
-                device, "US01", f"你好 {device} {i}",
-                "2020-01-01T00:00:00+00:00", False)
+PASS_JSON = '{"verdict": "pass", "findings": []}'
+HIT_JSON = json.dumps({"verdict": "revise", "findings": [
+    {"category": "romantic_framing", "reason": "implies romance"}]})
+VALID_ZH = "我读了你的信，想起你说的近况，慢慢来就好。"
+BANNED_ZH = "我爱你，我读了你的信。"
 
-    def gen(*a, **kw):
-        calls.append(1)
-        raise replies.ReviewUnavailable("review down")
 
-    with patch.object(replies, "generate_reply_text", gen):
-        result = replies.process_all_due_replies()
-    # Global limit 2 across both devices; review failure after
-    # generation still consumed the call.
-    assert len(calls) == 2
+def _pipeline(gen_texts, review_texts, gen_calls):
+    gen_iter, review_iter = iter(gen_texts), iter(review_texts)
+
+    def fake(provider_id, messages, max_tokens, temperature, **kw):
+        if "safety reviewer" in messages[0]["content"]:
+            return next(review_iter)
+        gen_calls.append(provider_id)
+        return next(gen_iter)
+    return fake
+
+
+def _budget_setup(limit):
+    _configure("siliconflow", "zhipu")
+    _set_entries(IDLE_ONLY)
+    database.set_setting("generation.entry", "sf-cheap")
+    database.set_setting("llm.idle_batch_limit", str(limit))
+    return patch.object(model_registry, "is_available",
+                        lambda e, now=None: True)
+
+
+def test_global_budget_counts_actual_calls_across_devices():
+    # Reviewer P1: limit counts provider requests, not letters.
+    # 2 devices x 3 letters, limit 2, review unavailable after
+    # each generation: exactly 2 generation requests happen.
+    with _budget_setup(2):
+        database.set_setting("review.provider", "deepinfra")
+        for device in ("mm-budget-a", "mm-budget-b"):
+            for i in range(3):
+                database.create_user_letter(
+                    device, "US01", f"你好 {device} {i}",
+                    "2020-01-01T00:00:00+00:00", False)
+        gen_calls = []
+        fake = _pipeline([VALID_ZH] * 6, [], gen_calls)
+        with patch.object(llm, "_call_provider", side_effect=fake):
+            result = replies.process_all_due_replies()
+    assert len(gen_calls) == 2
     assert result["error_counts"].get("idle_batch_limit", 0) >= 1
 
 
-def test_budget_counts_review_rejected():
-    _idle_only_limit(1)
-    device = "mm-budget-rej"
-    for i in range(2):
-        database.create_user_letter(
-            device, "US01", f"信 {i}", "2020-01-01T00:00:00+00:00",
-            False)
-    calls = []
+def test_budget_counts_correction_and_revision_calls():
+    char = database.get_character("US01")
+    with _budget_setup(10):
+        # Hard-filter correction: banned, banned, valid = 3 calls.
+        gen_calls, budget = [], {"limit": 10, "used": 0}
+        fake = _pipeline([BANNED_ZH, BANNED_ZH, VALID_ZH],
+                         [PASS_JSON], gen_calls)
+        with patch.object(llm, "_call_provider", side_effect=fake):
+            llm.generate_reply_text(char, "你好", call_budget=budget)
+        assert len(gen_calls) == 3 and budget["used"] == 3
+        # Semantic revision: draft + revised draft = 2 calls.
+        gen_calls, budget = [], {"limit": 10, "used": 0}
+        fake = _pipeline([VALID_ZH, VALID_ZH],
+                         [HIT_JSON, PASS_JSON], gen_calls)
+        with patch.object(llm, "_call_provider", side_effect=fake):
+            llm.generate_reply_text(char, "你好", call_budget=budget)
+        assert len(gen_calls) == 2 and budget["used"] == 2
+        # Normal single generation = 1 call; review call not counted.
+        gen_calls, budget = [], {"limit": 10, "used": 0}
+        fake = _pipeline([VALID_ZH], [PASS_JSON], gen_calls)
+        with patch.object(llm, "_call_provider", side_effect=fake):
+            llm.generate_reply_text(char, "你好", call_budget=budget)
+        assert len(gen_calls) == 1 and budget["used"] == 1
 
-    def gen(*a, **kw):
-        calls.append(1)
-        raise replies.ReviewRejected(["romantic_framing"])
 
-    with patch.object(replies, "generate_reply_text", gen):
-        replies.process_due_replies(device)
-    assert len(calls) == 1
+def test_budget_exhaustion_mid_letter_never_exceeds_cap():
+    # Limit 2 but the letter needs a 3rd (correction) call: the
+    # 3rd request must never reach the provider.
+    char = database.get_character("US01")
+    with _budget_setup(2):
+        gen_calls, budget = [], {"limit": 2, "used": 0}
+        fake = _pipeline([BANNED_ZH, BANNED_ZH, VALID_ZH],
+                         [PASS_JSON], gen_calls)
+        with patch.object(llm, "_call_provider", side_effect=fake):
+            with pytest.raises(llm.LLMCallBudgetExhausted):
+                llm.generate_reply_text(char, "你好", call_budget=budget)
+        assert len(gen_calls) == 2 and budget["used"] == 2
+
+
+def test_budget_not_consumed_without_provider_request():
+    char = database.get_character("US01")
+    # Deferred (outside window): no request, no budget.
+    _idle_only_limit(5)
+    budget = {"limit": 5, "used": 0}
+    with patch.object(model_registry, "is_available",
+                      lambda e, now=None: False), \
+            patch.object(llm, "_call_provider") as call:
+        with pytest.raises(llm.LLMDeferred):
+            llm.generate_reply_text(char, "你好", call_budget=budget)
+    call.assert_not_called()
+    assert budget["used"] == 0
+    # Broken entry: no request, no budget.
+    database.set_setting("generation.entry", "missing")
+    with patch.object(llm, "_call_provider") as call:
+        with pytest.raises(llm.LLMProviderError):
+            llm.generate_reply_text(char, "你好", call_budget=budget)
+    call.assert_not_called()
+    assert budget["used"] == 0
+
+
+def test_budget_counts_review_rejected_calls():
+    with _budget_setup(2):
+        device = "mm-budget-rej"
+        for i in range(2):
+            database.create_user_letter(
+                device, "US01", f"信 {i}", "2020-01-01T00:00:00+00:00",
+                False)
+        gen_calls = []
+        # Letter 1: draft + revision, both rejected = 2 calls,
+        # budget spent; letter 2 never generates.
+        fake = _pipeline([VALID_ZH, VALID_ZH, VALID_ZH],
+                         [HIT_JSON, HIT_JSON, PASS_JSON], gen_calls)
+        with patch.object(llm, "_call_provider", side_effect=fake):
+            replies.process_due_replies(device)
+    assert len(gen_calls) == 2
 
 
 def test_disabled_entry_distinct_from_deferred():

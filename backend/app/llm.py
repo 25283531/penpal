@@ -239,6 +239,14 @@ class LLMDeferred(LLMError):
             f"busy/idle window; deferred until {when} (Beijing)")
 
 
+class LLMCallBudgetExhausted(LLMError):
+    """The per-pass generation API-call budget (llm.idle_batch_limit,
+    counted per actual provider request, not per letter) is spent.
+    The letter queues for a later pass — the budget is a hard cap,
+    so a correction/revision generation that would exceed it never
+    reaches the provider."""
+
+
 class LLMProviderError(ValueError):
     """Requested provider id is unknown or not configured (maps to HTTP 400)."""
 
@@ -460,7 +468,8 @@ def _call_with_failover(messages: list[dict], max_tokens: int,
                         preferred: str | None = None,
                         allow_failover: bool = True,
                         json_mode: bool = False,
-                        model: str | None = None) -> str:
+                        model: str | None = None,
+                        call_budget: dict | None = None) -> str:
     """Call the default provider; on HTTP error / timeout / bad body,
     automatically fail over to the next configured provider (each
     failover is counted in violation_stats as 供应商故障切换 and
@@ -480,6 +489,19 @@ def _call_with_failover(messages: list[dict], max_tokens: int,
             order = order[:1]
     errors: list[str] = []
     for i, provider_id in enumerate(order):
+        # Budget counts ACTUAL provider requests (PR23 P1): every
+        # generation attempt — first draft, hard-filter correction,
+        # semantic revision, and each failover attempt — reserves
+        # one unit immediately before the HTTP call. Deferred /
+        # disabled / unconfigured paths raise before this point and
+        # consume nothing; a request already sent (even timed out
+        # or later rejected by review) is never refunded.
+        if call_budget is not None:
+            if call_budget["used"] >= call_budget["limit"]:
+                raise LLMCallBudgetExhausted(
+                    "idle generation API-call budget exhausted "
+                    f"({call_budget['used']}/{call_budget['limit']})")
+            call_budget["used"] += 1
         try:
             return _call_provider(provider_id, messages, max_tokens,
                                   temperature, timeout=timeout,
@@ -633,6 +655,7 @@ def generate_reply_text(
     provider: str | None = None, max_attempts: int = 2,
     language: str | None = None, model: str | None = None,
     boundary_note: str | None = None,
+    call_budget: dict | None = None,
 ) -> str:
     """Generate one pen-pal reply in the incoming letter's language.
 
@@ -718,7 +741,8 @@ def generate_reply_text(
             messages, max_tokens=max_tokens,
             temperature=0.8 if attempt == 0 else 0.5,
             timeout=90.0, preferred=provider,
-            allow_failover=provider is None, model=model)
+            allow_failover=provider is None, model=model,
+            call_budget=call_budget)
         ok, problems = validate_reply(text, language=lang)
         if not ok:
             messages.append({"role": "assistant", "content": text})

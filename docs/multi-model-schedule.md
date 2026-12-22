@@ -21,8 +21,12 @@
 - 生成条目只勾闲时：忙时 `generate_reply_text` 抛
   `LLMDeferred`，回信保持 in_transit 排队
   （`queued_schedule/model_schedule_deferred`，带下个可用时间），
-  不计失败、不改走忙时模型；闲时每轮最多生成
-  `llm.idle_batch_limit`（默认 20）封，分散积压。
+  不计失败、不改走忙时模型；闲时每轮最多
+  `llm.idle_batch_limit`（默认 20）次实际生成 API 调用
+  （按请求层计数：首稿、硬过滤纠正、语义修订、故障切换
+  每次请求各计 1；延期/禁用/未配置不计；已发出的请求
+  即使超时或被审核拒绝也不退还），分散积压。预算在某封
+  信中途耗尽时该信排队下轮，绝不超限调用。
 - 记忆提炼（consolidation）同样走生成条目，闲时外软失败重排。
 - 审核条目时段外：`ReviewUnavailable` 暂停动态回信
   （fail-closed，绝不未审发送）。生成与审核同供应商时按既有

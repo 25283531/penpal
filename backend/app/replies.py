@@ -23,7 +23,8 @@ from .content_filter import (
     boundary_instruction, classify_user_letter, validate_reply)
 from .context import build_reply_context_with_memories, cited_memory_ids
 from .lang import EN, detect_language
-from .llm import (LLMDeferred, LLMEntryDisabled, LLMError,
+from .llm import (LLMCallBudgetExhausted, LLMDeferred,
+                  LLMEntryDisabled, LLMError,
                   LLMNotConfigured, LLMProviderError,
                   generate_reply_text)
 from . import semantic_review
@@ -219,8 +220,11 @@ def process_due_replies(device_id: str, day: str | None = None,
         "details": [],
     }
     # Idle-only generation spreads its backlog: at most
-    # llm.idle_batch_limit letters per scheduler pass, the rest
-    # stay queued for later passes inside the idle window.
+    # llm.idle_batch_limit actual generation API calls per
+    # scheduler pass (counted at the provider-request layer in
+    # llm._call_with_failover — corrections, semantic revisions
+    # and failover attempts each count), the rest stay queued
+    # for later passes inside the idle window.
     # Manual trigger (no shared budget passed) gets its own
     # per-call budget; scheduler passes share one global budget.
     budget = (generation_budget if generation_budget is not None
@@ -293,16 +297,14 @@ def process_due_replies(device_id: str, day: str | None = None,
             context, injected = build_reply_context_with_memories(
                 device_id, letter["character_id"],
                 query_text=letter["text"], language=language)
-            # Reserve budget BEFORE the generation call: review
-            # failure/rejection after generation still consumed a
-            # model call and must count (PR23 P1). Refunded only
-            # when generation never ran (deferred / not configured
-            # / broken entry — handled in except blocks below).
-            if budget is not None:
-                budget["used"] += 1
+            # The shared budget is reserved per actual provider
+            # request inside generate_reply_text (PR23 P1); this
+            # layer only passes it through and queues the letter
+            # when it runs out mid-generation.
             text = generate_reply_text(char, letter["text"], context=context,
                                        language=language,
-                                       boundary_note=boundary_note)
+                                       boundary_note=boundary_note,
+                                       call_budget=budget)
         except ReviewUnavailable as e:
             # Fail-closed (定稿 §5.1.4): classifier timeout/failure
             # pauses sending. The letter stays in_transit and is
@@ -338,9 +340,17 @@ def process_due_replies(device_id: str, day: str | None = None,
                 "review_exhausted": state["exhausted"],
                 "next_retry_at": state["next_retry_at"]})
             continue
+        except LLMCallBudgetExhausted:
+            # Budget spent by earlier letters (or by this letter's
+            # own correction/revision attempts): queue for a later
+            # pass inside the idle window, never exceed the cap.
+            result["queued"] += 1
+            result["details"].append({
+                "letter_id": letter["id"],
+                "status": "queued_schedule",
+                "code": "idle_batch_limit"})
+            continue
         except LLMDeferred as e:
-            if budget is not None:
-                budget["used"] -= 1  # no generation call happened
             # Busy/idle schedule: queue until the model's window
             # opens. Not a failure, no attempt counting, and no
             # reroute to a busy-time model (cost intent).
@@ -354,16 +364,12 @@ def process_due_replies(device_id: str, day: str | None = None,
                                    if e.next_available else None)})
             continue
         except LLMNotConfigured:
-            if budget is not None:
-                budget["used"] -= 1  # no generation call happened
             result["queued"] += 1
             result["llm_unavailable"] = True
             result["details"].append({"letter_id": letter["id"], "status": "queued_no_llm",
                                       "code": "llm_not_configured"})
             continue
         except LLMEntryDisabled as e:
-            if budget is not None:
-                budget["used"] -= 1  # no generation call happened
             # Disabled assigned entry = configuration error, not a
             # schedule deferral: surface it distinctly + aggregate
             # alert counter; letter stays queued for re-enable.
@@ -379,8 +385,6 @@ def process_due_replies(device_id: str, day: str | None = None,
                 "error": str(e)[:200]})
             continue
         except LLMProviderError as e:
-            if budget is not None:
-                budget["used"] -= 1  # no generation call happened
             # Broken role entry / provider config: fail this letter
             # only — never abort the pass (a crisis letter later in
             # the list must still get its static template).

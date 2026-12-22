@@ -297,7 +297,7 @@
         <label>语义审核模型</label><select id="set-review.entry"></select>
         <label>向量模型</label><select id="set-embedding.entry"></select>
         <label>重排序模型（预留）</label><select id="set-rerank.entry"></select>
-        <label>闲时每轮最多生成（封，1–500）</label>
+        <label>闲时每轮最多生成调用（次，含纠正/修订/故障切换，1–500）</label>
         <input type="number" id="set-llm.idle_batch_limit" min="1" max="500">
         <br><button class="btn" data-save="models">保存多模型配置</button>
 
