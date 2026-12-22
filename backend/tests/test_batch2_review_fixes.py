@@ -890,3 +890,204 @@ def test_supersede_writer_writes_back_source_revisions(isolated_db):
     assert current_old["status"] == "superseded"
     assert revisions[int(old["id"])] == \
         current_old["current_revision_id"]
+
+
+# ---- dual-review round 4: recovery entry + current-revision evidence ----
+
+def test_source_eligibility_restored_reevaluates_deletion_pending(
+        isolated_db, monkeypatch):
+    # L's deletion cannot commit (A/B quarantined), then an admin
+    # restores L to eligible WITHOUT any deletion event: A and its
+    # lineage descendant B must come back in the same transaction,
+    # not stay deletion_pending forever (P1). Other-reason pending
+    # and crisis ineligible records are never loosened, and the
+    # public entry point is idempotent.
+    device = "rev-source-restored"
+    letter = database.create_user_letter(
+        device, "US01", "我住在新加坡。", "2999-01-01", False)
+    mem_a = database.create_memory(
+        device, "US01", "profile", "他住在新加坡",
+        source_letter_ids=[letter["id"]])
+    mem_b = database.create_memory(
+        device, "US01", "note", "他周末常去植物园")
+    mem_other_pending = database.create_memory(
+        device, "US01", "note", "另一条待定记忆")
+    mem_crisis = database.create_memory(
+        device, "US01", "note", "不应恢复的记忆")
+    eligibility.evaluate_letter(
+        {"id": letter["id"], "direction": "user",
+         "text": "我住在新加坡。"})
+    for mem in (mem_a, mem_b, mem_other_pending, mem_crisis):
+        eligibility.evaluate_text(mem["id"], "memory", mem["text"])
+    eligibility.add_lineage_edge(
+        mem_b["id"], "memory", mem_a["id"], "memory")
+    eligibility.set_eligibility(
+        mem_other_pending["id"], "memory", eligibility.PENDING,
+        reason_code="manual_review")
+    eligibility.set_eligibility(
+        mem_crisis["id"], "memory", eligibility.INELIGIBLE,
+        reason_code="crisis_content")
+
+    _unreachable_object_store(monkeypatch)
+    with pytest.raises(tombstones.DeletionNotCommitted):
+        database.delete_letter_for_device(device, letter["id"])
+    for mid in (mem_a["id"], mem_b["id"]):
+        record = eligibility.get_eligibility(mid, "memory")
+        assert record["eligibility"] == "pending"
+        assert record["reason_code"] == "deletion_pending"
+
+    # No deletion event: explicit eligibility restoration only.
+    eligibility.set_eligibility(
+        letter["id"], "letter", eligibility.ELIGIBLE,
+        reason_code="manual_restore")
+    assert eligibility.is_eligible(mem_a["id"], "memory")
+    assert eligibility.is_eligible(mem_b["id"], "memory")
+    other = eligibility.get_eligibility(
+        mem_other_pending["id"], "memory")
+    assert other["eligibility"] == "pending"
+    assert other["reason_code"] == "manual_review"
+    crisis = eligibility.get_eligibility(mem_crisis["id"], "memory")
+    assert crisis["eligibility"] == "ineligible"
+
+    # Idempotent: a second explicit re-evaluation restores
+    # nothing and bumps no versions.
+    versions = {
+        mid: eligibility.get_eligibility(mid, "memory")
+        ["eligibility_version"]
+        for mid in (mem_a["id"], mem_b["id"])}
+    assert database.reevaluate_deletion_pending_memories() == []
+    assert {
+        mid: eligibility.get_eligibility(mid, "memory")
+        ["eligibility_version"]
+        for mid in (mem_a["id"], mem_b["id"])} == versions
+
+
+def test_historical_revision_evidence_does_not_block_restore(
+        isolated_db):
+    # Revision 1 cites L1, current revision 2 cites only L2.
+    # L1 pending is audit history, not a live dependency: A (and
+    # lineage descendant B) restore while L1 stays pending, both
+    # via the recovery entry and via L2's committed deletion.
+    device = "rev-historical-evidence"
+    letter1 = database.create_user_letter(
+        device, "US01", "旧信。", "2999-01-01", False)
+    letter2 = database.create_user_letter(
+        device, "US01", "新信。", "2999-01-01", False)
+    mem_a = database.create_memory(
+        device, "US01", "profile", "他住在新加坡",
+        source_letter_ids=[letter1["id"]])
+    mem_a = database.append_memory_revision(
+        mem_a["id"], {"text": "他住在新加坡，养了一只猫"},
+        source_letter_ids=[letter2["id"]])
+    mem_b = database.create_memory(
+        device, "US01", "note", "他周末常去植物园")
+    for letter, text in ((letter1, "旧信。"), (letter2, "新信。")):
+        eligibility.evaluate_letter(
+            {"id": letter["id"], "direction": "user", "text": text})
+    eligibility.evaluate_text(mem_a["id"], "memory", mem_a["text"])
+    eligibility.evaluate_text(mem_b["id"], "memory", mem_b["text"])
+    eligibility.add_lineage_edge(
+        mem_b["id"], "memory", mem_a["id"], "memory")
+    with database.connect() as conn:
+        rows = conn.execute(
+            "SELECT revision_id, source_letter_id FROM memory_sources"
+            " WHERE memory_id = ? ORDER BY revision_id",
+            (mem_a["id"],)).fetchall()
+    assert [r[1] for r in rows] == [letter1["id"], letter2["id"]]
+    assert rows[-1][0] == mem_a["current_revision_id"]
+
+    eligibility.set_eligibility(
+        letter1["id"], "letter", eligibility.PENDING,
+        reason_code="deletion_pending")
+    for mem in (mem_a, mem_b):
+        eligibility.set_eligibility(
+            mem["id"], "memory", eligibility.PENDING,
+            reason_code="deletion_pending")
+    restored = database.reevaluate_deletion_pending_memories()
+    assert set(restored) == {str(mem_a["id"]), str(mem_b["id"])}
+    assert eligibility.is_eligible(mem_a["id"], "memory")
+    assert eligibility.is_eligible(mem_b["id"], "memory")
+    assert eligibility.get_eligibility(
+        letter1["id"], "letter")["eligibility"] == "pending"
+
+    # Same semantics through L2's committed deletion: historical
+    # L1 evidence (still pending) does not block the restore.
+    for mem in (mem_a, mem_b):
+        eligibility.set_eligibility(
+            mem["id"], "memory", eligibility.PENDING,
+            reason_code="deletion_pending")
+    assert database.delete_letter_for_device(device, letter2["id"])
+    assert eligibility.is_eligible(mem_a["id"], "memory")
+    assert eligibility.is_eligible(mem_b["id"], "memory")
+    assert eligibility.get_eligibility(
+        letter1["id"], "letter")["eligibility"] == "pending"
+
+
+def test_deletion_pending_diamond_and_crisis_ancestor_fail_closed(
+        isolated_db):
+    # Diamond A -> B/C -> D with C blocked: D must not restore.
+    # Once C's source recovers, the whole diamond restores via
+    # the fixpoint. A crisis-text ancestor restored in the same
+    # pass is tightened to ineligible and its descendant never
+    # becomes injectable.
+    device = "rev-diamond-restore"
+    letter = database.create_user_letter(
+        device, "US01", "我住在新加坡。", "2999-01-01", False)
+    mems = {}
+    for name in ("a", "b", "c", "d"):
+        mems[name] = database.create_memory(
+            device, "US01", "note", f"记忆{name}")
+        eligibility.evaluate_text(
+            mems[name]["id"], "memory", mems[name]["text"])
+    eligibility.evaluate_letter(
+        {"id": letter["id"], "direction": "user",
+         "text": "我住在新加坡。"})
+    eligibility.add_lineage_edge(
+        mems["b"]["id"], "memory", mems["a"]["id"], "memory")
+    eligibility.add_lineage_edge(
+        mems["c"]["id"], "memory", mems["a"]["id"], "memory")
+    eligibility.add_lineage_edge(
+        mems["c"]["id"], "memory", letter["id"], "letter")
+    eligibility.add_lineage_edge(
+        mems["d"]["id"], "memory", mems["b"]["id"], "memory")
+    eligibility.add_lineage_edge(
+        mems["d"]["id"], "memory", mems["c"]["id"], "memory")
+    eligibility.set_eligibility(
+        letter["id"], "letter", eligibility.PENDING,
+        reason_code="deletion_pending")
+    for mem in mems.values():
+        eligibility.set_eligibility(
+            mem["id"], "memory", eligibility.PENDING,
+            reason_code="deletion_pending")
+    restored = database.reevaluate_deletion_pending_memories()
+    assert set(restored) == {str(mems["a"]["id"]),
+                             str(mems["b"]["id"])}
+    for name in ("c", "d"):
+        record = eligibility.get_eligibility(mems[name]["id"], "memory")
+        assert record["eligibility"] == "pending"
+        assert record["reason_code"] == "deletion_pending"
+        assert not eligibility.is_eligible(mems[name]["id"], "memory")
+
+    eligibility.set_eligibility(
+        letter["id"], "letter", eligibility.ELIGIBLE,
+        reason_code="manual_restore")
+    for mem in mems.values():
+        assert eligibility.is_eligible(mem["id"], "memory")
+
+    crisis_mem = database.create_memory(
+        device, "US01", "note", "他说他想自杀")
+    child = database.create_memory(
+        device, "US01", "note", "普通后代记忆")
+    eligibility.add_lineage_edge(
+        child["id"], "memory", crisis_mem["id"], "memory")
+    for mem in (crisis_mem, child):
+        eligibility.set_eligibility(
+            mem["id"], "memory", eligibility.PENDING,
+            reason_code="deletion_pending")
+    database.reevaluate_deletion_pending_memories()
+    assert eligibility.get_eligibility(
+        crisis_mem["id"], "memory")["eligibility"] == "ineligible"
+    assert not eligibility.is_eligible(crisis_mem["id"], "memory")
+    assert not eligibility.is_eligible(child["id"], "memory")
+    assert eligibility.filter_eligible_memories(
+        [database.get_memory(child["id"])]) == []

@@ -189,3 +189,21 @@ medium；剩 0 封降 low+disputed）→ 变化追加 `evidence_removed` 版
   无记录即不恢复、保持 deletion_pending，等该来源自身删除提交
   后再重算；lineage 来源是同批候选记忆时须其先可恢复（不动点
   判定），派生后代不抢先于被挡住的祖先恢复。
+
+## 双审修复第四轮（2026-12-22，PR #17 复核轮 4）
+
+- 恢复入口：`deletion_pending` 记忆不再只靠下一次删除事件恢复。
+  `database.reevaluate_deletion_pending_memories()`（及同事务
+  conn 版）在一个 `BEGIN IMMEDIATE` 事务内重算全部
+  `deletion_pending` 记忆的剩余证据/lineage 来源有效资格
+  （同批候选不动点、只动 `pending/deletion_pending`、危机
+  ineligible 与其他原因 pending 永不解除、恢复后同事务危机
+  文本复扫、幂等）。触发点：`set_eligibility(..., eligible)`、
+  `publish_derived` / `commit_lineage_and_publish` 成功（同事务）、
+  `init_db` 启动、scheduler 每 pass 兜底。
+- 历史证据语义定版：当前事实只依赖当前 revision 的证据。
+  隔离、删信受影响判定、恢复重算三处证据查询均按
+  `memory_sources.revision_id = memories.current_revision_id`
+  过滤（current 指针为 NULL 的存量行保留全行兜底）；历史
+  revision 证据行仍是审计记录，删信时一并清除，但其
+  pending/ineligible 不再挡住当前事实恢复。

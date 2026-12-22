@@ -518,6 +518,14 @@ def set_eligibility(source_id, source_type: str, eligibility: str,
                 _invalidate_descendants_conn(
                     conn, sid, stype, "source_invalidated",
                     risk_class=risk_class)
+            elif eligibility == ELIGIBLE:
+                # A blocking source recovering without a deletion
+                # event must not strand derived memories in
+                # deletion_pending forever: re-evaluate them in
+                # this same transaction (fixpoint, current-revision
+                # evidence only, other pending/ineligible records
+                # untouched).
+                database.reevaluate_deletion_pending_memories_conn(conn)
             return record
     finally:
         conn.close()
@@ -778,6 +786,7 @@ def publish_derived(derived_id, derived_type: str,
             if version_mismatch:
                 return False
             _set_record(conn, did, dtype, ELIGIBLE, RISK_NONE, "published")
+            database.reevaluate_deletion_pending_memories_conn(conn)
             return True
     except sqlite3.Error:
         return False
@@ -963,6 +972,7 @@ def commit_lineage_and_publish(derived_id, derived_type: str,
                 # edges, the eligibility record AND any partial
                 # content write the writer already made.
                 content_writer(conn)
+            database.reevaluate_deletion_pending_memories_conn(conn)
             return True
     except PublishRejected:
         return False

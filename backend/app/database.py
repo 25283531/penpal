@@ -736,6 +736,10 @@ def init_db() -> None:
     # A crash mid-supersede converges before serving: single-
     # value slots end with exactly one active fact (idempotent).
     recover_supersede_state()
+    # A source whose eligibility recovered while the process was
+    # down (or before this entry point existed) must not leave
+    # derived memories deletion_pending forever.
+    reevaluate_deletion_pending_memories()
 
 
 def _recover_tombstones() -> dict:
@@ -3876,8 +3880,13 @@ def _isolate_tombstone_target(record: dict) -> None:
                 # their descendants too.
                 seen = {(str(target_id), target_type), *derived}
                 for r in conn.execute(
-                        "SELECT DISTINCT memory_id FROM memory_sources"
-                        " WHERE source_letter_id = ?",
+                        "SELECT DISTINCT ms.memory_id"
+                        " FROM memory_sources ms"
+                        " JOIN memories m ON m.id = ms.memory_id"
+                        " WHERE ms.source_letter_id = ?"
+                        " AND (m.current_revision_id IS NULL"
+                        "      OR ms.revision_id ="
+                        "          m.current_revision_id)",
                         (target_id,)).fetchall():
                     key = (str(r[0]), "memory")
                     if key not in seen:
@@ -4409,8 +4418,9 @@ def _reevaluate_confidence(current: dict,
     return "low", "disputed"
 
 
-def _deletion_restore_candidates_conn(conn, restore_ids: set,
-                                      deleted_letter_id: int) -> set:
+def _deletion_restore_candidates_conn(
+        conn, restore_ids: set,
+        deleted_letter_id: int | None = None) -> set:
     """Subset of deletion_pending memories that may actually be
     restored by THIS letter's committed deletion.
 
@@ -4424,8 +4434,14 @@ def _deletion_restore_candidates_conn(conn, restore_ids: set,
     lineage source (the deleted letter's edges excluded — they
     are cut below) is effectively eligible. Any pending /
     ineligible / missing-record source blocks the restore; the
-    memory stays deletion_pending until that source's own
-    deletion commits and re-runs this check. A lineage source
+    memory stays deletion_pending until that source's deletion
+    commits or its eligibility is explicitly restored and
+    reevaluate_deletion_pending_memories re-runs this check. Only
+    evidence bound to the memory's CURRENT revision counts: a
+    historical revision's evidence is audit history, not a live
+    dependency of the current fact (a NULL current pointer is the
+    legacy fallback and keeps every evidence row in scope). A
+    lineage source
     that is itself a candidate must be restorable first
     (fixpoint), so a descendant never restores ahead of a
     blocked ancestor."""
@@ -4447,8 +4463,13 @@ def _deletion_restore_candidates_conn(conn, restore_ids: set,
 
     def sources_clear(mid: str, restorable: set) -> bool:
         for (evidence_letter_id,) in conn.execute(
-                "SELECT DISTINCT source_letter_id"
-                " FROM memory_sources WHERE memory_id = ?",
+                "SELECT DISTINCT ms.source_letter_id"
+                " FROM memory_sources ms"
+                " JOIN memories m ON m.id = ms.memory_id"
+                " WHERE ms.memory_id = ?"
+                " AND (m.current_revision_id IS NULL"
+                "      OR ms.revision_id ="
+                "          m.current_revision_id)",
                 (int(mid),)).fetchall():
             if int(evidence_letter_id) == deleted_letter_id:
                 continue
@@ -4484,6 +4505,85 @@ def _deletion_restore_candidates_conn(conn, restore_ids: set,
     return restorable
 
 
+def _restore_deletion_pending_memories_conn(
+        conn, restore_ids: set | None = None,
+        deleted_letter_id: int | None = None,
+        reason_code: str = "deletion_pending_reevaluated") -> list[str]:
+    """Restore deletion_pending memories whose remaining sources
+    are all effectively eligible, inside the caller's transaction.
+
+    With restore_ids=None every deletion_pending memory is a
+    candidate (the recovery entry point after a source's
+    eligibility is restored without a deletion event). Only
+    pending/deletion_pending records are ever touched — crisis
+    ineligible and other-reason pending records are never loosened
+    here. Restored memories are re-scanned for crisis text in the
+    same transaction (evaluate_text_conn tightens + cascades), so
+    a crisis-text ancestor cannot leave descendants injectable.
+    Idempotent: a second run finds no deletion_pending candidates
+    it can restore and changes nothing. Returns restored ids."""
+    from . import eligibility as _eligibility
+    if restore_ids is None:
+        restore_ids = {str(r[0]) for r in conn.execute(
+            "SELECT source_id FROM content_eligibility"
+            " WHERE source_type = 'memory'"
+            " AND eligibility = 'pending'"
+            " AND reason_code = 'deletion_pending'").fetchall()}
+    restored = []
+    now = _now_iso()
+    for mid in sorted(_deletion_restore_candidates_conn(
+            conn, restore_ids, deleted_letter_id)):
+        conn.execute(
+            "UPDATE content_eligibility"
+            " SET eligibility = 'eligible', reason_code = ?,"
+            " eligibility_version = eligibility_version + 1,"
+            " evaluated_at = ?"
+            " WHERE source_id = ? AND source_type = 'memory'"
+            " AND eligibility = 'pending'"
+            " AND reason_code = 'deletion_pending'",
+            (reason_code, now, mid))
+        memory_row = conn.execute(
+            _MEMORY_SELECT + " WHERE m.id = ?",
+            (int(mid),)).fetchone()
+        if memory_row is not None:
+            _eligibility.evaluate_text_conn(
+                conn, mid, "memory",
+                decrypt_or_keep(memory_row["text"] or ""))
+        restored.append(mid)
+    return restored
+
+
+def reevaluate_deletion_pending_memories_conn(conn) -> list[str]:
+    """Conn-level recovery entry (caller owns the transaction):
+    re-evaluate every deletion_pending memory after a source's
+    eligibility changed. See
+    _restore_deletion_pending_memories_conn."""
+    return _restore_deletion_pending_memories_conn(conn)
+
+
+def reevaluate_deletion_pending_memories() -> list[str]:
+    """Reliable recovery entry point: a memory isolated as
+    deletion_pending must not depend on a later deletion event to
+    come back — when a blocking source's eligibility is restored
+    (explicit set_eligibility, publish, startup, scheduler pass),
+    this re-runs the remaining-source check for every
+    deletion_pending memory in one BEGIN IMMEDIATE transaction
+    (fixpoint over candidate lineage, current-revision evidence
+    only) and restores those whose sources are all effectively
+    eligible. Idempotent."""
+    from . import eligibility as _eligibility
+    _eligibility.ensure_tables()
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            restored = reevaluate_deletion_pending_memories_conn(conn)
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+    return restored
+
+
 def _erase_letter_and_reevaluate(letter_id: int) -> dict:
     """Erase one letter and re-evaluate affected current memories
     in ONE application-layer transaction (定稿 §2.1b, reviewer
@@ -4514,9 +4614,18 @@ def _erase_letter_and_reevaluate(letter_id: int) -> dict:
                 conn.execute("COMMIT")
                 return result
             letter = dict(letter)
+            # Only memories whose CURRENT revision cites this
+            # letter are re-evaluated; historical-revision evidence
+            # rows are deleted below as audit cleanup but do not
+            # make the current fact depend on the letter.
             affected_ids = [int(r[0]) for r in conn.execute(
-                "SELECT DISTINCT memory_id FROM memory_sources"
-                " WHERE source_letter_id = ?", (letter_id,)).fetchall()]
+                "SELECT DISTINCT ms.memory_id FROM memory_sources ms"
+                " JOIN memories m ON m.id = ms.memory_id"
+                " WHERE ms.source_letter_id = ?"
+                " AND (m.current_revision_id IS NULL"
+                "      OR ms.revision_id ="
+                "          m.current_revision_id)",
+                (letter_id,)).fetchall()]
             for r in conn.execute(
                     "SELECT derived_id FROM content_lineage"
                     " WHERE source_id = ? AND source_type = 'letter'"
@@ -4610,7 +4719,6 @@ def _erase_letter_and_reevaluate(letter_id: int) -> dict:
                         evidence_type=evidence["evidence_type"])
                 result["revised"] += 1
             now = _now_iso()
-            from . import eligibility as _eligibility
             restore_ids = {str(mid) for mid in affected_ids}
             restore_ids.update(
                 did for did, dtype in derived_descendants
@@ -4620,23 +4728,9 @@ def _erase_letter_and_reevaluate(letter_id: int) -> dict:
             # a memory also isolated by another still-uncommitted
             # deletion stays deletion_pending (cross-request
             # restore guard).
-            for mid in sorted(_deletion_restore_candidates_conn(
-                    conn, restore_ids, letter_id)):
-                conn.execute(
-                    "UPDATE content_eligibility"
-                    " SET eligibility = 'eligible',"
-                    " reason_code = 'source_deleted_reevaluated',"
-                    " eligibility_version ="
-                    "  eligibility_version + 1, evaluated_at = ?"
-                    " WHERE source_id = ?"
-                    " AND source_type = 'memory'", (now, mid))
-                memory_row = conn.execute(
-                    _MEMORY_SELECT + " WHERE m.id = ?",
-                    (int(mid),)).fetchone()
-                if memory_row is not None:
-                    _eligibility.evaluate_text_conn(
-                        conn, mid, "memory",
-                        decrypt_or_keep(memory_row["text"] or ""))
+            _restore_deletion_pending_memories_conn(
+                conn, restore_ids, letter_id,
+                reason_code="source_deleted_reevaluated")
             for (summary_id,) in summary_derived:
                 existing = conn.execute(
                     "SELECT eligibility FROM content_eligibility"
