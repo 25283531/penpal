@@ -883,15 +883,32 @@ def _fill_waste_and_continue(state: dict, store, erase,
                 erase(record)
             except Exception as exc:
                 if isolate is None:
-                    isolation_failures.append(
-                        (record,
-                         TombstoneError("no isolate callback")))
+                    no_isolate = TombstoneError(
+                        "no isolate callback")
+                    isolation_failures.append((record, no_isolate))
+                    # Latch NOW, not after the loop: while later
+                    # records are still being erased, this target
+                    # is neither erased nor isolated, so normal
+                    # traffic must already be refused (same race
+                    # as delayed isolate, dual-review P1).
+                    _set_fail_closed(
+                        "committed tombstone erase+isolate "
+                        f"failed: seq={record.get('sequence_no')} "
+                        f"type={record.get('target_type')}: "
+                        f"{no_isolate!r}")
                     continue
                 try:
                     isolate(record)  # immediate, before next
                 except Exception as isolate_exc:
                     isolation_failures.append(
                         (record, isolate_exc))
+                    # Latch NOW (see above); the post-loop
+                    # summary overwrites with full detail.
+                    _set_fail_closed(
+                        "committed tombstone erase+isolate "
+                        f"failed: seq={record.get('sequence_no')} "
+                        f"type={record.get('target_type')}: "
+                        f"{isolate_exc!r}")
                 else:
                     erase_failures.append((record, exc))
         if not erase_failures and not isolation_failures:

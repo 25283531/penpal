@@ -698,3 +698,101 @@ def test_account_isolated_before_later_record_erase_completes():
     assert r.status_code == 200, r.text
     _assert_account_gone(reg["device_id"],
                          "immediate-isolate@example.com", seeded)
+
+
+def test_fail_closed_latched_before_later_record_erase_completes():
+    """Dual-review P1 race (isolate-failure twin): when an
+    earlier account record fails BOTH erase and isolate, the
+    fail-closed latch must be set immediately, in-loop — while
+    a later record's erase is still in flight, normal API
+    traffic must already get 503 deletion_pending, not wait
+    for the loop to finish."""
+    import threading
+
+    from app import tombstones
+    reg = _register("immediate-latch@example.com")
+    seeded = _seed_account_data(reg["device_id"],
+                                "immediate-latch@example.com")
+    other = database.create_memory("dev-latch-other", CHAR,
+                                   "note", "别人的记忆")
+
+    def crash_after_manifest(stage):
+        if stage == "after_manifest":
+            raise tombstones.SimulatedCrash(stage)
+
+    with database.connect() as conn:
+        conn.execute(
+            "CREATE TRIGGER fail_user_delete5 BEFORE DELETE ON"
+            " users BEGIN SELECT RAISE(ABORT, 'boom'); END")
+        conn.execute(
+            "CREATE TRIGGER fail_device_update5 BEFORE UPDATE ON"
+            " devices BEGIN SELECT RAISE(ABORT, 'boom'); END")
+    try:
+        with pytest.raises(tombstones.SimulatedCrash):
+            tombstones.delete_target(
+                target_type="account", target_id=0,
+                device_id=reg["device_id"], character_id=None,
+                erase=database._erase_tombstone_target,
+                isolate=lambda record: None,
+                fault_hook=crash_after_manifest)
+        with pytest.raises(tombstones.SimulatedCrash):
+            tombstones.delete_target(
+                target_type="memory", target_id=other["id"],
+                device_id="dev-latch-other", character_id=CHAR,
+                erase=database._erase_tombstone_target,
+                isolate=lambda record: None,
+                fault_hook=crash_after_manifest)
+        assert tombstones.fail_closed_reason() is None
+        r = client.get("/api/v1/auth/me",
+                       headers=_auth(reg["token"]))
+        assert r.status_code == 200, r.text
+
+        entered_later_erase = threading.Event()
+        release_later_erase = threading.Event()
+        outcome: dict = {}
+
+        def blocking_erase(record):
+            if record.get("target_type") == "memory" and \
+                    record.get("target_id") == other["id"]:
+                entered_later_erase.set()
+                assert release_later_erase.wait(timeout=10)
+            database._erase_tombstone_target(record)
+
+        def run_recovery():
+            try:
+                tombstones.recover(
+                    erase=blocking_erase,
+                    isolate=database._isolate_tombstone_target)
+            except BaseException as exc:  # noqa: BLE001
+                outcome["exc"] = exc
+
+        worker = threading.Thread(target=run_recovery)
+        worker.start()
+        try:
+            assert entered_later_erase.wait(timeout=10)
+            # Account erase+isolate already failed; latch must
+            # already refuse traffic NOW.
+            assert tombstones.fail_closed_reason() is not None
+            r = client.get("/api/v1/auth/me",
+                           headers=_auth(reg["token"]))
+            assert r.status_code == 503, r.text
+            assert r.json()["code"] == "deletion_pending"
+            r = client.get("/api/v1/health")
+            assert r.status_code == 200, r.text
+        finally:
+            release_later_erase.set()
+            worker.join(timeout=10)
+        assert not worker.is_alive()
+        assert isinstance(outcome.get("exc"),
+                          tombstones.TombstoneIsolationFailed)
+    finally:
+        with database.connect() as conn:
+            conn.execute("DROP TRIGGER fail_user_delete5")
+            conn.execute("DROP TRIGGER fail_device_update5")
+    r = client.post("/api/v1/account-deletion", json={
+        "email": "immediate-latch@example.com",
+        "password": "password123", "confirm": "DELETE"})
+    assert r.status_code == 200, r.text
+    assert tombstones.fail_closed_reason() is None
+    _assert_account_gone(reg["device_id"],
+                         "immediate-latch@example.com", seeded)
