@@ -197,6 +197,14 @@ def _hard_delete_account(device_id: str, email: str) -> dict[str, int]:
             counts: dict[str, int] = {}
             counts.update(_delete_eligibility_records(
                 conn, device_id, letter_ids, memory_ids))
+            # Batch 3 review retry state (counts/codes only, keyed
+            # by letter id): erase with the letters it references.
+            if _table_exists(conn, "review_attempts") and letter_ids:
+                marks = ",".join("?" * len(letter_ids))
+                cur = conn.execute(
+                    f"DELETE FROM review_attempts WHERE letter_id IN ({marks})",
+                    letter_ids)
+                counts["review_attempts"] = cur.rowcount
             for table in _MEMORY_CHILD_TABLES:
                 if _table_exists(conn, table):
                     cur = conn.execute(

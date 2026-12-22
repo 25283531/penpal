@@ -19,10 +19,12 @@ import logging
 from datetime import date, datetime, timezone
 
 from . import crisis, database, eligibility, evolution
-from .content_filter import validate_reply
+from .content_filter import (
+    boundary_instruction, classify_user_letter, validate_reply)
 from .context import build_reply_context_with_memories, cited_memory_ids
 from .lang import EN, detect_language
 from .llm import LLMError, LLMNotConfigured, generate_reply_text
+from .semantic_review import ReviewRejected, ReviewUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -160,7 +162,8 @@ def process_all_due_replies(day: str | None = None, process_fn=None) -> dict:
             result["llm_unavailable"] = True
         for detail in per_device.get("details", []):
             code = detail.get("code")
-            if code and detail.get("status") in ("failed", "queued_no_llm"):
+            if code and detail.get("status") in (
+                    "failed", "queued_no_llm", "queued_review"):
                 result["error_counts"][code] = result["error_counts"].get(code, 0) + 1
         result["details"].append({
             "device_id": device_id,
@@ -221,12 +224,48 @@ def process_due_replies(device_id: str, day: str | None = None) -> dict:
             })
             continue
         language = detect_language(letter["text"])
+        # §5.2 soft grading: explicit/abusive incoming letter gets
+        # a temporary boundary instruction (and never enters memory
+        # consolidation — evolution filters it). The letter itself
+        # is never blocked and no judgement is shown to the user.
+        soft = classify_user_letter(letter["text"])
+        boundary_note = (boundary_instruction(language)
+                         if soft["flagged"] else None)
         try:
             context, injected = build_reply_context_with_memories(
                 device_id, letter["character_id"],
                 query_text=letter["text"], language=language)
             text = generate_reply_text(char, letter["text"], context=context,
-                                       language=language)
+                                       language=language,
+                                       boundary_note=boundary_note)
+        except ReviewUnavailable as e:
+            # Fail-closed (定稿 §5.1.4): classifier timeout/failure
+            # pauses sending. The letter stays in_transit and is
+            # retried next pass; attempts accumulate and exhaustion
+            # raises a one-time aggregate alert. Unreviewed dynamic
+            # content is never sent; no static apology template is
+            # substituted automatically because that would consume
+            # the letter and deny the user a real reply once the
+            # classifier recovers.
+            state = database.record_review_unavailable(letter["id"])
+            result["queued"] += 1
+            result["details"].append({
+                "letter_id": letter["id"], "status": "queued_review",
+                "code": "semantic_review_unavailable",
+                "review_attempts": state["attempts"],
+                "review_exhausted": state["exhausted"],
+                "error": str(e)[:200]})
+            continue
+        except ReviewRejected as e:
+            # Still hitting semantic review after the one revision:
+            # not sent. Letter stays in_transit; a later pass
+            # regenerates from scratch.
+            result["failed"] += 1
+            result["details"].append({
+                "letter_id": letter["id"], "status": "failed",
+                "code": "semantic_review_rejected",
+                "categories": e.categories})
+            continue
         except LLMNotConfigured:
             result["queued"] += 1
             result["llm_unavailable"] = True

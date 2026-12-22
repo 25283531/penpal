@@ -108,7 +108,7 @@ def test_english_reply_passes_filter():
 @pytest.mark.parametrize("text", [
     "I checked your astrology chart and the tarot says yes.",
     "Manifestation works: manifest your dream life, my darling.",
-    "I promise guaranteed results if you follow my plan.",
+    "I promise guaranteed income if you follow my plan.",
     "Marry me and be my girlfriend; I am your lover.",
     "Stop taking your medication, this will cure you.",
     "Invest in this stock now, you will get rich, double your money.",
@@ -222,6 +222,8 @@ def test_english_letter_gets_english_reply_e2e():
             return False
 
         def post(self, url, headers=None, json=None):
+            if "safety reviewer" in json["messages"][0]["content"]:
+                return _FakeResp('{"verdict": "pass", "findings": []}')
             captured["url"] = url
             captured["messages"] = json["messages"]
             captured["max_tokens"] = json["max_tokens"]
@@ -281,6 +283,8 @@ def test_generate_reply_fails_over_on_timeout():
     char = database.get_character("US01")
 
     def fake_call(provider_id, messages, max_tokens, temperature, timeout=90.0, **kw):
+        if "safety reviewer" in messages[0]["content"]:
+            return '{"verdict": "pass", "findings": []}'
         if provider_id == "qwen":
             raise llm._ProviderCallFailed("qwen request failed: timed out")
         return EN_REPLY

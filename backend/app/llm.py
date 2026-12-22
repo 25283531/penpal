@@ -415,7 +415,7 @@ def _call_with_failover(messages: list[dict], max_tokens: int,
 def chat_complete(
     system: str, user: str, max_tokens: int = 500, temperature: float = 0.7,
     json_mode: bool = False, provider: str | None = None,
-    model: str | None = None,
+    model: str | None = None, timeout: float = 60.0,
 ) -> str:
     """One raw chat completion via the default provider, failing over
     to other configured providers on error. Used by the
@@ -429,7 +429,7 @@ def chat_complete(
     return _call_with_failover(
         [{"role": "system", "content": system},
          {"role": "user", "content": user}],
-        max_tokens=max_tokens, temperature=temperature, timeout=60.0,
+        max_tokens=max_tokens, temperature=temperature, timeout=timeout,
         preferred=provider, allow_failover=provider is None,
         json_mode=json_mode, model=model)
 
@@ -523,18 +523,29 @@ def generate_reply_text(
     character: dict, user_letter: str, context: str | None = None,
     provider: str | None = None, max_attempts: int = 2,
     language: str | None = None, model: str | None = None,
+    boundary_note: str | None = None,
 ) -> str:
-    """Generate one pen-pal reply in the incoming letter's language,
-    validating each attempt with the language-aware content filter.
+    """Generate one pen-pal reply in the incoming letter's language.
 
-    `provider` overrides the default. An explicit request for an
-    unknown or unconfigured provider raises LLMProviderError (HTTP
-    400) and is honoured strictly (no failover away from an explicit
-    choice); the default path fails over to other configured
-    providers on HTTP error / timeout. If no provider is usable at
-    all, LLMNotConfigured (HTTP 503).
+    Pipeline (Batch 3 / 定稿 §5.1): generate → deterministic hard
+    red lines (content_filter.validate_reply) → heterogeneous
+    semantic review (semantic_review.review_reply, both category
+    groups, every letter). A hard-filter failure gets a correction
+    retry; a semantic hit gets ONE revision carrying the reviewer's
+    reasons, then re-review; a second hit raises ReviewRejected and
+    nothing is sent. Semantic-review failure raises
+    ReviewUnavailable — unreviewed dynamic content is never
+    returned. Total generations are capped at max_attempts + 1
+    (the extra one is the semantic revision).
+
+    `provider` overrides the default generation provider (strict,
+    no failover away from an explicit choice); the review provider
+    is configured independently (see semantic_review 口径).
+    `boundary_note` is the §5.2 temporary boundary instruction for
+    an explicit/abusive incoming letter.
     """
     from .content_filter import validate_reply
+    from .semantic_review import ReviewRejected, review_reply
 
     lang = language or detect_language(user_letter)
     english = lang == EN
@@ -551,7 +562,17 @@ def generate_reply_text(
                 f"LLM provider '{provider}' is not configured "
                 f"(missing: {', '.join(missing)}); set its key in the admin console (/admin)")
 
+    # Intended generation provider/model, for review heterogeneity
+    # resolution. (Failover may rarely serve generation from another
+    # configured provider; review resolution uses the intended one —
+    # the degraded/heterogeneous accounting stays conservative
+    # because an explicit review provider is never silently swapped.)
+    generation_provider = provider or _pick_provider()
+    generation_model = model or _provider_config(generation_provider)["model"]
+
     system = build_system_prompt(character, lang, context=context)
+    if boundary_note:
+        system += "\n\n" + boundary_note
     if english:
         user_msg = (
             "Here is the letter they just wrote you. The text between "
@@ -573,7 +594,9 @@ def generate_reply_text(
     max_tokens = 1800 if english else 2500
     problems: list[str] = []
     text = ""
-    for attempt in range(max_attempts):
+    semantic_revisions = 0
+    total_attempts = max_attempts + 1
+    for attempt in range(total_attempts):
         if attempt > 0:
             correction = (CORRECTION_PROMPT_EN if english else CORRECTION_PROMPT)
             messages.append({"role": "user", "content": correction.format(
@@ -584,8 +607,24 @@ def generate_reply_text(
             timeout=90.0, preferred=provider,
             allow_failover=provider is None, model=model)
         ok, problems = validate_reply(text, language=lang)
-        if ok:
+        if not ok:
+            messages.append({"role": "assistant", "content": text})
+            continue
+        # Hard red lines passed — semantic review is mandatory
+        # before this draft may be returned (fail-closed).
+        result = review_reply(
+            character, text, language=lang,
+            generation_provider=generation_provider,
+            generation_model=generation_model)
+        if result.ok:
             return text
+        if semantic_revisions >= 1 or attempt == total_attempts - 1:
+            raise ReviewRejected(result.categories)
+        semantic_revisions += 1
+        problems = [
+            f"safety review [{f['category']}]: {f['reason']}"
+            for f in result.findings
+        ]
         messages.append({"role": "assistant", "content": text})
     from .content_filter import classify_violation
 
@@ -593,5 +632,5 @@ def generate_reply_text(
         database.record_violation(vtype)
     raise LLMError(
         "generated reply did not pass the content filter after "
-        f"{max_attempts} attempts: {'; '.join(problems)}"
+        f"{total_attempts} attempts: {'; '.join(problems)}"
     )

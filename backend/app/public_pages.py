@@ -128,6 +128,19 @@ configured on our server. The providers our server can use are
 SiliconFlow (硅基流动), Alibaba Cloud Qwen / DashScope (阿里云千问),
 Tencent Hunyuan (腾讯混元) and Zhipu GLM (智谱). Your email address,
 password and date of birth are not sent to the LLM provider.</li>
+<li><strong>Safety review of AI replies.</strong> Before an AI reply
+is delivered, the reply draft and a summary of the character's
+fixed setting are sent to an LLM provider — one of the same four
+providers listed above, which may be a different provider or model
+than the one that generated the reply — for an automated safety
+review (identity/relationship boundaries, fabricated biography,
+professional-advice boundaries). Your letter, memories, email
+address and date of birth are not sent to the reviewing provider.
+Review results are kept only as aggregate counters; the draft and
+the review reasons are not stored for this purpose. If the review
+cannot be completed, the reply is paused and retried rather than
+sent unreviewed. Each provider processes this data under its own
+terms and retention policy.</li>
 <li><strong>Email delivery.</strong> Verification and account
 emails are sent through our SMTP email provider (currently
 Resend), which processes your email address and the message
@@ -215,7 +228,7 @@ reflected in the app's privacy summary.</p>
 订阅状态及安全日志（IP 与时间）。生成回信时，信件、相关记忆与
 昵称会发送给服务器配置的大模型服务商（硅基流动、阿里云千问、
 腾讯混元、智谱之一）；邮箱、密码、出生日期不会发给大模型服务商。
-验证码邮件经邮件服务商（目前为 Resend）发送。传输加密，信件与
+回信交付前，回信草稿与人物定稿摘要会发送给上述四家大模型服务商之一（可能与生成回信的服务商或模型不同）做自动安全审核（身份/关系边界、编造经历、专业建议边界）；你的来信、记忆、邮箱与出生日期不会发给审核服务商，审核结果只保留聚合计数、不存草稿与审核理由，审核无法完成时回信暂停重试、绝不未经审核发送。验证码邮件经邮件服务商（目前为 Resend）发送。传输加密，信件与
 记忆在服务端加密保存，管理员日常只能看汇总数字，解密查看须用
 密钥文件并强制记审计日志。我们不出售数据、不投放广告。结束关系
 30 天后 App 不再显示，数据加密留存至注销。注销可在 App 内
