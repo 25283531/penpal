@@ -869,26 +869,34 @@ def _fill_waste_and_continue(state: dict, store, erase,
     normal traffic until a replay confirms every committed
     record erased or isolated."""
     def _erase_all_committed(records_in: list[dict]) -> None:
+        # Per-record erase -> immediate isolate on failure, THEN
+        # continue to the next record. Never batch all erases
+        # first: a record whose erase just failed must not stay
+        # usable (token live / memory injectable) while later
+        # records are still being processed (dual-review P1
+        # race). One failure never skips later committed
+        # records either — every record is attempted.
         erase_failures: list[tuple[dict, Exception]] = []
+        isolation_failures: list[tuple[dict, Exception]] = []
         for record in records_in:
             try:
                 erase(record)
-            except Exception as exc:  # keep going: later
-                # committed records still need erase/isolation
-                erase_failures.append((record, exc))
-        if not erase_failures:
+            except Exception as exc:
+                if isolate is None:
+                    isolation_failures.append(
+                        (record,
+                         TombstoneError("no isolate callback")))
+                    continue
+                try:
+                    isolate(record)  # immediate, before next
+                except Exception as isolate_exc:
+                    isolation_failures.append(
+                        (record, isolate_exc))
+                else:
+                    erase_failures.append((record, exc))
+        if not erase_failures and not isolation_failures:
             _clear_fail_closed()
             return
-        isolation_failures: list[tuple[dict, Exception]] = []
-        for record, _exc in erase_failures:
-            if isolate is None:
-                isolation_failures.append(
-                    (record, TombstoneError("no isolate callback")))
-                continue
-            try:
-                isolate(record)
-            except Exception as exc:
-                isolation_failures.append((record, exc))
         if isolation_failures:
             detail = "; ".join(
                 f"seq={r.get('sequence_no')} "
