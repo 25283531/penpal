@@ -280,15 +280,17 @@ class BillingManager(
             .build()
         // PBL 8: the suspend queryProductDetails returns a
         // QueryProductDetailsResult — fetched products in
-        // productDetailsList (non-null now) and any that Play could
-        // not fetch in unfetchedProductList, instead of silently
-        // dropping them. Unfetched products (not created in Play
-        // Console yet, wrong account, ...) simply stay absent from
-        // _products, so their rows keep the price-unavailable
-        // placeholder and a disabled purchase button.
+        // productDetailsList (still nullable in the 8.0.0 ktx
+        // wrapper) and any that Play could not fetch in
+        // unfetchedProductList, instead of silently dropping them.
+        // Unfetched products (not created in Play Console yet, wrong
+        // account, ...) simply stay absent from _products, so their
+        // rows keep the price-unavailable placeholder and a disabled
+        // purchase button.
         val result = client.queryProductDetails(params)
         if (result.billingResult.responseCode == BillingClient.BillingResponseCode.OK) {
             _products.value = result.productDetailsList
+                .orEmpty()
                 .associateBy { it.productId }
         }
         // On failure _products stays as-is (empty first time): the page
