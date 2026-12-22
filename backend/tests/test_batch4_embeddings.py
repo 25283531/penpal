@@ -582,3 +582,39 @@ def test_traditional_chinese_sensitive_never_sent():
     assert not embeddings.embedding_eligible(
         {"fact_key": "other", "kind": "note",
          "text": "用戶母親確診高血壓"})
+
+
+def test_load_vectors_missing_own_record_fail_closed():
+    """P2: legacy memory with no own eligibility record but a
+    pending lineage source must not load its vector; missing
+    record alone is also fail-closed (upstream evaluate-on-read
+    creates the record before legitimate recall)."""
+    from app import eligibility
+    _configure("siliconflow")
+    device = _device()
+    m = _memory(device, "用户周末喜欢去郊外钓鱼")
+    letter = database.create_user_letter(
+        device, CHAR, "周末去钓鱼了", "2999-01-01", False)
+    eligibility.set_eligibility(letter["id"], "letter", "eligible")
+    eligibility.add_lineage_edge(m["id"], "memory",
+                                 letter["id"], "letter")
+    with patch.object(embeddings, "embed_texts",
+                      side_effect=_fake_embed):
+        embeddings.process_embedding_backfill(limit=500)
+    target = embeddings.resolve_embedding_target()
+    assert embeddings.load_vectors(device, CHAR, target)
+    # Simulate legacy row: drop own record, source goes pending
+    # via direct record write so cascade purge does not mask the
+    # load-time gate (vector row survives, as in the P2 report).
+    with database.connect() as conn:
+        conn.execute(
+            "DELETE FROM content_eligibility"
+            " WHERE source_id = ? AND source_type = 'memory'",
+            (str(m["id"]),))
+        conn.execute(
+            "UPDATE content_eligibility SET eligibility = 'pending'"
+            " WHERE source_id = ? AND source_type = 'letter'",
+            (str(letter["id"]),))
+        conn.commit()
+    assert _vector_rows(m["id"]) == 1
+    assert embeddings.load_vectors(device, CHAR, target) == {}
