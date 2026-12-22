@@ -434,7 +434,23 @@ def _validate_settings(values: dict) -> dict[str, str]:
                 continue
             cleaned[key] = val.strip()
             continue
-        if key == "llm.default_provider":
+        if key == "review.provider":
+            val = str(raw).strip() if raw is not None else ""
+            if val and val not in PROVIDER_NAMES:
+                raise ApiError(400, "unknown_llm_provider",
+                               f"unknown review provider: {val}")
+            cleaned[key] = val
+        elif key == "review.timeout_seconds":
+            try:
+                n = int(raw)
+            except (TypeError, ValueError):
+                raise ApiError(400, "invalid_review_timeout",
+                               "review timeout must be an integer")
+            if not 2 <= n <= 30:
+                raise ApiError(400, "invalid_review_timeout",
+                               "review timeout must be 2-30 seconds")
+            cleaned[key] = str(n)
+        elif key == "llm.default_provider":
             val = str(raw).strip()
             if val not in PROVIDER_NAMES:
                 raise ApiError(400, "unknown_llm_provider", f"unknown LLM provider: {val}")

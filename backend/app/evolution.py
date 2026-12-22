@@ -32,7 +32,7 @@ from datetime import date, datetime, timedelta, timezone
 
 from . import consolidation_schema, crisis, database, eligibility
 from .consolidation_schema import ConsolidationSchemaError
-from .content_filter import contains_banned
+from .content_filter import classify_user_letter, contains_banned
 from .lang import EN, detect_language
 from .llm import LLMError, LLMNotConfigured, chat_complete
 
@@ -499,6 +499,13 @@ def _banned(text: str) -> bool:
         return True
     lowered = text.lower()
     return any(m in lowered for m in _POLLUTION_MARKERS)
+
+
+def _soft_flagged_user_letter(letter: dict) -> bool:
+    """§5.2: explicit/abusive USER letters never enter memory
+    consolidation (AI replies are not soft-graded)."""
+    return (letter.get("direction") == "user"
+            and classify_user_letter(letter.get("text") or "")["flagged"])
 
 
 def _persona_summary_writer(device_id: str, character_id: str,
@@ -1578,7 +1585,9 @@ def process_consolidation_pending(
             source_ids = list(dict.fromkeys(
                 int(i) for i in (row["source_letter_ids"] or [])))
             letters = [by_id[i] for i in source_ids if i in by_id]
-            eligible = eligibility.filter_eligible_letters(letters)
+            eligible = [lt for lt in
+                        eligibility.filter_eligible_letters(letters)
+                        if not _soft_flagged_user_letter(lt)]
             if not eligible:
                 _bump_consolidation_pending(
                     row, "pending reprocessing: source letters no"
@@ -1674,7 +1683,9 @@ def run_consolidation(device_id: str, character_id: str, force: bool = False) ->
                 [full_by_id.get(lt["id"], lt) for lt in events["letters"]])
         }
         events["letters"] = [lt for lt in events["letters"]
-                             if lt["id"] in eligible_ids]
+                             if lt["id"] in eligible_ids
+                             and not _soft_flagged_user_letter(
+                                 full_by_id.get(lt["id"], lt))]
         source_letter_ids = [lt["id"] for lt in events["letters"]]
         deduped = _dedupe_memories(device_id, character_id)
         fade = apply_fading(device_id, character_id)

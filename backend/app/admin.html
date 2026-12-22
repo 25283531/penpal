@@ -288,6 +288,23 @@
         </select>
         <br><button class="btn" data-save="llm">保存 LLM 配置</button>
 
+        <h3>语义审核（每封回信必审）</h3>
+        <p class="muted">生成回信落库前过异构轻量意图分类器（身份/关系 + 编造/专业边界两组）。审核供应商留空=自动：优先选与回信不同的已配置供应商；只有一家可用时同源审核并在聚合计数中记「语义审核同源降级」，建议再配置一家供应商实现真异构。指定供应商未配置时暂停发送（不静默回退）；分类器故障同样暂停、排队重试，未经审核的动态回信绝不发送。关闭审核将暂停全部动态回信（不放行未审核内容），每封会计入「语义审核已关闭」；危机静态模板不受影响。</p>
+        <label class="check"><input type="checkbox" id="set-review.enabled">开启语义审核（默认开；关闭将暂停动态回信）</label>
+        <label>审核供应商（留空=自动异构）</label>
+        <select id="set-review.provider">
+          <option value="">自动（优先异构）</option>
+          <option value="qwen">千问</option>
+          <option value="hunyuan">腾讯混元</option>
+          <option value="siliconflow">硅基流动</option>
+          <option value="zhipu">智谱 GLM</option>
+        </select>
+        <label>审核模型（留空=该供应商默认模型；同源降级时可填不同小模型）</label>
+        <input type="text" id="set-review.model" placeholder="如 glm-4-flash / Qwen/Qwen3-8B">
+        <label>审核超时（秒，2–30）</label>
+        <input type="number" id="set-review.timeout_seconds" min="2" max="30">
+        <br><button class="btn" data-save="review">保存语义审核配置</button>
+
         <h3><span class="no">二</span>商店收费配置状态</h3>
         <p class="muted">只显示环境变量 / 配置项是否已配置，绝不回显密钥值。未配置的商店无法校验收据，订阅不会生效。</p>
         <div id="store-config"><p class="muted">加载中…</p></div>
@@ -531,6 +548,10 @@ async function loadSettings() {
     setVal(`set-${key}`, key); setVal(`set-${model}`, model); setVal(`set-llm.${id}.enabled`, `llm.${id}.enabled`, true);
   });
   setVal("set-llm.default_provider", "llm.default_provider");
+  setVal("set-review.enabled", "review.enabled", true);
+  setVal("set-review.provider", "review.provider");
+  setVal("set-review.model", "review.model");
+  setVal("set-review.timeout_seconds", "review.timeout_seconds");
   setVal("set-smtp.host", "smtp.host");
   setVal("set-smtp.port", "smtp.port");
   setVal("set-smtp.ssl", "smtp.ssl", true);
@@ -689,6 +710,8 @@ document.querySelectorAll("[data-save]").forEach(btn => btn.addEventListener("cl
       });
       keys.push(["set-llm.default_provider", "llm.default_provider"]);
       await saveSettings(keys);
+    } else if (tab === "review") {
+      await saveSettings([["set-review.enabled", "review.enabled", true], ["set-review.provider", "review.provider"], ["set-review.model", "review.model"], ["set-review.timeout_seconds", "review.timeout_seconds"]]);
     } else if (tab === "smtp") {
       await saveSettings([["set-smtp.host", "smtp.host"], ["set-smtp.port", "smtp.port"], ["set-smtp.ssl", "smtp.ssl", true], ["set-smtp.user", "smtp.user"], ["set-smtp.from", "smtp.from"], ["set-smtp.password", "smtp.password"]]);
     } else if (tab === "memory") {

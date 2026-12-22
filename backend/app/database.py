@@ -504,6 +504,22 @@ CREATE TABLE IF NOT EXISTS violation_stats (
     count INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (date, type)
 );
+-- Batch 3 (定稿 §5.1): semantic-review retry state per user letter.
+-- Counts/codes only, never letter or draft text. A letter whose
+-- reply cannot be semantically reviewed stays in_transit (queued);
+-- attempts accumulate across scheduler passes, exhaustion alerts
+-- once (aggregate counter), and the row is cleared in the same
+-- transaction that claims the letter for its reviewed reply — the
+-- claim itself (status='in_transit' conditional update) is the
+-- anti-duplicate-send state machine.
+CREATE TABLE IF NOT EXISTS review_attempts (
+    letter_id INTEGER PRIMARY KEY,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    alerted INTEGER NOT NULL DEFAULT 0,
+    last_error_code TEXT,
+    next_retry_at TEXT,
+    updated_at TEXT NOT NULL
+);
 -- M1: email accounts (one device_id bound per user, created at registration)
 CREATE TABLE IF NOT EXISTS users (
     email TEXT PRIMARY KEY,
@@ -679,6 +695,14 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "memory.evolution_enabled": "1",
     "memory.reflection_enabled": "1",
     "memory.consolidation_interval_days": "1",
+    # Batch 3 semantic review (app/semantic_review.py): independent
+    # provider/model config. Empty provider = auto (prefer a
+    # configured provider different from generation; same-provider
+    # degraded mode is counted, never silent). Default ON.
+    "review.enabled": "1",
+    "review.provider": "",
+    "review.model": "",
+    "review.timeout_seconds": "10",
     "admin.password_hash": "",
 }
 
@@ -798,6 +822,9 @@ def _migrate_columns() -> None:
         ],
         "consolidation_pending": [
             ("validated_result_enc", "TEXT"),
+        ],
+        "review_attempts": [
+            ("next_retry_at", "TEXT"),
         ],
         "subscriptions": [
             ("last_notification_uuid", "TEXT"),
@@ -2812,6 +2839,10 @@ def claim_and_create_reply(
         )
         if cur.rowcount == 0:
             return None
+        # Reviewed reply claimed: clear any semantic-review retry
+        # state for this letter in the same transaction.
+        conn.execute(
+            "DELETE FROM review_attempts WHERE letter_id = ?", (letter_id,))
         if violation_type:
             _record_violation(conn, violation_type)
         reply_id = _insert_reply_letter(
@@ -4781,6 +4812,15 @@ def _erase_letter_and_reevaluate(letter_id: int) -> dict:
             conn.execute(
                 "UPDATE memory_usage SET letter_id = NULL"
                 " WHERE letter_id = ?", (letter_id,))
+            # Single-letter deletion also clears semantic-review
+            # retry state (same transaction; table may be absent
+            # on a pre-Batch-3 DB that never ran init_db schema).
+            if conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table'"
+                    " AND name='review_attempts'").fetchone():
+                conn.execute(
+                    "DELETE FROM review_attempts WHERE letter_id = ?",
+                    (letter_id,))
             conn.execute("DELETE FROM letters WHERE id = ?",
                          (letter_id,))
             result["letter_deleted"] = True
@@ -5406,6 +5446,98 @@ def _record_violation(conn, vtype: str, day: str | None = None) -> None:
 def record_violation(vtype: str, day: str | None = None) -> None:
     with connect() as conn:
         _record_violation(conn, vtype, day)
+
+
+# Semantic-review retry exhaustion: scheduler passes run every
+# ~5 minutes, so 12 attempts ≈ 1 hour of classifier outage before
+# the one-time aggregate alert. The letter keeps retrying after
+# the alert (provider recovery self-heals); it is never sent
+# unreviewed and never silently dropped.
+REVIEW_MAX_ATTEMPTS = 12
+
+
+# ReviewRejected backoff: a draft that still hits after revision
+# would otherwise regenerate (2 generations + 2 reviews) every
+# scheduler pass forever. Delay doubles from 5 minutes, capped at
+# 6 hours; the letter is never dropped and never sent unreviewed.
+REVIEW_REJECTED_BASE_MINUTES = 5
+REVIEW_REJECTED_MAX_MINUTES = 360
+
+
+def _record_review_failure(letter_id: int, error_code: str,
+                           max_attempts: int,
+                           backoff: bool) -> dict:
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat()
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO review_attempts"
+            " (letter_id, attempts, alerted, last_error_code,"
+            "  next_retry_at, updated_at)"
+            " VALUES (?, 1, 0, ?, NULL, ?)"
+            " ON CONFLICT(letter_id) DO UPDATE SET"
+            " attempts = attempts + 1,"
+            " last_error_code = excluded.last_error_code,"
+            " updated_at = excluded.updated_at",
+            (letter_id, error_code, now),
+        )
+        row = conn.execute(
+            "SELECT attempts, alerted FROM review_attempts WHERE letter_id = ?",
+            (letter_id,)).fetchone()
+        attempts, alerted = int(row["attempts"]), int(row["alerted"])
+        next_retry_at = None
+        if backoff:
+            delay = min(
+                REVIEW_REJECTED_BASE_MINUTES * (2 ** (attempts - 1)),
+                REVIEW_REJECTED_MAX_MINUTES)
+            next_retry_at = (now_dt + timedelta(minutes=delay)).isoformat()
+        conn.execute(
+            "UPDATE review_attempts SET next_retry_at = ?"
+            " WHERE letter_id = ?",
+            (next_retry_at, letter_id))
+        alerted_now = False
+        if attempts >= max_attempts and not alerted:
+            conn.execute(
+                "UPDATE review_attempts SET alerted = 1 WHERE letter_id = ?",
+                (letter_id,))
+            _record_violation(conn, "语义审核重试耗尽告警")
+            alerted_now = True
+    return {"attempts": attempts,
+            "exhausted": attempts >= max_attempts,
+            "alerted_now": alerted_now,
+            "next_retry_at": next_retry_at}
+
+
+def record_review_unavailable(letter_id: int,
+                              error_code: str = "semantic_review_unavailable",
+                              max_attempts: int = REVIEW_MAX_ATTEMPTS) -> dict:
+    """One more unavailable semantic-review attempt for a queued
+    letter. No backoff: provider recovery should self-heal on the
+    next scheduler pass. Returns attempts/exhausted/alerted_now/
+    next_retry_at (None)."""
+    return _record_review_failure(letter_id, error_code, max_attempts,
+                                  backoff=False)
+
+
+def record_review_rejected(letter_id: int,
+                           max_attempts: int = REVIEW_MAX_ATTEMPTS) -> dict:
+    """One ReviewRejected (still hitting after revision): counts
+    toward the same exhaustion alert and sets an exponential
+    next_retry_at backoff so regeneration is not repeated every
+    scheduler pass."""
+    return _record_review_failure(
+        letter_id, "semantic_review_rejected", max_attempts,
+        backoff=True)
+
+
+def review_attempt_state(letter_id: int) -> dict | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT letter_id, attempts, alerted, last_error_code,"
+            " next_retry_at, updated_at"
+            " FROM review_attempts WHERE letter_id = ?",
+            (letter_id,)).fetchone()
+    return dict(row) if row else None
 
 
 def violation_summary(days: int = 30) -> list[dict]:

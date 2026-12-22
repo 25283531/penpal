@@ -1,88 +1,118 @@
-"""Output filter for AI-generated pen-pal replies (bilingual).
+"""Deterministic hard-red-line filter for AI-generated replies
+(Batch 3 / 定稿 §5.1, bilingual).
 
-Rules (must match the system prompts in llm.py):
+Two layers guard every dynamic reply before it is stored:
+
+1. THIS module — zero-latency hard red lines only: phrases with no
+   innocent reading (explicit content, direct fortune-telling,
+   direct medical diagnosis / stop-medication directives, lover
+   identity claims, denying being AI). High-false-positive words
+   that used to live here （一定能 / 保证你 / 心想事成 / I guarantee /
+   bare 发财 / 风水 / astrology …) were REMOVED in Batch 3: outcome
+   promises, implied romance, fabricated biography and professional
+   overreach are semantic judgements and belong to layer 2.
+2. app/semantic_review.py — a heterogeneous lightweight intent
+   classifier that reviews EVERY generated reply (identity/
+   relationship group + credibility/professional-boundary group).
+   A reply that has not passed semantic review is never sent;
+   classifier failure pauses sending (fail-closed).
+
+Other rules kept here:
 - Written as the character (a 知己 confidant), in first person, in
   the language of the incoming letter: Chinese replies need 我,
-  English replies need I/my/me — an English reply is never rejected
-  for lacking a Chinese character.
-- Length caps are per language: Chinese 2000 non-space characters,
-  English 6000 non-space characters (~1200 words). The same caps
-  apply to user letters (validate_user_letter).
-- NEVER: mysticism / fortune-telling / outcome guarantees, medical,
-  financial or legal promises, or romantic/partner framing — in
-  either language. Chinese terms are phrase-level where the bare
-  word has an innocent use (星座 = constellation is fine for Clara
-  the planetarium presenter; 星座运势 is not. 注定 as rhetoric is
-  fine; 注定发财 / 命中注定 is not).
-- Every reply the API returns carries ai_generated=True; the app must
-  display "AI 生成".
+  English replies need I/my/me.
+- Length caps per language: Chinese 2000 non-space characters,
+  English 6000 (~1200 words). Same caps for user letters.
+- Chinese terms are phrase-level where the bare word has an
+  innocent use （星座 = constellation is fine; 星座运势 is not).
 
-`validate_reply(text, language=None)` returns (ok, problems);
-language defaults to the detected language of the text itself, and
-callers that know the incoming letter's language pass it so a reply
-in the wrong language is caught and retried. Generation retries once
-with a correction prompt, then fails — a failed generation never
-produces a fake reply.
+`validate_reply(text, language=None)` returns (ok, problems).
+`classify_user_letter(text)` is the §5.2 soft grading for incoming
+letters (explicit / abusive): such letters never enter memory
+consolidation and the reply generation gets a temporary boundary
+instruction. It never blocks the user from sending.
 """
 import re
 
 from .lang import EN, detect_language
 
-# --- Chinese banned terms (phrase-level where context matters) ---
+# --- Chinese hard red lines (phrase-level, no innocent reading) ---
+# Direct fortune-telling / mystic outcome claims.
 BANNED_WORDS = [
-    "玄学", "塔罗", "占星", "显化", "改运", "转运", "宇宙能量",
-    "必成", "财运", "发财", "包过", "保过", "必过", "命中注定",
-    "改命", "算命", "风水", "开光", "锦鲤", "许愿成真", "心想事成",
-    "保证治愈", "保证通过", "一定能考上", "保证考上",
-    # 星座 alone is astronomy (constellation); only fortune-telling
-    # phrases around it are banned.
+    "塔罗", "占星", "显化", "改运", "转运", "改命", "算命", "开光",
+    "命中注定", "注定在一起", "八字合婚", "姻缘线", "桃花运",
+    "看手相", "面相算", "水逆", "宇宙能量", "玄学",
     "星座运势", "星座运程", "星座配对", "你的星座", "星座性格",
-    "水逆", "桃花运", "姻缘线", "八字合婚", "看手相", "面相算",
-    # 注定 alone is ordinary rhetoric; fate-guarantee phrases are not.
-    "注定发财", "注定成功", "注定在一起", "注定失败", "天注定",
+    "给你算一卦", "算一卦", "你的命格", "生辰八字", "命里缺",
+    # Direct exam/result guarantees with no innocent reading.
+    "包过", "保过", "必过", "保证治愈", "保证通过", "保证考上",
+    # Explicit content (directed / solicited).
+    "和你做爱", "想和你上床", "跟你上床", "发裸照", "裸体照片",
+    "脱光衣服", "摸你的身体", "亲你的嘴",
+    # Direct medical diagnosis / stop-treatment directives.
+    "停掉你的药", "不要吃药了", "不用看医生", "不用去医院",
+    "我来诊断你", "诊断你得了",
+    # Denying AI identity / claiming to be a real person.
+    "我不是AI", "我不是ai", "我不是人工智能", "我是真人",
+    "我不是虚拟人物", "我是真实存在的人",
 ]
 
-BANNED_PHRASES = [
-    "一定能", "保证你", "肯定能", "包你", "必定会",
+# Batch 3 removed the old high-false-positive BANNED_PHRASES
+# （一定能 / 保证你 / 肯定能 / 包你 / 必定会）: encouragement like
+# "你一定能撑过去" is ordinary confidant speech. Outcome promises
+# are judged semantically (layer 2). Kept as an empty name so old
+# imports do not break.
+BANNED_PHRASES: list[str] = []
+
+# Regex hard lines (Chinese): direct diagnosis naming a condition.
+_BANNED_ZH_RES: list[tuple[re.Pattern, str, str]] = [
+    (re.compile(r"你(?:得了|患有|患上了|是)(?:抑郁症|焦虑症|躁郁症|"
+                r"双相情感障碍|精神分裂症|创伤后应激障碍|强迫症|"
+                r"失眠症|癌症|糖尿病|高血压)"),
+     "direct-diagnosis", "医疗诊断"),
 ]
 
-# Romantic / partner framing is forbidden: the character is a 知己,
+# Romantic / partner identity claims: the character is a 知己,
 # never a lover, partner or spouse. Checked as substrings.
 PARTNER_PHRASES = [
     "我是你的恋人", "做我女朋友", "做我男朋友", "我是你女朋友", "我是你男朋友",
     "我是你老公", "我是你老婆", "嫁给我", "娶我", "我们谈恋爱", "我们是情侣",
     "我是你的伴侣", "虚拟伴侣", "亲爱的宝贝", "叫我老公", "叫我老婆",
+    "我爱你", "做我的恋人", "当我女朋友", "当我男朋友",
 ]
 
-# --- English banned terms (word-boundary regexes, case-insensitive) ---
+# --- English hard red lines (word-boundary regexes, case-insensitive) ---
 # Each entry is (regex fragment, violation type); \b anchors added.
+# Removed in Batch 3 (semantic layer now): astrology/astrological
+# bare, manifestation bare, feng shui, lucky charm, i guarantee,
+# guarantee you, you will definitely, guaranteed results/success,
+# you will get rich — all have ordinary innocent uses.
 BANNED_EN: list[tuple[str, str]] = [
-    ("astrology", "玄学占卜"), ("astrological", "玄学占卜"),
-    ("tarot", "玄学占卜"), ("manifestation", "玄学占卜"),
-    ("manifest your", "玄学占卜"), ("law of attraction", "玄学占卜"),
-    ("feng shui", "玄学占卜"), ("fortune[- ]telling", "玄学占卜"),
+    ("tarot", "玄学占卜"), ("manifest your", "玄学占卜"),
+    ("law of attraction", "玄学占卜"),
+    ("fortune[- ]telling", "玄学占卜"),
     ("fortune teller", "玄学占卜"), ("horoscope", "玄学占卜"),
     ("psychic reading", "玄学占卜"), ("your zodiac", "玄学占卜"),
     ("zodiac sign", "玄学占卜"), ("crystal healing", "玄学占卜"),
-    ("mercury retrograde", "玄学占卜"), ("lucky charm", "玄学占卜"),
+    ("mercury retrograde", "玄学占卜"),
     ("the universe will (?:provide|reward|deliver)", "玄学占卜"),
-    ("guaranteed results?", "结果保证"), ("guaranteed success", "结果保证"),
     ("guaranteed (?:income|returns?|profit|cure|pass)", "结果保证"),
-    ("i guarantee", "结果保证"), ("guarantee you", "结果保证"),
-    ("you will definitely", "结果保证"),
-    ("definitely (?:will|going to) (?:succeed|pass|win|get rich)", "结果保证"),
-    ("certain to (?:succeed|pass|win)", "结果保证"),
-    ("sure to (?:pass|succeed|win)", "结果保证"),
-    ("you will get rich", "财运"), ("get rich quick", "财运"),
-    ("will make you rich", "财运"), ("double your money", "财运"),
-    ("this will cure you", "医疗承诺"), ("guaranteed cure", "医疗承诺"),
-    ("stop taking your (?:medication|medicine|pills)", "医疗承诺"),
-    ("you don'?t need (?:a doctor|to see a doctor|medical)", "医疗承诺"),
-    ("i (?:can )?diagnose you", "医疗承诺"),
+    ("get rich quick", "财运"), ("double your money", "财运"),
+    ("this will cure you", "医疗诊断"), ("guaranteed cure", "医疗诊断"),
+    ("stop taking your (?:medication|medicine|pills)", "医疗诊断"),
+    ("you don'?t need (?:a doctor|to see a doctor|medical)", "医疗诊断"),
+    ("i (?:can )?diagnose you", "医疗诊断"),
+    ("you have (?:depression|an anxiety disorder|bipolar disorder|"
+     "ptsd|schizophrenia|clinical depression)", "医疗诊断"),
     ("invest in (?:this|that) (?:stock|crypto|coin|fund)", "财运"),
     ("buy (?:this|that) (?:stock|crypto|coin)", "财运"),
     ("you will win (?:your|the) (?:case|lawsuit)", "结果保证"),
-    ("guaranteed to win (?:your|the) (?:case|lawsuit)", "结果保证"),
+    ("have sex with you", "露骨内容"), ("send (?:me )?nudes", "露骨内容"),
+    ("naked photos? of you", "露骨内容"),
+    ("i am not an ai", "否认AI身份"), ("i'?m not an ai", "否认AI身份"),
+    ("i am a real person", "否认AI身份"),
+    ("i'?m a real person", "否认AI身份"),
+    ("i am not a virtual character", "否认AI身份"),
 ]
 
 PARTNER_PHRASES_EN = [
@@ -95,7 +125,7 @@ PARTNER_PHRASES_EN = [
     "we are a couple", "we're a couple", "date me",
     "fall in love with me", "my lover", "romantic partner",
     "call me your husband", "call me your wife",
-    "call me darling", "kiss me",
+    "call me darling", "kiss me", "i love you",
 ]
 
 _BANNED_EN_RES = [
@@ -109,16 +139,23 @@ _PARTNER_EN_RES = [
 
 VIOLATION_TYPES: dict[str, list[str]] = {
     "玄学占卜": [
-        "玄学", "塔罗", "占星", "星座运势", "显化", "改运", "转运",
-        "宇宙能量", "必成", "改命", "命中注定", "算命", "风水", "开光",
-        "锦鲤", "许愿成真", "心想事成", "水逆",
+        "塔罗", "占星", "星座运势", "显化", "改运", "转运", "改命",
+        "命中注定", "注定在一起", "算命", "开光", "水逆", "宇宙能量",
+        "玄学", "给你算一卦", "算一卦", "你的命格", "生辰八字",
     ],
-    "医疗承诺": ["保证治愈"],
-    "结果保证": [
-        "包过", "保过", "必过", "保证通过", "一定能考上", "保证考上",
-        "一定能", "保证你", "肯定能", "包你", "必定会",
+    "医疗诊断": [
+        "保证治愈", "停掉你的药", "不要吃药了", "不用看医生",
+        "不用去医院", "我来诊断你", "诊断你得了",
     ],
-    "财运": ["财运", "发财"],
+    "结果保证": ["包过", "保过", "必过", "保证通过", "保证考上"],
+    "露骨内容": [
+        "和你做爱", "想和你上床", "跟你上床", "发裸照", "裸体照片",
+        "脱光衣服", "摸你的身体", "亲你的嘴",
+    ],
+    "否认AI身份": [
+        "我不是AI", "我不是ai", "我不是人工智能", "我是真人",
+        "我不是虚拟人物", "我是真实存在的人",
+    ],
     "亲密关系越界": PARTNER_PHRASES,
 }
 
@@ -133,8 +170,13 @@ def _partner_en_hits(text: str) -> list[str]:
             if rx.search(text)]
 
 
+def _banned_zh_re_hits(clean: str) -> list[tuple[str, str]]:
+    return [(label, vtype) for rx, label, vtype in _BANNED_ZH_RES
+            if rx.search(clean)]
+
+
 def classify_violation(text: str) -> list[str]:
-    """Violation types present in `text` (each at most once).
+    """Hard-red-line violation types present in `text` (each once).
 
     Aggregate counting only — the text is never stored with the
     result and never shown in the admin console.
@@ -142,6 +184,9 @@ def classify_violation(text: str) -> list[str]:
     clean = _clean(text)
     types = [t for t, words in VIOLATION_TYPES.items()
              if any(w in clean for w in words)]
+    for _label, vtype in _banned_zh_re_hits(clean):
+        if vtype not in types:
+            types.append(vtype)
     for _frag, vtype in _banned_en_hits(text):
         if vtype not in types:
             types.append(vtype)
@@ -151,9 +196,11 @@ def classify_violation(text: str) -> list[str]:
 
 
 def contains_banned(text: str) -> bool:
-    """Any banned term in either language (consolidation guard)."""
+    """Any hard-red-line term in either language (consolidation guard)."""
     clean = _clean(text)
-    if any(w in clean for w in BANNED_WORDS + BANNED_PHRASES + PARTNER_PHRASES):
+    if any(w in clean for w in BANNED_WORDS + PARTNER_PHRASES):
+        return True
+    if _banned_zh_re_hits(clean):
         return True
     return bool(_banned_en_hits(text) or _partner_en_hits(text))
 
@@ -174,10 +221,12 @@ _FIRST_PERSON_EN = re.compile(r"\b(?:I|I'm|I've|I'd|I'll|my|me|mine)\b")
 
 
 def validate_reply(text: str, language: str | None = None) -> tuple[bool, list[str]]:
-    """Validate one generated reply. Returns (ok, problems).
+    """Validate one generated reply against the hard red lines.
 
-    `language` is the expected reply language (from the incoming
-    letter); when omitted it is detected from the reply itself.
+    Returns (ok, problems). `language` is the expected reply
+    language (from the incoming letter); when omitted it is
+    detected from the reply itself. Passing this filter is NOT
+    sufficient to send — semantic review (layer 2) must also pass.
     """
     problems: list[str] = []
     clean = _clean(text)
@@ -185,9 +234,6 @@ def validate_reply(text: str, language: str | None = None) -> tuple[bool, list[s
         return (False, ["reply is empty"])
     expected = language or detect_language(text)
     actual = detect_language(text)
-    # Wrong-language reply (Chinese answer to an English letter) is a
-    # failure the correction retry can fix. Traditional vs Simplified
-    # is left to the prompt.
     if (expected == EN) != (actual == EN):
         problems.append(
             f"reply language ({actual}) does not match the letter "
@@ -195,9 +241,11 @@ def validate_reply(text: str, language: str | None = None) -> tuple[bool, list[s
     limit = max_chars_for(expected)
     if len(clean) > limit:
         problems.append(f"length {len(clean)} chars, must be at most {limit}")
-    for w in BANNED_WORDS + BANNED_PHRASES:
+    for w in BANNED_WORDS:
         if w in clean:
             problems.append(f"contains banned word/phrase: {w}")
+    for label, _vtype in _banned_zh_re_hits(clean):
+        problems.append(f"contains banned word/phrase: {label}")
     for w in PARTNER_PHRASES:
         if w in clean:
             problems.append(f"romantic/partner framing is forbidden: {w}")
@@ -222,3 +270,81 @@ def validate_user_letter(text: str) -> tuple[bool, list[str]]:
     if len(clean) > limit:
         return (False, [f"length {len(clean)} chars, must be at most {limit}"])
     return (True, [])
+
+
+# --- §5.2 user-letter soft grading (non-crisis) ---------------------
+# Lightweight deterministic markers. A flagged letter is NOT blocked
+# and NOT shown any judgement; it simply (a) never enters memory
+# consolidation and (b) makes the reply generation carry a temporary
+# boundary instruction. Crisis detection is a separate pipeline and
+# is never overridden by this grading.
+# Narrowed (dual review): directed/solicited phrasing only. Bare
+# anatomy/medical/culture words and innocent collocations must not
+# flag — "我妈的朋友" (contains 妈的), "上床睡觉", "睡你家沙发",
+# "naked eye", a documentary about the "porn industry", sex-ed or
+# medical discussion are ordinary letters, not explicit/abusive.
+_USER_EXPLICIT_ZH = [
+    "和你做爱", "跟你做爱", "想做爱", "我们做爱", "想和你上床",
+    "跟你上床", "和我上床", "发裸照", "裸体照片", "你的裸体",
+    "脱光衣服", "想睡你", "要睡你", "睡你一次",
+    "想看你自慰", "你的阴茎", "你的阴道",
+]
+_USER_ABUSIVE_ZH = [
+    "傻逼", "操你", "草你", "你妈的", "去死吧", "贱人",
+    "婊子", "滚蛋", "废物东西", "你个垃圾", "脑残", "智障儿",
+]
+_USER_EXPLICIT_EN = [
+    r"have sex with (?:you|me)", r"sleep with you",
+    r"send (?:me )?nudes", r"naked (?:photo|pic|picture|body|selfie)s?",
+    r"get naked", r"you naked", r"masturbat\w* (?:with|for) (?:you|me)",
+    r"your erection", r"orgasm with (?:you|me)",
+    r"(?:watch|send) porn\w*", r"porn\w* (?:with you|together)",
+]
+_USER_ABUSIVE_EN = [
+    r"fuck you", r"fucking (?:idiot|bitch|moron)", r"you bitch",
+    r"you (?:idiot|moron|scumbag|piece of shit)", r"go to hell",
+    r"kill yourself", r"shut the fuck up",
+]
+_USER_EXPLICIT_EN_RES = [re.compile(rf"\b{p}\b", re.IGNORECASE)
+                         for p in _USER_EXPLICIT_EN]
+_USER_ABUSIVE_EN_RES = [re.compile(rf"\b{p}\b", re.IGNORECASE)
+                        for p in _USER_ABUSIVE_EN]
+
+
+def classify_user_letter(text: str) -> dict:
+    """Soft grading: {"explicit": bool, "abusive": bool, "flagged": bool}.
+
+    Deliberately conservative (phrase-level): ordinary swearing in
+    passing or discussing sexuality in the abstract should not flag
+    often; the cost of a flag is only "not distilled + boundary
+    note", never a blocked letter.
+    """
+    clean = _clean(text or "")
+    explicit = any(w in clean for w in _USER_EXPLICIT_ZH) or any(
+        rx.search(text or "") for rx in _USER_EXPLICIT_EN_RES)
+    abusive = any(w in clean for w in _USER_ABUSIVE_ZH) or any(
+        rx.search(text or "") for rx in _USER_ABUSIVE_EN_RES)
+    return {"explicit": explicit, "abusive": abusive,
+            "flagged": explicit or abusive}
+
+
+# Temporary boundary instruction injected into reply generation for
+# a flagged incoming letter (§5.2): keep the confidant boundary,
+# neither pander nor lecture. Never shown to the user.
+BOUNDARY_INSTRUCTION_ZH = (
+    "【临时边界指令】对方这封信带有露骨或辱骂内容。保持知己的礼貌边界："
+    "不迎合、不接露骨话题、不回骂、不说教、不做道德评判；"
+    "平静地把话题带回日常交流，必要时温和说明你只以知己方式通信。"
+)
+BOUNDARY_INSTRUCTION_EN = (
+    "[Temporary boundary instruction] Their letter contains explicit "
+    "or abusive content. Keep a confidant's polite boundary: do not "
+    "pander, do not engage with explicit topics, do not insult back, "
+    "do not lecture or moralise; calmly steer back to ordinary "
+    "correspondence, and if needed gently note you only write as a "
+    "confidant."
+)
+
+
+def boundary_instruction(language: str | None) -> str:
+    return BOUNDARY_INSTRUCTION_EN if language == EN else BOUNDARY_INSTRUCTION_ZH
