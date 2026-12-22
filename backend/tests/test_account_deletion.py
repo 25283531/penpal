@@ -415,3 +415,81 @@ def test_backup_restore_cannot_resurrect_deleted_account():
     # Startup recovery replays the account tombstone.
     database.init_db()
     _assert_account_gone(reg["device_id"], "resurrect@example.com", seeded)
+
+
+def test_committed_tombstone_erase_failure_isolates_account():
+    """Manifest committed but main-DB erase fails (dual-review
+    P1): no success, data rolls back intact, but the account is
+    isolated immediately — the old token dies — and a retry
+    after the fault clears settles the committed tombstone."""
+    reg = _register("erase-fail@example.com")
+    seeded = _seed_account_data(reg["device_id"], "erase-fail@example.com")
+    with database.connect() as conn:
+        conn.execute(
+            "CREATE TRIGGER fail_user_delete2 BEFORE DELETE ON users"
+            " BEGIN SELECT RAISE(ABORT, 'boom'); END")
+    try:
+        r = client.post("/api/v1/auth/delete-account",
+                        json={"password": "password123",
+                              "confirm": "DELETE"},
+                        headers=_auth(reg["token"]))
+    finally:
+        with database.connect() as conn:
+            conn.execute("DROP TRIGGER fail_user_delete2")
+    assert r.status_code == 503, r.text
+    assert r.json()["code"] == "deletion_pending"
+    # Erase transaction rolled back: account + content intact...
+    assert database.get_user_by_email("erase-fail@example.com") is not None
+    assert _rows("letters", "device_id = ?", (reg["device_id"],)) == 2
+    assert _rows("memories", "device_id = ?", (reg["device_id"],)) == 1
+    # ...but isolated: the pre-deletion token no longer works.
+    r = client.get("/api/v1/auth/me", headers=_auth(reg["token"]))
+    assert r.status_code == 401, r.text
+    # Retry (web path; in-app token is dead by design) settles
+    # the committed tombstone and finishes the erase.
+    r = client.post("/api/v1/account-deletion", json={
+        "email": "erase-fail@example.com", "password": "password123",
+        "confirm": "DELETE"})
+    assert r.status_code == 200, r.text
+    _assert_account_gone(reg["device_id"], "erase-fail@example.com", seeded)
+
+
+def test_login_and_delete_share_password_lockout():
+    """Failures at login and at in-app deletion draw on ONE
+    IP+email counter (dual-review suggestion)."""
+    reg = _register("cross-lock@example.com")
+    for _ in range(3):
+        r = client.post("/api/v1/auth/login-email", json={
+            "email": "cross-lock@example.com",
+            "password": "wrong-password"})
+        assert r.status_code == 401, r.text
+    for _ in range(2):
+        r = client.post("/api/v1/auth/delete-account",
+                        json={"password": "wrong-password",
+                              "confirm": "DELETE"},
+                        headers=_auth(reg["token"]))
+        assert r.status_code == 401, r.text
+    # 3 + 2 = 5 shared failures: correct password now locked
+    # at BOTH entry points.
+    r = client.post("/api/v1/auth/delete-account",
+                    json={"password": "password123", "confirm": "DELETE"},
+                    headers=_auth(reg["token"]))
+    assert r.status_code == 429, r.text
+    r = client.post("/api/v1/auth/login-email", json={
+        "email": "cross-lock@example.com", "password": "password123"})
+    assert r.status_code == 429, r.text
+    assert database.get_user_by_email("cross-lock@example.com") is not None
+
+
+def test_short_privacy_texts_disclose_deletion_marker():
+    """App offline text + /api/v1/privacy short text must match
+    the public policy: minimal deletion marker retained."""
+    import pathlib
+    raw = (pathlib.Path(__file__).resolve().parents[2]
+           / "app/app/src/main/res/raw/privacy_policy.txt")
+    for text in (raw.read_text(encoding="utf-8"),
+                 email_auth.PRIVACY_TEXT):
+        assert "最小删除标记" in text
+        assert "不透明设备编号" in text
+        assert "不含邮箱与内容" in text
+        assert "防旧备份恢复" in text

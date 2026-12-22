@@ -1152,7 +1152,16 @@ def _delete_account_or_404(device_id: str, email: str) -> dict:
     except tombstones.DeletionNotCommitted:
         # Independent deletion ledger unreachable: deletion is
         # pending, NOT done — never report success.
-        raise ApiError(503, "deletion_not_committed",
+        raise ApiError(503, "deletion_pending",
+                       "删除暂未完成，请稍后再试")
+    except Exception:
+        # Marker committed but the main-DB erase failed: the
+        # account is already isolated (tokens revoked) and the
+        # committed tombstone settles on retry / startup
+        # recovery. Still NOT success.
+        logger.exception("account deletion erase failed; "
+                         "account isolated, tombstone pending")
+        raise ApiError(503, "deletion_pending",
                        "删除暂未完成，请稍后再试")
     # Counts only — never the email or device id — so the log proves
     # a deletion happened without retaining who it was.

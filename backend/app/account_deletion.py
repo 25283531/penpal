@@ -25,7 +25,11 @@ tombstones.recover) replays the account tombstone and erases the
 restored account before serving. Success is reported only after
 the manifest commit; if the independent domain cannot confirm,
 DeletionNotCommitted propagates and the caller must not report
-success (the account's tokens are revoked as isolation).
+success (the account's tokens are revoked as isolation). The
+same isolation applies when the marker has committed but the
+main-DB erase itself fails: tokens are revoked immediately, the
+error propagates (never success), and a retry or startup
+recovery replays the committed marker to finish the erase.
 
 Deliberately NOT deleted (disclosed in the privacy policy):
 - admin_audit_log rows: append-only, contain only time / operator /
@@ -327,7 +331,10 @@ def delete_account(device_id: str, email: str) -> dict[str, int]:
     tombstones.delete_target(
         target_type="account", target_id=0, device_id=device_id,
         character_id=None, erase=_erase,
-        isolate=isolate_account_record)
+        # Dispatching isolate: settling a prior memory/letter
+        # intent (or its committed erase failing) quarantines
+        # that target too, not just this account.
+        isolate=database._isolate_tombstone_target)
     if not captured:
         # Erased while settling a prior pending intent for this
         # same account, or already gone: verify, don't fake counts.

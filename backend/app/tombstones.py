@@ -802,7 +802,7 @@ def _abort_record(seq: int, keys: dict[int, bytes]) -> dict:
 
 
 def _fill_waste_and_continue(state: dict, store, erase,
-                             fault_hook=None) -> dict:
+                             fault_hook=None, isolate=None) -> dict:
     """Abort-fill waste numbers, continue uncommitted intents to a
     commit, publish the manifest, mirror the checkpoint, and erase
     every committed target. Shared by recovery (branch 1/3-waste)
@@ -810,7 +810,26 @@ def _fill_waste_and_continue(state: dict, store, erase,
 
     ``erase(record)`` must be idempotent. Returns the new state
     summary. Raises DeletionNotCommitted when the independent
-    domain cannot confirm (intents stay pending)."""
+    domain cannot confirm (intents stay pending).
+
+    Erase runs only for records the manifest already covers
+    (committed, irreversible). If erase itself fails (main-DB
+    lock, trigger, integrity error), the target is isolated via
+    ``isolate(record)`` BEFORE the exception propagates — a
+    committed deletion must never leave its target usable until
+    the next recovery — and the tombstone stays for retry /
+    startup replay. Isolation failure never masks the erase
+    error."""
+    def _erase_committed(record: dict) -> None:
+        try:
+            erase(record)
+        except Exception:
+            if isolate is not None:
+                try:
+                    isolate(record)
+                except Exception:
+                    pass
+            raise
     keys = state["keys"]
     records = dict(state["records"])
     checkpoint = state["checkpoint"]
@@ -857,7 +876,7 @@ def _fill_waste_and_continue(state: dict, store, erase,
         for seq in range(1, checkpoint + 1):
             record = records[seq]
             if record.get("kind") == "delete":
-                erase(record)
+                _erase_committed(record)
         if state["local_mirror"] < checkpoint:
             _write_local_checkpoint(checkpoint)
         return {"checkpoint": checkpoint, "high_water": high_water,
@@ -890,7 +909,7 @@ def _fill_waste_and_continue(state: dict, store, erase,
     for seq in range(1, target + 1):
         record = records[seq]
         if record.get("kind") == "delete":
-            erase(record)
+            _erase_committed(record)
             if seq > checkpoint:
                 committed.append(record)
     return {"checkpoint": target, "high_water": high_water,
@@ -916,7 +935,8 @@ def recover(erase, isolate=None, fault_hook=None) -> dict:
             if state["local_partial"] or state["independent_partial"]:
                 state = _load_state(store)
             return _fill_waste_and_continue(
-                state, store, erase, fault_hook=fault_hook)
+                state, store, erase, fault_hook=fault_hook,
+                isolate=isolate)
         except DeletionNotCommitted:
             if isolate is not None:
                 try:
@@ -951,7 +971,8 @@ def _delete_target_inner(*, target_type: str, target_id: int,
         _handle_partials(state, store)
         if state["local_partial"] or state["independent_partial"]:
             state = _load_state(store)
-        _fill_waste_and_continue(state, store, erase)
+        _fill_waste_and_continue(state, store, erase,
+                                  isolate=isolate)
         state = _load_state(store)
         keys = state["keys"]
         seq = max(state["independent_highwater"],
@@ -988,7 +1009,8 @@ def _delete_target_inner(*, target_type: str, target_id: int,
                 fault_hook("after_independent_tombstone")
             state = _load_state(store)
             result = _fill_waste_and_continue(
-                state, store, erase, fault_hook=fault_hook)
+                state, store, erase, fault_hook=fault_hook,
+                isolate=isolate)
         except DeletionNotCommitted:
             if isolate is not None:
                 isolate(record)
