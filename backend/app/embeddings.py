@@ -408,9 +408,11 @@ def load_vectors(device_id: str, character_id: str,
             "  AND m.disabled = 0 AND m.faded = 0"
             # Explicit non-eligible own record (ineligible /
             # deletion_pending) hides the vector even if a row
-            # somehow survived cleanup; a missing record (never
-            # evaluated) does not, matching filter_eligible's
-            # evaluate-on-read behaviour upstream.
+            # somehow survived cleanup. A missing record is also
+            # fail-closed in the effective-eligibility filter
+            # below (P2): upstream filter_eligible_memories runs
+            # evaluate-on-read before recall, so a legitimate
+            # legacy memory has a record by the time we load.
             + eligibility_clause,
             (device_id, character_id, target["model"],
              target["version"])).fetchall()
@@ -419,16 +421,15 @@ def load_vectors(device_id: str, character_id: str,
             # tightening — a lineage source set to pending leaves
             # the memory's own record eligible while its EFFECTIVE
             # eligibility is pending. Filter on effective
-            # eligibility (own record present, so a never-evaluated
-            # legacy memory keeps the evaluate-on-read behaviour).
+            # eligibility only: a missing own record means
+            # effective pending (fail-closed), never a pass —
+            # otherwise a legacy memory with no record but a
+            # pending lineage source would load its vector.
             from . import eligibility as _eligibility
             rows = [r for r in rows
                     if _eligibility.effective_eligibility_conn(
                         conn, r[3], _eligibility.TYPE_MEMORY)
-                    == _eligibility.ELIGIBLE
-                    or _eligibility._get_row(
-                        conn, str(r[3]),
-                        _eligibility.TYPE_MEMORY) is None]
+                    == _eligibility.ELIGIBLE]
     # Decrypted-vector cache: Fernet-decrypting 300 vectors per
     # reply would alone eat the <20ms recall budget. The DB query
     # above is the authority every call — cached vectors are only
