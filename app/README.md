@@ -34,11 +34,21 @@
 
 ```bash
 cd app
-gradle assembleDebug   # 需要 JDK 17 + Android SDK（API 34）
+# 需要 JDK 17 + Android SDK（API 36）；compileSdk/targetSdk 36，
+# AGP 8.9.1 / Gradle 8.11.1，Play Billing 8.x。
+gradle assembleDirectDebug   # 直装版 APK（带应用内自更新）
+gradle assemblePlayDebug     # Play 版调试 APK（无自更新、无安装权限）
+gradle bundlePlayRelease     # Play 版 AAB（未签名；上传密钥不在仓库/CI）
 ```
 
-GitHub Actions（`.github/workflows/android.yml`）每次改 `app/` 就构建，
-产物为 `penpal-debug-apk`。本地没有 JDK/SDK 时不要硬编，靠 CI。
+两个 distribution flavor（同包名、同版本规则）：`direct` 保留自更新
+（代码在 `app/src/direct/`），`play` 编译期就不含自更新代码与
+`REQUEST_INSTALL_PACKAGES`（Play 政策禁止绕过 Play 更新）。
+GitHub Actions（`.github/workflows/android.yml`）每次改 `app/` 就跑
+双 flavor 单元测试 + 双 APK + Play AAB，并断言 play 版无安装权限、
+direct 版有、两者 targetSdk 均为 36；产物为 `penpal-debug-apk`
+（direct）、`penpal-play-debug-apk`、`penpal-play-release-aab-unsigned`。
+本地没有 JDK/SDK 时不要硬编，靠 CI。
 
 ## 目录
 

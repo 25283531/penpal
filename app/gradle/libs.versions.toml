@@ -1,5 +1,5 @@
 [versions]
-agp = "8.5.2"
+agp = "8.9.1"
 kotlin = "2.0.21"
 ksp = "2.0.21-1.0.25"
 coreKtx = "1.13.1"
@@ -17,7 +17,7 @@ okhttp = "4.12.1"
 securityCrypto = "1.1.0-alpha06"
 gson = "2.11.0"
 coilCompose = "2.6.0"
-billing = "7.1.1"
+billing = "8.3.0"
 junit = "4.13.2"
 
 [libraries]

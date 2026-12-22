@@ -190,6 +190,22 @@ class BillingManager(
             return
         }
         if (existing != null) return // connection already in flight
+        // Play Billing Library 8.x (8.3.0; Play requires 8.0.0+ for
+        // new submissions). Migration from 7.1.1: the removed APIs
+        // (parameterless enablePendingPurchases, querySkuDetailsAsync,
+        // queryPurchaseHistoryAsync, the String-skuType
+        // queryPurchasesAsync overload) were never used here — this
+        // code already used PendingPurchasesParams / ProductDetails /
+        // QueryPurchasesParams. Pending purchases stay enabled for
+        // one-time products exactly as before (the products sold are
+        // subscriptions; PBL 8's optional prepaid-plan pending
+        // support is not enabled — no prepaid base plans are sold,
+        // and enabling it would change pending-delivery behaviour
+        // untested). PBL 8's recommended enableAutoServiceReconnection
+        // is deliberately NOT switched on in this batch: the bounded
+        // manual reconnect in onBillingServiceDisconnected below is
+        // the tested behaviour, and mixing both would double-drive
+        // reconnection; revisit with a device + Play test track.
         val client = BillingClient.newBuilder(appContext)
             .setListener(this)
             .enablePendingPurchases(
@@ -257,10 +273,17 @@ class BillingManager(
                 }
             )
             .build()
+        // PBL 8: the suspend queryProductDetails returns a
+        // QueryProductDetailsResult — fetched products in
+        // productDetailsList (non-null now) and any that Play could
+        // not fetch in unfetchedProductList, instead of silently
+        // dropping them. Unfetched products (not created in Play
+        // Console yet, wrong account, ...) simply stay absent from
+        // _products, so their rows keep the price-unavailable
+        // placeholder and a disabled purchase button.
         val result = client.queryProductDetails(params)
         if (result.billingResult.responseCode == BillingClient.BillingResponseCode.OK) {
             _products.value = result.productDetailsList
-                .orEmpty()
                 .associateBy { it.productId }
         }
         // On failure _products stays as-is (empty first time): the page
