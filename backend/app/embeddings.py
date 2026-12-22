@@ -29,8 +29,9 @@ Design (architecture v7.3 §4 / §2.1):
   never sent for vectorisation — they stay keyword-only. A user
   can also turn cloud embedding off per character
   (memory_settings.embedding_enabled); turning it off deletes the
-  stored vectors by default (explicit retain is the only way to
-  keep using already-generated vectors locally).
+  stored vectors by default. Explicit retain only keeps the rows
+  so re-enabling need not recompute them — without a local query
+  model they are NOT used for recall while the switch is off.
 - Failure is never fatal: provider errors retry at most twice per
   call, the row is left empty for a later backfill, and recall
   falls back to pure keyword scoring. Reply generation is never
@@ -147,16 +148,69 @@ def resolve_embedding_target() -> dict:
     }
 
 
+# Rule-based high-sensitivity text gate, shared by stored-memory
+# backfill and incoming-letter query embedding (dual-review P1:
+# the query path previously had NO gate, so a sensitive letter
+# could leave in full even though sensitive memories never did).
+# Deliberately conservative: a false positive only costs semantic
+# recall for that letter/memory (keyword fallback), while a false
+# negative sends sensitive text to a third-party provider. This
+# is a keyword/phrase net, not a semantic classifier — novel
+# phrasings can still slip through, which the privacy policy
+# wording ("highly sensitive ... are never sent") is backed by
+# this net + fact_key/kind gates + the per-character user switch.
+_SENSITIVE_ZH = (
+    # health / mental health
+    "医院", "住院", "手术", "诊断", "确诊", "癌症", "肿瘤", "糖尿病",
+    "高血压", "心脏病", "抑郁", "焦虑症", "精神科", "心理治疗",
+    "吃药", "服药", "化疗", "透析", "怀孕", "流产", "堕胎", "艾滋",
+    "乙肝", "癫痫", "中风", "骨折", "慢性病", "绝症", "病危",
+    # family / relationship conflict & violence
+    "家暴", "家庭暴力", "家庭矛盾", "夫妻吵架", "婚姻危机", "离婚",
+    "出轨", "婆媳", "打老婆", "打老公", "打孩子", "虐待", "性侵",
+    "强奸", "猥亵", "骚扰我", "跟踪我",
+    # grief / trauma / severe emotion
+    "丧亲", "去世了", "过世了", "创伤", "崩溃了", "绝望",
+    # financial / legal distress
+    "破产", "欠债", "高利贷", "被起诉", "坐牢", "判刑", "拘留",
+)
+_SENSITIVE_EN = (
+    "hospital", "surgery", "diagnosed", "diagnosis", "cancer",
+    "tumor", "tumour", "diabetes", "depression", "depressed",
+    "anxiety disorder", "mental illness", "chemotherapy",
+    "dialysis", "pregnant", "pregnancy", "miscarriage", "abortion",
+    "hiv", "epilepsy", "stroke", "chronic illness", "terminally ill",
+    "domestic violence", "domestic abuse", "family conflict",
+    "marital conflict", "divorce", "affair", "cheating on me",
+    "abused me", "sexual assault", "raped", "molested",
+    "stalking me", "grieving", "bereavement", "trauma",
+    "bankruptcy", "bankrupt", "in debt", "lawsuit", "sued me",
+    "prison sentence",
+)
+
+
+def text_is_sensitive(text: str | None) -> bool:
+    """True when text must not leave for cloud embedding."""
+    text = text or ""
+    if crisis.contains_crisis_content(text):
+        return True
+    if any(term in text for term in _SENSITIVE_ZH):
+        return True
+    lowered = text.lower()
+    return any(term in lowered for term in _SENSITIVE_EN)
+
+
 def embedding_eligible(memory: dict) -> bool:
     """High-sensitivity memories never leave for vectorisation
-    (定稿 §4): health_* facts, emotion-kind memories, and any text
-    carrying crisis content. They remain keyword-recallable."""
-    if (memory.get("fact_key") or "") in ("health_self",
-                                           "health_family"):
+    (定稿 §4): health_* facts (prefix, so future health keys are
+    covered), emotion-kind memories, crisis content, and any
+    text matching the shared sensitive-text net. They remain
+    keyword-recallable."""
+    if (memory.get("fact_key") or "").startswith("health"):
         return False
     if (memory.get("kind") or "") == "emotion":
         return False
-    if crisis.contains_crisis_content(memory.get("text") or ""):
+    if text_is_sensitive(memory.get("text") or ""):
         return False
     return True
 
@@ -200,6 +254,7 @@ def cosine(a: list[float], b: list[float]) -> float:
 
 
 def embed_texts(texts: list[str], target: dict | None = None,
+                max_retries: int | None = None,
                 ) -> list[list[float]]:
     """Embed texts via the resolved provider, ≤2 retries.
 
@@ -210,7 +265,9 @@ def embed_texts(texts: list[str], target: dict | None = None,
     from . import llm as _llm
     target = target or resolve_embedding_target()
     last_error: Exception | None = None
-    for _attempt in range(MAX_CALL_RETRIES + 1):
+    retries = MAX_CALL_RETRIES if max_retries is None \
+        else max(0, int(max_retries))
+    for _attempt in range(retries + 1):
         try:
             vectors = _llm.call_embeddings(
                 target["provider"], target["model"], texts,
@@ -242,9 +299,21 @@ def embed_query(text: str, target: dict | None = None,
     text = (text or "").strip()
     if not text:
         return None, None
+    if text_is_sensitive(text):
+        # Sensitive incoming letter: never sent for a query
+        # vector; recall falls back to keyword for this letter.
+        _count(COUNT_SKIPPED_SENSITIVE)
+        return None, None
     try:
         target = target or resolve_embedding_target()
-        return normalize(embed_texts([text[:4000]], target)[0]), target
+        # Query path is synchronous inside reply generation: one
+        # attempt, capped at 5s total, then keyword fallback.
+        # (Backfill keeps its own retries + row backoff.)
+        query_target = dict(target)
+        query_target["timeout"] = min(
+            float(target.get("timeout") or 5), 5.0)
+        return normalize(embed_texts(
+            [text[:4000]], query_target, max_retries=0)[0]), target
     except Exception:
         _count(COUNT_QUERY_FAILED)
         return None, None
@@ -259,6 +328,16 @@ def load_vectors(device_id: str, character_id: str,
     with database.connect() as conn:
         if not _table_exists(conn):
             return {}
+        eligibility_clause = ""
+        if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                " AND name = 'content_eligibility'").fetchone():
+            eligibility_clause = (
+                "  AND NOT EXISTS (SELECT 1"
+                " FROM content_eligibility ce"
+                "   WHERE ce.source_id = CAST(m.id AS TEXT)"
+                "   AND ce.source_type = 'memory'"
+                "   AND ce.eligibility != 'eligible')")
         rows = conn.execute(
             "SELECT e.revision_id, e.embedding, e.embedding_dimension"
             " FROM memory_embeddings e"
@@ -269,7 +348,13 @@ def load_vectors(device_id: str, character_id: str,
             "  AND e.embedding_eligible = 1"
             "  AND e.embedding_model = ?"
             "  AND e.embedding_version = ?"
-            "  AND m.disabled = 0 AND m.faded = 0",
+            "  AND m.disabled = 0 AND m.faded = 0"
+            # Explicit non-eligible own record (ineligible /
+            # deletion_pending) hides the vector even if a row
+            # somehow survived cleanup; a missing record (never
+            # evaluated) does not, matching filter_eligible's
+            # evaluate-on-read behaviour upstream.
+            + eligibility_clause,
             (device_id, character_id, target["model"],
              target["version"])).fetchall()
     # Decrypted-vector cache: Fernet-decrypting 300 vectors per
@@ -341,6 +426,35 @@ def _upsert_row(conn, memory: dict, *, eligible: bool,
          1 if eligible else 0, attempts, error_code, next_retry_at))
 
 
+def _writeback_allowed(conn, memory: dict) -> bool:
+    """Atomic re-check inside the caller's BEGIN IMMEDIATE
+    transaction before a backfill result (or failure row) is
+    written (dual-review P1): the provider call ran outside any
+    transaction, so the user switch, content eligibility,
+    disabled/faded state and current revision may all have
+    moved. Writing without re-checking resurrects vectors the
+    user just deleted by turning cloud embedding off, or that
+    an invalidation just purged."""
+    row = conn.execute(
+        "SELECT m.current_revision_id, m.disabled, m.faded,"
+        " COALESCE(s.embedding_enabled, 1)"
+        " FROM memories m"
+        " LEFT JOIN memory_settings s"
+        "  ON s.device_id = m.device_id"
+        "  AND s.character_id = m.character_id"
+        " WHERE m.id = ?", (memory["id"],)).fetchone()
+    if row is None:
+        return False
+    if row[0] != memory["current_revision_id"] or row[1] or row[2]:
+        return False
+    if not row[3]:
+        return False
+    from . import eligibility as _eligibility
+    return _eligibility.effective_eligibility_conn(
+        conn, memory["id"], _eligibility.TYPE_MEMORY) == \
+        _eligibility.ELIGIBLE
+
+
 def process_embedding_backfill(limit: int = BACKFILL_LIMIT) -> dict:
     """Scheduler pass: vectorise current revisions that lack a
     vector for the current target model (new memories, PATCHed
@@ -364,6 +478,23 @@ def process_embedding_backfill(limit: int = BACKFILL_LIMIT) -> dict:
         if not _table_exists(conn):
             result["unavailable"] = True
             return result
+        # Sweep (dual-review P1): vectors whose memory has since
+        # become explicitly non-eligible (crisis rescan, lineage
+        # invalidation, deletion_pending) are deleted even though
+        # the candidate query below only selects missing/stale
+        # vectors and would never revisit a valid-looking row.
+        # Eligibility transitions also delete in-transaction;
+        # this pass is the belt-and-braces for any path that
+        # tightened eligibility without the hook.
+        if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                " AND name = 'content_eligibility'").fetchone():
+            conn.execute(
+                "DELETE FROM memory_embeddings WHERE memory_id IN"
+                " (SELECT CAST(source_id AS INTEGER)"
+                "  FROM content_eligibility"
+                "  WHERE source_type = 'memory'"
+                "  AND eligibility != 'eligible')")
         rows = conn.execute(
             "SELECT m.id, m.device_id, m.character_id,"
             " m.current_revision_id, m.importance, m.recall_count,"
@@ -418,8 +549,8 @@ def process_embedding_backfill(limit: int = BACKFILL_LIMIT) -> dict:
             with database.connect() as conn:
                 conn.execute(
                     "DELETE FROM memory_embeddings"
-                    " WHERE revision_id = ?",
-                    (memory["current_revision_id"],))
+                    " WHERE memory_id = ?",
+                    (memory["id"],))
             continue
         if not embedding_eligible(memory):
             result["skipped_sensitive"] += 1
@@ -444,29 +575,41 @@ def process_embedding_backfill(limit: int = BACKFILL_LIMIT) -> dict:
             attempts = int(memory.get("emb_attempts") or 0) + 1
             delay = _BACKOFF_MINUTES[
                 min(attempts - 1, len(_BACKOFF_MINUTES) - 1)]
-            result["failed"] += 1
-            _count(COUNT_FAILED)
             with database.connect() as conn:
-                _upsert_row(
-                    conn, memory, eligible=True, vector=None,
-                    target=target, attempts=attempts,
-                    error_code="provider_error",
-                    next_retry_at=(_now() + timedelta(
-                        minutes=delay)).isoformat())
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    if _writeback_allowed(conn, memory):
+                        _upsert_row(
+                            conn, memory, eligible=True, vector=None,
+                            target=target, attempts=attempts,
+                            error_code="provider_error",
+                            next_retry_at=(_now() + timedelta(
+                                minutes=delay)).isoformat())
+                        result["failed"] += 1
+                        _count(COUNT_FAILED)
+                    conn.execute("COMMIT")
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
         return result
     for memory, vector in zip(todo, vectors):
-        # Re-check the pointer still names this revision: a PATCH
-        # during the provider call must not resurrect a vector for
-        # a superseded text.
+        # Atomic writeback gate (see _writeback_allowed): PATCH,
+        # disable/fade, user switch-off and eligibility
+        # invalidation during the provider call all block the
+        # write in the same transaction that performs it.
         with database.connect() as conn:
-            current = conn.execute(
-                "SELECT current_revision_id, disabled FROM memories"
-                " WHERE id = ?", (memory["id"],)).fetchone()
-            if current is None or current[0] != \
-                    memory["current_revision_id"] or current[1]:
-                continue
-            _upsert_row(conn, memory, eligible=True,
-                        vector=vector, target=target)
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                allowed = _writeback_allowed(conn, memory)
+                if allowed:
+                    _upsert_row(conn, memory, eligible=True,
+                                vector=vector, target=target)
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        if not allowed:
+            continue
         result["generated"] += 1
         _count(COUNT_GENERATED)
     return result

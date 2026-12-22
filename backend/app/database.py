@@ -3515,6 +3515,22 @@ def _lineage_descendants_conn(conn, source_id: str,
     return descendants
 
 
+def _delete_memory_vectors_conn(conn, memory_id) -> None:
+    """Purge stored embedding rows for one memory inside the
+    caller's transaction (Batch 4 dual-review P1). No-op on
+    pre-Batch-4 databases without the table."""
+    try:
+        mid = int(memory_id)
+    except (TypeError, ValueError):
+        return
+    if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table'"
+            " AND name = 'memory_embeddings'").fetchone():
+        conn.execute(
+            "DELETE FROM memory_embeddings WHERE memory_id = ?",
+            (mid,))
+
+
 def _mark_deletion_pending_conn(conn, source_id: str,
                                 source_type: str) -> None:
     """Tighten one object to pending/deletion_pending (version
@@ -3539,6 +3555,8 @@ def _mark_deletion_pending_conn(conn, source_id: str,
         "  content_eligibility.eligibility_version + 1,"
         " evaluated_at = excluded.evaluated_at",
         (source_id, source_type, _now_iso()))
+    if source_type == "memory":
+        _delete_memory_vectors_conn(conn, source_id)
 
 
 def _invalidate_lineage_descendants_conn(conn, source_id: str,
@@ -3563,6 +3581,8 @@ def _invalidate_lineage_descendants_conn(conn, source_id: str,
             "  content_eligibility.eligibility_version + 1,"
             " evaluated_at = excluded.evaluated_at",
             (did, dtype, now))
+        if dtype == "memory":
+            _delete_memory_vectors_conn(conn, did)
 
 
 def _evict_weakest_memory(conn, device_id: str, character_id: str) -> None:
@@ -4199,22 +4219,38 @@ def set_memory_embedding_enabled(device_id: str, character_id: str,
                                  keep_existing: bool = False) -> bool:
     """User cloud-embedding switch (定稿 §4). Turning it off stops
     new requests, recall goes keyword-only, and stored vectors
-    are deleted by default; keep_existing=True is the explicit
-    retain choice (vectors keep scoring locally, nothing new is
-    sent)."""
+    are deleted by default in the SAME transaction as the switch
+    write (dual-review P1: a split transaction left a window
+    where an in-flight backfill could resurrect deleted vectors;
+    the backfill writeback gate re-checks the switch under
+    BEGIN IMMEDIATE, so the two serialise). keep_existing=True
+    is the explicit retain choice: rows are kept only so
+    re-enabling need not recompute them — they are NOT used for
+    recall while off (no local query model)."""
     with connect() as conn:
-        conn.execute(
-            "INSERT INTO memory_settings (device_id, character_id,"
-            " disabled_all, embedding_enabled, updated_at)"
-            " VALUES (?, ?, 0, ?, ?)"
-            " ON CONFLICT(device_id, character_id) DO UPDATE SET"
-            " embedding_enabled = excluded.embedding_enabled,"
-            " updated_at = excluded.updated_at",
-            (device_id, character_id, 1 if enabled else 0,
-             _now_iso()))
-    if not enabled and not keep_existing:
-        from . import embeddings as _embeddings
-        _embeddings.delete_vectors_for_pair(device_id, character_id)
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                "INSERT INTO memory_settings (device_id,"
+                " character_id, disabled_all, embedding_enabled,"
+                " updated_at) VALUES (?, ?, 0, ?, ?)"
+                " ON CONFLICT(device_id, character_id) DO UPDATE SET"
+                " embedding_enabled = excluded.embedding_enabled,"
+                " updated_at = excluded.updated_at",
+                (device_id, character_id, 1 if enabled else 0,
+                 _now_iso()))
+            if not enabled and not keep_existing and conn.execute(
+                    "SELECT 1 FROM sqlite_master"
+                    " WHERE type = 'table'"
+                    " AND name = 'memory_embeddings'").fetchone():
+                conn.execute(
+                    "DELETE FROM memory_embeddings"
+                    " WHERE device_id = ? AND character_id = ?",
+                    (device_id, character_id))
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
     return enabled
 
 
@@ -6093,6 +6129,22 @@ def merge_device_data(source_device_id: str, target_device_id: str,
         conn.execute(
             "DELETE FROM memory_settings WHERE device_id = ?",
             (source_device_id,))
+        # Batch 4 dual-review P1 (Gemini): if the merged switch
+        # landed at embedding_enabled=0 for a character (either
+        # identity had opted out), that character's migrated /
+        # pre-existing vectors are deleted in this transaction —
+        # opt-out must not leave stored vectors behind. (There is
+        # no keep_existing choice in a merge; fail-closed.)
+        if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                " AND name = 'memory_embeddings'").fetchone():
+            conn.execute(
+                "DELETE FROM memory_embeddings"
+                " WHERE device_id = ? AND character_id IN"
+                "  (SELECT character_id FROM memory_settings"
+                "   WHERE device_id = ?"
+                "   AND embedding_enabled = 0)",
+                (target_device_id, target_device_id))
         for table in ("consolidation_pending", "consolidation_applied"):
             conn.execute(
                 f"UPDATE {table} SET device_id = ? WHERE device_id = ?",

@@ -28,7 +28,15 @@ anchor 变更日志。`memory_settings.embedding_enabled` 为用户按人物开�
   只发记忆短文本，不带用户/人物/设备标识（内容本身可识别，不称匿名化）。
 - 门禁顺序：全局开关+可用供应商 → 用户开关 → 内容资格
   （危机派生永不向量化，已有向量删除）→ 高敏感资格
-  （health_*/emotion/危机文本只走关键词，记 eligible=0 行）。
+  （health 前缀 fact_key/emotion/危机及健康·家庭矛盾等敏感文本
+  只走关键词，记 eligible=0 行）。
+- 双审修复轮：来信查询文本走同一高敏感门禁（敏感来信不发查询
+  向量、该次召回走关键词；embed_query 内复检）；回填写回在
+  BEGIN IMMEDIATE 内原子复检 current_revision/disabled/faded/
+  用户开关/有效资格，关开关与删向量同事务，失效（ineligible/
+  pending/deletion_pending）同事务删向量 + 回填 pass 兜底清扫；
+  设备合并后开关为 0 的人物向量同事务删除。查询向量单次尝试、
+  总超时上限 5 秒后回退关键词。
 - 失败：单次调用重试 ≤2 次；行级 attempts + 5m→30m→6h 退避；
   置空待回填，永不阻塞回信。
 - 新 revision（PATCH/纠正/supersede 等）同事务删旧 revision 向量；
@@ -61,7 +69,8 @@ PATCH/换模型不复活旧向量），300 条评分目标 <20ms。
 
 - App API：`PUT /api/v1/memories/settings` 新增可选
   `embedding_enabled` / `keep_existing_embeddings`（旧客户端兼容）；
-  列表接口回显开关。关闭默认删已存向量，显式保留才本地继续用。
+  列表接口回显开关。关闭默认删已存向量；显式保留仅免重开时重算，
+  关闭期间不参与召回（无本地查询模型）。
 - 隐私政策公开页中英 + App 摘要 + raw 文件同步披露向量数据流、
   高敏感不发送、关闭语义、供应商保留口径、删号不撤回已处理数据。
 
@@ -77,5 +86,6 @@ PATCH/换模型不复活旧向量），300 条评分目标 <20ms。
 
 - 查询向量每封回信 1 次小调用（无向量存量时不发）；失败回退关键词。
 - anchor 自动晋升只认 profile/milestone 高置信事实，不足 5 条不凑数。
-- 高敏感判定为规则式（fact_key/kind/危机词），家庭矛盾等语义敏感
-  靠 fact_key 与危机层覆盖，未做分类器判定。
+- 高敏感判定为规则式（health 前缀 fact_key/kind/危机词/健康·
+  家庭矛盾等中英敏感词网），存量记忆与来信查询共用同一门禁；
+  仍非语义分类器，新颖表述可能漏网，误伤代价仅为该次关键词召回。

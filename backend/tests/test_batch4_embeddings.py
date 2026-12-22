@@ -374,3 +374,155 @@ def test_context_hybrid_integration_and_fallback():
         text, memories = context.build_reply_context_with_memories(
             device, CHAR, query_text="猫最近怎么样")
     assert memories and "团团" in text
+
+
+# ---------- dual-review fix round ----------
+
+def _vector_rows(memory_id):
+    with database.connect() as conn:
+        return conn.execute(
+            "SELECT COUNT(*) FROM memory_embeddings"
+            " WHERE memory_id = ? AND embedding IS NOT NULL",
+            (memory_id,)).fetchone()[0]
+
+
+def test_backfill_writeback_blocked_by_switch_off_in_flight():
+    """P1: user turns cloud embedding off while the provider call
+    is in flight; the returning vector must not resurrect."""
+    _configure("siliconflow")
+    device = _device()
+    m = _memory(device, "用户喜欢清晨去河边散步")
+
+    def fake(texts, target=None):
+        # Simulate the user switching off mid-call (deletes any
+        # stored vectors, switch now 0).
+        database.set_memory_embedding_enabled(device, CHAR, False)
+        return _fake_embed(texts)
+
+    with patch.object(embeddings, "embed_texts", side_effect=fake):
+        embeddings.process_embedding_backfill(limit=500)
+    assert _vector_rows(m["id"]) == 0
+    target = embeddings.resolve_embedding_target()
+    assert embeddings.load_vectors(device, CHAR, target) == {}
+
+
+def test_sensitive_query_never_sent_for_embedding():
+    """P1: incoming-letter query text gets the same sensitive
+    gate as stored memories (health / family conflict, zh+en)."""
+    _configure("siliconflow")
+    for text in ("我母亲住院了，医生说要手术",
+                 "最近家里家庭矛盾很严重，夫妻吵架不断",
+                 "My father was diagnosed with cancer last week",
+                 "We are heading for divorce after the affair"):
+        assert embeddings.text_is_sensitive(text)
+        with patch.object(embeddings, "embed_texts",
+                          side_effect=_fake_embed) as mock:
+            vector, target = embeddings.embed_query(text)
+        assert vector is None and target is None
+        mock.assert_not_called()
+    assert not embeddings.text_is_sensitive("今天去公园散步很开心")
+    # Context path: sensitive query -> keyword fallback, no call.
+    device = _device()
+    _memory(device, "用户养了一只叫团团的猫")
+    with patch.object(embeddings, "embed_texts",
+                      side_effect=_fake_embed):
+        embeddings.process_embedding_backfill(limit=500)
+    with patch.object(llm, "call_embeddings",
+                      side_effect=AssertionError("must not send")):
+        text, memories = context.build_reply_context_with_memories(
+            device, CHAR, query_text="我住院了，猫怎么办")
+    assert memories  # keyword recall still works
+
+
+def test_invalidation_deletes_existing_vector():
+    """P1: lineage source invalidated after vectorisation ->
+    stored vector deleted in the same transaction, load empty."""
+    from app import eligibility
+    _configure("siliconflow")
+    device = _device()
+    m = _memory(device, "用户周末喜欢去郊外钓鱼")
+    letter = database.create_user_letter(
+        device, CHAR, "周末去钓鱼了", "2999-01-01", False)
+    eligibility.set_eligibility(letter["id"], "letter", "eligible")
+    eligibility.add_lineage_edge(m["id"], "memory",
+                                 letter["id"], "letter")
+    with patch.object(embeddings, "embed_texts",
+                      side_effect=_fake_embed):
+        embeddings.process_embedding_backfill(limit=500)
+    assert _vector_rows(m["id"]) == 1
+    eligibility.set_eligibility(letter["id"], "letter", "ineligible")
+    assert _vector_rows(m["id"]) == 0
+    target = embeddings.resolve_embedding_target()
+    assert embeddings.load_vectors(device, CHAR, target) == {}
+    # Direct pending (deletion_pending style) also purges.
+    eligibility.set_eligibility(m["id"], "memory", "eligible")
+    with patch.object(embeddings, "embed_texts",
+                      side_effect=_fake_embed):
+        embeddings.process_embedding_backfill(limit=500)
+    # Source still ineligible: effective gate blocks re-write.
+    assert _vector_rows(m["id"]) == 0
+
+
+def test_merge_opt_out_deletes_vectors():
+    """P1 (Gemini): merge landing at embedding_enabled=0 deletes
+    that character's vectors in the merge transaction."""
+    _configure("siliconflow")
+    source, target_device = _device(), _device()
+    m = _memory(source, "用户喜欢在阳台种花")
+    with patch.object(embeddings, "embed_texts",
+                      side_effect=_fake_embed):
+        embeddings.process_embedding_backfill(limit=500)
+    assert _vector_rows(m["id"]) == 1
+    # Target identity had opted out for this character.
+    database.set_memory_embedding_enabled(target_device, CHAR, False)
+    database.merge_device_data(source, target_device)
+    assert not database.memory_embedding_enabled(target_device, CHAR)
+    assert _vector_rows(m["id"]) == 0
+
+
+def test_keep_existing_retained_but_not_used_while_off():
+    _configure("siliconflow")
+    device = _device()
+    m = _memory(device, "用户养了一只叫团团的猫")
+    with patch.object(embeddings, "embed_texts",
+                      side_effect=_fake_embed):
+        embeddings.process_embedding_backfill(limit=500)
+    database.set_memory_embedding_enabled(
+        device, CHAR, False, keep_existing=True)
+    assert _vector_rows(m["id"]) == 1  # retained rows
+    # But recall does not use them while off (no query call).
+    with patch.object(llm, "call_embeddings",
+                      side_effect=AssertionError("must not send")):
+        _text, memories = context.build_reply_context_with_memories(
+            device, CHAR, query_text="猫最近怎么样")
+    assert memories
+
+
+def test_anchor_hard_budget_and_explore_dedup():
+    big = _pool_entry(1, "核" * 900, kind="profile",
+                      confidence="high", anchor=1, importance=0.99,
+                      recall_count=3)
+    small = _pool_entry(2, "核心事实", kind="profile",
+                        confidence="high", anchor=1, importance=0.9,
+                        recall_count=0,
+                        created_at="2026-12-20T00:00:00+00:00")
+    fresh = _pool_entry(3, "新记忆", recall_count=0,
+                        created_at="2026-12-19T00:00:00+00:00")
+    selected = context.select_memories(
+        [big, small, fresh], "无关", limit=2)
+    ids = [m["id"] for m in selected]
+    # Over-budget anchor not resident; explore slots go to the
+    # two fresh memories (anchor pick not double-counted).
+    assert ids == [2, 3] or set(ids) == {2, 3}
+
+
+def test_health_prefix_fact_key_never_vectorised():
+    assert not embeddings.embedding_eligible(
+        {"fact_key": "health_mental", "kind": "note",
+         "text": "普通文本"})
+    assert not embeddings.embedding_eligible(
+        {"fact_key": "other", "kind": "note",
+         "text": "用户家里家庭矛盾严重"})
+    assert embeddings.embedding_eligible(
+        {"fact_key": "other", "kind": "note",
+         "text": "用户喜欢跑步"})

@@ -312,6 +312,24 @@ def _set_record(conn, source_id: str, source_type: str, eligibility: str,
         (source_id, source_type, risk_class, eligibility, reason_code,
          policy_version, _now_iso()),
     )
+    if source_type == TYPE_MEMORY and eligibility != ELIGIBLE:
+        # Batch 4 dual-review P1: a memory that stops being
+        # eligible (crisis rescan, lineage invalidation,
+        # deletion_pending, pending publish) must not keep a
+        # stored vector. Delete in the SAME transaction as the
+        # eligibility tightening, so no reader can observe
+        # ineligible-but-vectorised state. Table may be absent
+        # on pre-Batch-4 databases.
+        try:
+            memory_id = int(source_id)
+        except (TypeError, ValueError):
+            memory_id = None
+        if memory_id is not None and conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                " AND name = 'memory_embeddings'").fetchone():
+            conn.execute(
+                "DELETE FROM memory_embeddings WHERE memory_id = ?",
+                (memory_id,))
     return _get_row(conn, source_id, source_type)
 
 

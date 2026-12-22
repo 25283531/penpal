@@ -191,13 +191,17 @@ def select_memories(memories: list[dict], query_text: str,
     budget = ANCHOR_TOKEN_BUDGET
     for m in anchors[:database.ANCHOR_MAX]:
         cost = _anchor_tokens(m)
-        if cost > budget and selected:
+        # Hard budget: even a single over-budget anchor is not
+        # resident (it can still enter via ranked recall).
+        if cost > budget:
             continue
         budget -= cost
         take(m)
     # Exploration slots: newest never-recalled, so fresh memories
     # can enter instead of the oldest top set occupying it forever.
-    explore_pool = [m for m in pool if not m.get("recall_count")]
+    explore_pool = [m for m in pool
+                    if not m.get("recall_count")
+                    and m["id"] not in seen]
     explore_pool.sort(key=lambda m: str(m.get("created_at") or ""),
                       reverse=True)
     for m in explore_pool[:MEMORY_EXPLORE_SLOTS]:
@@ -219,6 +223,12 @@ def _hybrid_inputs(device_id: str, character_id: str,
     try:
         if not database.memory_embedding_enabled(
                 device_id, character_id):
+            return None, {}
+        if embeddings.text_is_sensitive(query_text):
+            # Sensitive incoming letter never leaves for a query
+            # vector (embed_query re-checks as defence in depth).
+            embeddings._count(embeddings.COUNT_SKIPPED_SENSITIVE)
+            embeddings._count(embeddings.COUNT_FALLBACK)
             return None, {}
         target = embeddings.resolve_embedding_target()
         vectors = embeddings.load_vectors(
