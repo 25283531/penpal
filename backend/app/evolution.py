@@ -558,7 +558,9 @@ def _apply_llm_consolidation(device_id: str, character_id: str, data: dict,
                              summary_replace_lineage: bool = False,
                              source_summary_id: str | None = None,
                              evidence_letter_ids: list[int] | None = None,
-                             apply_summary: bool = True) -> dict:
+                             apply_summary: bool = True,
+                             source_memory_revisions: dict | None = None,
+                             ) -> dict:
     """Apply a schema-validated consolidation payload (see
     consolidation_schema). The banned/crisis/reflection/dedupe
     filters below stay as defence in depth: schema validity says
@@ -669,6 +671,36 @@ def _apply_llm_consolidation(device_id: str, character_id: str, data: dict,
                 # next consolidation re-arbitrates.
                 pass
         return done
+
+    def _supersede_writer(new_memory_id: int, targets: list[dict]):
+        """content_writer for commit_lineage_and_publish: retire
+        the old slot occupants inside the publish transaction,
+        so publish + supersede commit or roll back together — a
+        crash can no longer leave two active single-value facts
+        (dual-review supersede recovery). A CAS conflict rejects
+        the whole publish (job stays pending, fresh retry
+        re-arbitrates against current state)."""
+        pending = [t for t in targets if t["id"] != new_memory_id]
+        if not pending:
+            return None
+
+        def write(conn) -> None:
+            for old in pending:
+                try:
+                    database.supersede_memory_conn(
+                        conn, old["id"],
+                        superseded_by=new_memory_id,
+                        expected_current_revision_id=old.get(
+                            "current_revision_id"))
+                except database.MemoryCASConflict as exc:
+                    raise eligibility.PublishRejected(
+                        "supersede CAS conflict") from exc
+
+        return write
+
+    def _supersede_count(new_memory_id: int,
+                         targets: list[dict]) -> int:
+        return sum(1 for t in targets if t["id"] != new_memory_id)
     for item in (data.get("memories") or [])[:5]:
         if not isinstance(item, dict):
             continue
@@ -716,13 +748,18 @@ def _apply_llm_consolidation(device_id: str, character_id: str, data: dict,
                     if edge not in republish_snapshot:
                         republish_snapshot.update(
                             eligibility.snapshot_versions([edge]))
+                targets = []
+                if row.get("status") == "active":
+                    _, targets = _arbitration(item, text)
                 if eligibility.commit_lineage_and_publish(
                         row["id"], eligibility.TYPE_MEMORY,
-                        republish_sources, republish_snapshot):
+                        republish_sources, republish_snapshot,
+                        content_writer=_supersede_writer(
+                            row["id"], targets),
+                        expected_memory_revisions=
+                        source_memory_revisions):
                     published += 1
-                    if row.get("status") == "active":
-                        _, targets = _arbitration(item, text)
-                        superseded += _supersede_old(row["id"], targets)
+                    superseded += _supersede_count(row["id"], targets)
                 else:
                     publish_failed += 1
                     if eligibility.get_eligibility(
@@ -735,6 +772,13 @@ def _apply_llm_consolidation(device_id: str, character_id: str, data: dict,
                             row["id"], eligibility.TYPE_MEMORY,
                             eligibility.PENDING,
                             reason_code="publish_rejected")
+            elif row.get("status") == "active":
+                # Already-published duplicate: re-arbitrate so a
+                # crash between an earlier publish and its
+                # supersede (or any pre-existing double-active
+                # slot) converges on retry instead of persisting.
+                _, targets = _arbitration(item, text)
+                superseded += _supersede_old(row["id"], targets)
             continue
         raw_importance = item.get("importance")
         try:
@@ -779,11 +823,15 @@ def _apply_llm_consolidation(device_id: str, character_id: str, data: dict,
         if source_letter_ids is not None:
             if eligibility.commit_lineage_and_publish(
                     created["id"], eligibility.TYPE_MEMORY,
-                    memory_sources, snapshot):
+                    memory_sources, snapshot,
+                    content_writer=_supersede_writer(
+                        created["id"], supersede_targets),
+                    expected_memory_revisions=
+                    source_memory_revisions):
                 published += 1
-                # Supersede the old slot occupant only once the
-                # new fact is actually published/eligible.
-                superseded += _supersede_old(
+                # Supersede committed atomically with the
+                # publish (content_writer), never after it.
+                superseded += _supersede_count(
                     created["id"], supersede_targets)
             else:
                 publish_failed += 1
@@ -798,12 +846,17 @@ def _apply_llm_consolidation(device_id: str, character_id: str, data: dict,
                 created["id"], eligibility.TYPE_MEMORY, text)
             superseded += _supersede_old(
                 created["id"], supersede_targets)
-    # Correction proposals (定稿 §3.3): one backend transaction,
-    # targets verified against this tenant, CAS against the
-    # revisions that were current when apply started. Skipped
-    # (publish_failed, job stays pending) when a trigger letter is
-    # no longer eligible — a correction distilled from an
-    # invalidated letter must never land.
+    # Correction proposals (定稿 §3.3 + dual-review P0-2): ALL
+    # validation and lineage writing happens inside
+    # apply_correction_proposals' single transaction — source
+    # letters (user AND AI) against the generation snapshot,
+    # input memories against their prompt-stage revisions,
+    # lineage edges only for applied targets. Nothing is
+    # checked or patched up out here, and no error is swallowed.
+    # CAS expectations are the revisions the PROMPT showed
+    # (source_memory_revisions), never re-read at apply time, so
+    # a concurrent correction/user edit is disputed, not
+    # overwritten.
     proposals = [c for c in (data.get("corrections") or [])
                  if isinstance(c, dict)
                  and not _banned(str(c.get("text") or ""))
@@ -813,45 +866,36 @@ def _apply_llm_consolidation(device_id: str, character_id: str, data: dict,
         trigger_ids = list(evidence_letter_ids
                            if evidence_letter_ids is not None
                            else (source_letter_ids or []))
-        if source_letter_ids is not None and any(
-                not eligibility.is_eligible(
-                    lid, eligibility.TYPE_LETTER)
-                for lid in trigger_ids):
-            publish_failed += 1
-        else:
-            if source_memory_ids is not None:
-                shown = set(source_memory_ids)
-                proposals = [
-                    c if c.get("target_memory_id") in shown
-                    else {**c, "target_memory_id": -1}
-                    for c in proposals]
-            expected = {}
-            for c in proposals:
-                target = c.get("target_memory_id")
-                if isinstance(target, int) and target > 0:
-                    current = database.get_memory(target)
-                    if current is not None:
-                        expected[target] = current.get(
-                            "current_revision_id")
-            outcome = database.apply_correction_proposals(
-                device_id, character_id, proposals,
-                trigger_letter_ids=trigger_ids,
-                expected_revisions=expected)
-            corrections_applied = outcome["applied"]
-            corrections_pending = outcome["pending"]
-            for c in proposals:
-                target = c.get("target_memory_id")
-                if isinstance(target, int) and target > 0:
-                    eligibility.evaluate_text(
-                        target, eligibility.TYPE_MEMORY,
-                        str(c.get("text") or ""))
-                    for lid in trigger_ids:
-                        try:
-                            eligibility.add_lineage_edge(
-                                target, eligibility.TYPE_MEMORY,
-                                lid, eligibility.TYPE_LETTER)
-                        except Exception:
-                            pass
+        if source_memory_ids is not None:
+            shown = set(source_memory_ids)
+            proposals = [
+                c if c.get("target_memory_id") in shown
+                else {**c, "target_memory_id": -1}
+                for c in proposals]
+        expected = None
+        if source_memory_revisions is not None:
+            expected = {
+                int(mid): revision_id
+                for mid, revision_id
+                in source_memory_revisions.items()}
+        outcome = database.apply_correction_proposals(
+            device_id, character_id, proposals,
+            trigger_letter_ids=trigger_ids,
+            expected_revisions=expected,
+            source_letter_ids=source_letter_ids,
+            snapshot=snapshot,
+            expected_input_revisions=source_memory_revisions)
+        corrections_applied = outcome["applied"]
+        corrections_pending = outcome["pending"]
+        publish_failed += outcome.get("publish_failed", 0)
+        if outcome.get("applied_revisions") \
+                and source_memory_revisions is not None:
+            # Our own corrections legitimately moved these
+            # pointers; the summary publish below checks against
+            # the post-correction revisions, not the stale ones.
+            source_memory_revisions = {
+                **source_memory_revisions,
+                **outcome["applied_revisions"]}
     persona_updated = False
     summary = (str(data.get("persona_summary") or "").strip()
                if apply_summary else "")
@@ -884,7 +928,9 @@ def _apply_llm_consolidation(device_id: str, character_id: str, data: dict,
                     summary_sources, snapshot,
                     replace=summary_replace_lineage,
                     content_writer=_persona_summary_writer(
-                        device_id, character_id, summary, "llm")):
+                        device_id, character_id, summary, "llm"),
+                    expected_memory_revisions=
+                    source_memory_revisions):
                 persona_updated = True
             else:
                 publish_failed += 1
@@ -1082,6 +1128,13 @@ def _input_fingerprint(events: dict, memories: list[dict],
         "memory_hashes": {str(m["id"]): _h(
             f"{m.get('kind')}\x00{m.get('text') or ''}")
             for m in memories[:20]},
+        # Prompt-stage revision pointers: a memory corrected or
+        # superseded since generation (even back to identical
+        # text) invalidates reuse — the stored result was
+        # distilled against a different revision of the fact.
+        "memory_revision_ids": {
+            str(m["id"]): m.get("current_revision_id")
+            for m in memories[:20]},
         "source_summary_id": source_summary_id,
         "summary_hash": _h(old_summary or ""),
         "snapshot_versions": {
@@ -1121,9 +1174,15 @@ def _validated_reuse_ok(fingerprint, events: dict,
         fp_memories = [int(i) for i in
                        fingerprint["source_memory_ids"]]
         fp_mem_hashes = fingerprint.get("memory_hashes") or {}
+        fp_revisions = fingerprint.get("memory_revision_ids")
+        if not isinstance(fp_revisions, dict):
+            return False  # legacy fingerprint: fail closed
         for mid in fp_memories:
             if fp_mem_hashes.get(str(mid)) != \
                     cur_hashes["memory_hashes"].get(str(mid)):
+                return False
+            if fp_revisions.get(str(mid)) != \
+                    cur_hashes["memory_revision_ids"].get(str(mid)):
                 return False
         if fingerprint.get("source_summary_id") != source_summary_id:
             return False
@@ -1249,6 +1308,12 @@ def _structured_consolidation_job(device_id: str, character_id: str,
         device_id, character_id, data, language=language,
         source_letter_ids=source_letter_ids,
         source_memory_ids=[m["id"] for m in memories[:20]],
+        # Prompt-stage revision snapshot (the memories list IS
+        # what the prompt showed; validated-result reuse already
+        # proved these revisions match generation time).
+        source_memory_revisions={
+            int(m["id"]): m.get("current_revision_id")
+            for m in memories[:20]},
         snapshot=snapshot,
         summary_replace_lineage=summary_replace_lineage,
         source_summary_id=source_summary_id,
@@ -1335,21 +1400,42 @@ def _structured_consolidation(device_id: str, character_id: str,
                  "superseded": 0, "corrections_applied": 0,
                  "corrections_pending": 0}
     for index, group in enumerate(groups):
-        group_ids = {str(lt["id"]) for lt in group}
-        group_snapshot = None
-        if snapshot is not None:
-            group_snapshot = {
-                key: version for key, version in snapshot.items()
-                if key[1] != eligibility.TYPE_LETTER
-                or key[0] in group_ids}
         last = index == len(groups) - 1
+        # Dual-review P1-3: refresh the generation inputs before
+        # EVERY segment. Memories published/superseded/corrected
+        # by an earlier segment (or concurrently) must be what
+        # the next segment's prompt shows — reusing the stale
+        # list dedupes against ghosts, arbitrates against
+        # retired facts and CASes corrections on old revisions.
+        # Segment letters are re-gated too: a letter isolated
+        # (deletion_pending) or invalidated since the backlog
+        # was read never enters a later segment's prompt.
+        group = eligibility.filter_eligible_letters(group)
+        if not group:
+            aggregate["idempotent_replay"] = False
+            continue
+        segment_memories = eligibility.filter_eligible_memories(
+            database.list_memories(device_id, character_id))[:20]
+        if last:
+            persona = database.get_persona(device_id, character_id)
+            (segment_summary, segment_replace, segment_summary_id,
+             summary_snapshot_sources) = _old_summary_gate(
+                device_id, character_id,
+                persona.get("summary") or "")
+        else:
+            segment_summary, segment_replace = "", False
+            segment_summary_id, summary_snapshot_sources = None, []
+        segment_snapshot = eligibility.snapshot_versions(
+            [(lt["id"], eligibility.TYPE_LETTER) for lt in group]
+            + [(m["id"], eligibility.TYPE_MEMORY)
+               for m in segment_memories]
+            + summary_snapshot_sources)
         out = _structured_consolidation_job(
-            device_id, character_id, {"letters": group}, memories,
-            old_summary if last else "", language,
-            snapshot=group_snapshot,
-            summary_replace_lineage=summary_replace_lineage
-            if last else False,
-            source_summary_id=source_summary_id if last else None,
+            device_id, character_id, {"letters": group},
+            segment_memories, segment_summary, language,
+            snapshot=segment_snapshot,
+            summary_replace_lineage=segment_replace,
+            source_summary_id=segment_summary_id,
             apply_summary=last)
         aggregate["added"] += out.get("added", 0)
         aggregate["insight"] = aggregate["insight"] \
@@ -1651,7 +1737,12 @@ def run_consolidation(device_id: str, character_id: str, force: bool = False) ->
                             rule_sources, rule_snapshot, replace=True,
                             content_writer=_persona_summary_writer(
                                 device_id, character_id, rule_summary,
-                                "rule")):
+                                "rule"),
+                            expected_memory_revisions=(
+                                {int(rule_top[0]["id"]):
+                                 rule_top[0].get(
+                                     "current_revision_id")}
+                                if rule_top else None)):
                         persona_updated = True
                 else:
                     eligibility.evaluate_text(

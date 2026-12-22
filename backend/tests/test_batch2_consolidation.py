@@ -231,7 +231,8 @@ def test_correction_proposal_applied_with_log():
         trigger_letter_ids=[letter["id"]],
         expected_revisions={
             memory["id"]: memory["current_revision_id"]})
-    assert outcome == {"applied": 1, "pending": 0}
+    assert outcome["applied"] == 1 and outcome["pending"] == 0
+    assert outcome["publish_failed"] == 0
     current = database.get_memory(memory["id"])
     assert current["text"] == "他在吉隆坡工作"
     assert current["confidence"] == "high"
@@ -261,7 +262,8 @@ def test_correction_foreign_target_pending():
           "correction_type": "correction"},
          {"target_memory_id": 999999, "text": "不存在的",
           "correction_type": "correction"}])
-    assert outcome == {"applied": 0, "pending": 2}
+    assert outcome["applied"] == 0 and outcome["pending"] == 2
+    assert outcome["publish_failed"] == 0
     assert database.get_memory(foreign["id"])["text"] == "别人的记忆"
     with database.connect() as conn:
         results = [r[0] for r in conn.execute(
@@ -280,7 +282,8 @@ def test_correction_cas_mismatch_disputed():
           "correction_type": "correction"}],
         expected_revisions={
             memory["id"]: memory["current_revision_id"]})
-    assert outcome == {"applied": 0, "pending": 1}
+    assert outcome["applied"] == 0 and outcome["pending"] == 1
+    assert outcome["publish_failed"] == 0
     assert database.get_memory(memory["id"])["text"] == "已被别人改过"
     with database.connect() as conn:
         result = conn.execute(

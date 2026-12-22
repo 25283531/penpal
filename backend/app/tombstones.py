@@ -377,10 +377,30 @@ class ObjectIndependentStore:
         prefix = self.cfg["prefix"]
         return f"{prefix}/{name}" if prefix else name
 
+    @staticmethod
+    def _canonical_query(query) -> str:
+        """SigV4 canonical query string: parameters sorted by
+        name (then value), each name/value URI-encoded with
+        quote(safe='') — space is %20, never the '+' that
+        urlencode/quote_plus would produce, and '/' inside a
+        prefix/token is %2F. The exact same string goes on the
+        wire and into the canonical request."""
+        if not query:
+            return ""
+        pairs = (list(query.items()) if isinstance(query, dict)
+                 else urllib.parse.parse_qsl(
+                     query, keep_blank_values=True))
+        encoded = sorted(
+            (urllib.parse.quote(str(k), safe=""),
+             urllib.parse.quote(str(v), safe=""))
+            for k, v in pairs)
+        return "&".join(f"{k}={v}" for k, v in encoded)
+
     def _request(self, method: str, key: str,
                  body: bytes | None = None,
-                 query: str = "") -> tuple[int, bytes]:
+                 query="") -> tuple[int, bytes]:
         cfg = self.cfg
+        query = self._canonical_query(query)
         host = urllib.parse.urlparse(cfg["endpoint"]).netloc
         path = "/" + cfg["bucket"] + "/" + urllib.parse.quote(key)
         url = cfg["endpoint"] + path + (("?" + query) if query else "")
@@ -446,7 +466,14 @@ class ObjectIndependentStore:
             raise TombstoneHardBlock(
                 f"independent object {name} is corrupt; manual "
                 "recovery") from exc
-        return value if isinstance(value, dict) else None
+        if not isinstance(value, dict):
+            # A list/scalar where a record/manifest/high-water
+            # object belongs is corruption, not absence: treating
+            # it as None would mask a lost committed tombstone.
+            raise TombstoneHardBlock(
+                f"independent object {name} is not a JSON object; "
+                "manual recovery")
+        return value
 
     def _put_json(self, name: str, payload: dict) -> None:
         body = json.dumps(payload, ensure_ascii=False,
@@ -468,33 +495,54 @@ class ObjectIndependentStore:
                             "updated_at": _now_iso()})
 
     def read_records(self) -> tuple[list[dict], dict | None]:
-        # List tombstone objects, then GET each. A record object is
-        # immutable once PUT; there is no EOF-partial state, so the
-        # partial slot is always None here.
+        # List tombstone objects (ListObjectsV2, following
+        # IsTruncated/NextContinuationToken pagination — a
+        # truncated first page must never hide committed
+        # tombstones), then GET each. A record object is
+        # immutable once PUT; there is no EOF-partial state, so
+        # the partial slot is always None here.
         prefix = self._key("tombstones/")
-        query = urllib.parse.urlencode(
-            {"list-type": "2", "prefix": prefix})
-        # ListObjectsV2 is a bucket-level GET: key is empty.
-        status, body = self._list_bucket(query)
-        if status == 404:
-            return [], None
-        if status != 200:
-            raise DeletionNotCommitted(
-                f"independent object store LIST -> {status}; "
-                "deletion not committed")
-        keys = []
-        try:
-            root = ET.fromstring(body)
+        keys: list[str] = []
+        continuation = None
+        while True:
+            query = {"list-type": "2", "prefix": prefix}
+            if continuation:
+                query["continuation-token"] = continuation
+            # ListObjectsV2 is a bucket-level GET: key is empty.
+            status, body = self._list_bucket(query)
+            if status == 404:
+                return [], None
+            if status != 200:
+                raise DeletionNotCommitted(
+                    f"independent object store LIST -> {status}; "
+                    "deletion not committed")
+            try:
+                root = ET.fromstring(body)
+            except ET.ParseError as exc:
+                raise TombstoneHardBlock(
+                    "independent object store LIST response is not "
+                    "valid XML; manual recovery") from exc
+            truncated = False
+            next_token = None
             for elem in root.iter():
-                if elem.tag.endswith("}Key") or elem.tag == "Key":
-                    if elem.text:
-                        keys.append(elem.text)
-        except ET.ParseError as exc:
-            raise TombstoneHardBlock(
-                "independent object store LIST response is not "
-                "valid XML; manual recovery") from exc
+                tag = elem.tag.rsplit("}", 1)[-1]
+                if tag == "Key" and elem.text:
+                    keys.append(elem.text)
+                elif tag == "IsTruncated":
+                    truncated = (elem.text or "").strip().lower() \
+                        == "true"
+                elif tag == "NextContinuationToken":
+                    next_token = elem.text
+            if not truncated:
+                break
+            if not next_token or next_token == continuation:
+                raise TombstoneHardBlock(
+                    "independent object store LIST is truncated "
+                    "without a usable NextContinuationToken; "
+                    "manual recovery")
+            continuation = next_token
         records = []
-        for key in sorted(keys):
+        for key in sorted(set(keys)):
             name = key[len(self._key("")):] \
                 if key.startswith(self._key("")) else key
             payload = self._get_json(name)
@@ -672,6 +720,22 @@ def _load_state(store) -> dict:
                 f"committed tombstone sequence {seq} is missing "
                 f"(independent checkpoint {checkpoint}); manual "
                 "recovery")
+    # Verify the independent domain ON ITS OWN (dual-review):
+    # a committed sequence present only locally means the
+    # independent copy was lost and the local file was masking
+    # it. That is repairable from the HMAC-valid local record
+    # (re-append + manifest republish in _fill_waste_and_
+    # continue); it is never silently accepted as-is. The
+    # mirror-image local loss is repaired the same way.
+    independent_seqs = {r["sequence_no"]
+                        for r in independent_records}
+    local_seqs = {r["sequence_no"] for r in local_records}
+    independent_missing_committed = [
+        seq for seq in range(1, checkpoint + 1)
+        if seq not in independent_seqs]
+    local_missing_committed = [
+        seq for seq in range(1, checkpoint + 1)
+        if seq not in local_seqs]
     return {
         "keys": keys,
         "manifest": manifest,
@@ -684,6 +748,9 @@ def _load_state(store) -> dict:
         "independent_records": independent_records,
         "local_partial": local_partial,
         "independent_partial": independent_partial,
+        "independent_missing_committed":
+            independent_missing_committed,
+        "local_missing_committed": local_missing_committed,
     }
 
 
@@ -750,6 +817,21 @@ def _fill_waste_and_continue(state: dict, store, erase,
     high_water = max(state["independent_highwater"],
                      state["local_highwater"], checkpoint,
                      max(records, default=0))
+    # Repair a one-sided loss of committed records before
+    # anything else: re-append the HMAC-valid surviving copy to
+    # the side that lost it. Failure here (independent domain
+    # unreachable) is DeletionNotCommitted — the caller isolates
+    # and does not report success.
+    repaired = False
+    for seq in state.get("independent_missing_committed") or []:
+        store.append_record(records[seq])
+        repaired = True
+    for seq in state.get("local_missing_committed") or []:
+        _append_record(local_dir() / LOCAL_TOMBSTONES, records[seq])
+        repaired = True
+    if state["independent_highwater"] < high_water:
+        store.write_highwater(high_water)
+        repaired = True
     # Waste numbers: reserved (<= high-water) with no record. Fill
     # with signed aborts BEFORE the checkpoint may pass them.
     waste = [seq for seq in range(checkpoint + 1, high_water + 1)
@@ -765,6 +847,11 @@ def _fill_waste_and_continue(state: dict, store, erase,
     while target + 1 in records:
         target += 1
     if target == checkpoint and not new_records:
+        if repaired and checkpoint:
+            # Republish the manifest over the repaired records
+            # so the independent domain is self-consistent again.
+            store.publish_manifest(
+                _manifest_payload(checkpoint, high_water, records))
         # Nothing to commit; still replay committed erasures
         # (idempotent) and refresh the mirror.
         for seq in range(1, checkpoint + 1):

@@ -128,3 +128,38 @@ medium；剩 0 封降 low+disputed）→ 变化追加 `evidence_removed` 版
 - 状态查看：`tombstones.status()`（模式/水位，不含记录内容）。
 - 部署 env 见 `deploy/slowfriend-sg/docker-compose.yml` 注释；
   未配置对象存储时删除承诺按上文降级口径。
+
+## 双审修复（2026-12-22，PR #17 复核轮）
+
+- 删除 pending 隔离：信件/记忆删除未提交时，本体与全部派生对象
+  （lineage 后代、证据引用记忆、persona 摘要）立即标
+  `pending/deletion_pending` 阻断上下文与提炼；删信提交后派生记忆
+  按剩余证据重评并恢复，摘要保持 pending 待重发。危机 ineligible
+  永不被降为 pending。
+- 纠正 proposal 原子门：全部源信件（用户+AI）资格+快照版本、输入
+  记忆 prompt 阶段 revision、纠正目标资格在
+  `apply_correction_proposals` 同一事务内校验，失败整批回滚计
+  publish_failed 走 pending；lineage 边仅为实际 applied 的目标在
+  同事务写入。CAS 期望值是 prompt 展示的 revision，不在应用时重读。
+  多值 fact_key 纠正须 subject 一致（不得改归属、无 subject 不落、
+  单值带 subject 不落）；非活跃目标不复活。
+- 提炼输入 revision 快照：publish 事务内比对输入记忆
+  current_revision_id（纠正/supersede 不 bump 资格版本），
+  validated result 指纹含 revision，变化即弃用重生成。
+  分段提炼（>12000 字符）每段前刷新 memories、信件资格与快照。
+- supersede 原子化与恢复：旧事实退役在新事实 publish 事务内完成
+  （CAS 冲突整批回滚）；dedupe 重试重仲裁；启动恢复把单值槽位
+  双 active 收敛为一（valid_from/system_from/id 定胜负，幂等）、
+  无 active 且后继缺失时恢复最新 superseded。
+- 删信重评不复活 superseded/historical/resolved；user_edit 新版
+  继承上一版 memory_sources 证据。
+- 对象存储：ListObjectsV2 分页（IsTruncated/
+  NextContinuationToken）、SigV4 query 排序+`quote(safe='')`、
+  非 dict JSON 硬阻断；独立域单独核验 seq≤checkpoint，单侧丢失
+  从 HMAC 有效副本补写并重发 manifest，本地不得掩盖独立域丢失。
+- `memory_usage`/`correction_log` 租户复合外键（含存量重建迁移：
+  孤儿指针净化、外国纠正目标记入无 FK 的
+  `attempted_target_memory_id`）；账号合并 memory_settings 取
+  `MAX(disabled_all)` fail-closed。
+- 运营 importance 留 memories 不 mint revision 的口径经双审同意，
+  本轮未改。

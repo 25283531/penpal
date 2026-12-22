@@ -118,6 +118,14 @@ class LineageCycleError(ValueError):
     """Adding the edge would close a cycle in the lineage DAG."""
 
 
+class PublishRejected(RuntimeError):
+    """A content_writer rejects the publish (e.g. a supersede CAS
+    conflict inside the publish transaction): commit_lineage_and_
+    publish rolls everything back and returns False instead of
+    propagating, so the caller counts a publish failure and the
+    job stays pending for a fresh-snapshot retry."""
+
+
 def persona_summary_id(device_id: str, character_id: str) -> str:
     """Derived-object id for the per-(device, character) summary."""
     return f"{device_id}:{character_id}"
@@ -767,6 +775,82 @@ def publish_derived(derived_id, derived_type: str,
         conn.close()
 
 
+# ---- conn-level helpers for callers that already hold a write
+# transaction (correction proposals: source validation, lineage
+# edges and the revision append must commit or roll back together;
+# opening a second connection there would deadlock / break
+# atomicity). Caller owns the transaction and must have ensured
+# the tables exist before BEGIN IMMEDIATE. ----
+
+def validate_sources_conn(conn, sources, snapshot) -> bool:
+    """True iff every source is effectively eligible AND its
+    current eligibility_version equals the generation snapshot.
+    A source missing from the snapshot fails closed."""
+    snap = {(_norm_id(sid), _norm_type(stype)): version
+            for (sid, stype), version in (snapshot or {}).items()}
+    for sid, stype in sources:
+        key = (_norm_id(sid), _norm_type(stype))
+        if _effective(conn, key[0], key[1], frozenset()) != ELIGIBLE:
+            return False
+        row = _get_row(conn, key[0], key[1])
+        current = row["eligibility_version"] if row else None
+        if key not in snap or snap[key] != current:
+            return False
+    return True
+
+
+def validate_memory_revisions_conn(conn, expected) -> bool:
+    """True iff every input memory's current_revision_id still
+    equals the revision seen when the prompt was built (Batch 2
+    review: eligibility versions do not move when a memory is
+    corrected/superseded, so the revision pointer is the TOCTOU
+    guard for distillation inputs). Missing memory fails closed;
+    an expected None matches only a still-NULL pointer."""
+    for memory_id, revision_id in (expected or {}).items():
+        row = conn.execute(
+            "SELECT current_revision_id FROM memories WHERE id = ?",
+            (int(memory_id),)).fetchone()
+        if row is None or row[0] != revision_id:
+            return False
+    return True
+
+
+def add_lineage_edge_conn(conn, derived_id, derived_type: str,
+                          source_id, source_type: str) -> bool:
+    """add_lineage_edge inside the caller's transaction. Raises
+    LineageCycleError on a cycle (caller rolls back); tightens
+    the derived record when the new source is not eligible."""
+    did, dtype = _norm_id(derived_id), _norm_type(derived_type)
+    sid, stype = _norm_id(source_id), _norm_type(source_type)
+    if _would_cycle(conn, did, dtype, sid, stype):
+        raise LineageCycleError(
+            f"lineage edge {dtype}:{did} <- {stype}:{sid}"
+            " would close a cycle")
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO content_lineage"
+        " (derived_id, derived_type, source_id, source_type,"
+        "  created_at) VALUES (?, ?, ?, ?, ?)",
+        (did, dtype, sid, stype, _now_iso()))
+    inherited = _inheritance(conn, did, dtype)
+    if inherited != ELIGIBLE:
+        _set_if_stricter(
+            conn, did, dtype, inherited,
+            RISK_CRISIS if inherited == INELIGIBLE else RISK_UNKNOWN,
+            "lineage_source_not_eligible")
+        if inherited == INELIGIBLE:
+            _invalidate_descendants_conn(
+                conn, did, dtype, "source_invalidated")
+    return cur.rowcount > 0
+
+
+def evaluate_text_conn(conn, source_id, source_type: str,
+                       text: str | None) -> dict:
+    """evaluate_text inside the caller's transaction."""
+    return _evaluate_conn(
+        conn, _norm_id(source_id), _norm_type(source_type),
+        crisis.contains_crisis_content(text), "crisis_content")
+
+
 def _would_cycle(conn, derived_id: str, derived_type: str,
                  source_id: str, source_type: str) -> bool:
     """True if source transitively derives from derived (adding
@@ -789,7 +873,8 @@ def _would_cycle(conn, derived_id: str, derived_type: str,
 def commit_lineage_and_publish(derived_id, derived_type: str,
                                new_sources, snapshot: dict | None,
                                replace: bool = False,
-                               content_writer=None) -> bool:
+                               content_writer=None,
+                               expected_memory_revisions=None) -> bool:
     """Atomically replace/extend lineage AND publish (review P0-1).
 
     One BEGIN IMMEDIATE transaction: first validate every source
@@ -843,6 +928,14 @@ def commit_lineage_and_publish(derived_id, derived_type: str,
                 current = row["eligibility_version"] if row else None
                 if (sid, stype) not in snap or snap[(sid, stype)] != current:
                     return False
+            # Input-memory revision snapshot (TOCTOU): a memory
+            # corrected/superseded during generation does not bump
+            # its eligibility version, so compare the revision
+            # pointer itself, inside this same transaction.
+            if expected_memory_revisions and not \
+                    validate_memory_revisions_conn(
+                        conn, expected_memory_revisions):
+                return False
             if replace:
                 conn.execute(
                     "DELETE FROM content_lineage"
@@ -861,6 +954,8 @@ def commit_lineage_and_publish(derived_id, derived_type: str,
                 # content write the writer already made.
                 content_writer(conn)
             return True
+    except PublishRejected:
+        return False
     except sqlite3.Error:
         return False
     finally:
