@@ -505,9 +505,9 @@ def _validate_settings(values: dict) -> dict[str, str]:
             except (TypeError, ValueError):
                 raise ApiError(400, "invalid_review_timeout",
                                "review timeout must be an integer")
-            if not 1 <= n <= 5:
+            if not 2 <= n <= 30:
                 raise ApiError(400, "invalid_review_timeout",
-                               "review timeout must be 1-5 seconds")
+                               "review timeout must be 2-30 seconds")
             cleaned[key] = str(n)
         elif key == "llm.default_provider":
             val = str(raw).strip()

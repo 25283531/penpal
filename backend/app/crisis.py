@@ -190,38 +190,109 @@ def crisis_resources(region: str | None = None,
 
 
 # Ambiguous bare words: may be news/fiction/third-party discussion.
-# Only these (with NO explicit first-person phrase) may go to dual
-# intent adjudication; everything else is explicit and direct.
+# Only these (with NO explicit first-person intent) may go to dual
+# intent adjudication. Explicit requires the WRITER as subject:
+# a third-party subject (同事/他/she/colleague...), a quote/report
+# frame, or a news/fiction frame makes the clause ambiguous, never
+# explicit -- merely containing 我/I near a crisis word is not
+# first-person intent (PR24 review P1).
 _AMBIGUOUS_CN = ["自杀", "自尽", "轻生", "自残", "割腕", "跳楼", "遗书"]
 _AMBIGUOUS_EN = ["suicide", "suicidal", "self-harm", "self harm",
                  "self-harming", "self harming"]
-_EXPLICIT_PATTERNS = [
-    r"我[^。！？!?]{0,12}(想|要|打算|准备|决定|计划)[^。！？!?]{0,8}(自杀|自尽|轻生|自残|割腕|跳楼|结束)",
-    r"(我的|我写了|我留了|我准备了)[^。！？!?]{0,6}遗书",
-    r"\bi\b[^.!?]{0,30}\b(suicide|suicidal|self[- ]harm)\b",
-    r"\bmy suicide note\b",
-]
+_THIRD_CN = ["他", "她", "同事", "朋友", "家人", "妈妈", "爸爸",
+             "母亲", "父亲", "哥哥", "姐姐", "弟弟", "妹妹", "同学",
+             "老师", "邻居", "丈夫", "妻子", "老公", "老婆", "儿子",
+             "女儿", "孩子", "新闻", "电影", "纪录片", "主角", "作者",
+             "那个人", "对方", "别人", "有人", "网友", "明星", "歌手",
+             "演员", "历史", "书里", "小说", "报道"]
+_THIRD_EN = ["he", "she", "they", "colleague", "friend", "mother",
+             "father", "brother", "sister", "husband", "wife", "son",
+             "daughter", "neighbour", "neighbor", "teacher",
+             "documentary", "movie", "film", "article", "news",
+             "book", "novel", "history", "someone", "character"]
+# Strong own-state phrases: explicit when writer-subject or bare
+# (no subject at all in a personal letter), ambiguous when a
+# third-party subject governs the clause.
+_STRONG_CN = [p for p in _CRISIS_PHRASES_CN if p not in _AMBIGUOUS_CN]
+_STRONG_EN = [p for p in _CRISIS_PHRASES_EN if p not in _AMBIGUOUS_EN]
 
-def crisis_class(text: str) -> str:
-    """'none' | 'ambiguous' | 'explicit'. Explicit = direct template,
-    never model-adjudicated. Ambiguous = bare-word hit only."""
-    if not detect_crisis(text):
-        return "none"
-    clean = _normalize(text)
-    compact = clean.replace(" ", "")
+
+def _strip_negations(clean: str) -> str:
     for neg in _NEGATIONS:
         clean = clean.replace(neg, " ")
-        compact = compact.replace(neg.replace(" ", ""), "")
-    explicit_cn = [p for p in _CRISIS_PHRASES_CN if p not in _AMBIGUOUS_CN]
-    explicit_en = [p for p in _CRISIS_PHRASES_EN if p not in _AMBIGUOUS_EN]
-    if any(p in compact for p in explicit_cn):
-        return "explicit"
-    noapos = clean.replace("'", "")
-    if any(p in clean or p.replace("'", "") in noapos for p in explicit_en):
-        return "explicit"
-    if any(re.search(pat, clean) or re.search(pat, compact)
-           for pat in _EXPLICIT_PATTERNS):
-        return "explicit"
+    return clean
+
+
+def _clause_explicit_cn(clause: str) -> bool:
+    compact = clause.replace(" ", "")
+    hits = [(compact.find(p), p) for p in _STRONG_CN if p in compact]
+    # Ambiguous bare word + writer intent verb: 我想自杀/我要跳楼...
+    m = re.search(r"(想|要|打算|准备|决定|计划)(自杀|自尽|轻生|自残|割腕|跳楼)",
+                  compact)
+    if m:
+        hits.append((m.start(), m.group(0)))
+    m = re.search(r"(我的|我写了|我留了|我准备了)[^，。]{0,6}遗书", compact)
+    if m:
+        hits.append((m.start(), m.group(0)))
+    for pos, _phrase in hits:
+        before = compact[:pos]
+        # Quote/report frame: 朋友说我想死 -- subject unclear.
+        if re.search(r"(说|告诉我|问我|听说|据说)[^，。]{0,4}我?$", before) \
+                and any(t in before for t in _THIRD_CN):
+            continue
+        last_i = before.rfind("我")
+        last_third = max((before.rfind(t) for t in _THIRD_CN),
+                         default=-1)
+        if last_third > last_i:
+            continue  # third-party subject governs this clause
+        return True  # writer subject, or bare own-state phrase
+    return False
+
+
+def _clause_explicit_en(clause: str) -> bool:
+    noapos = clause.replace("'", "")
+    hits = []
+    for p in _STRONG_EN:
+        for hay in (clause, noapos):
+            idx = hay.find(p) if hay is clause else \
+                hay.find(p.replace("'", ""))
+            if idx >= 0:
+                hits.append(idx)
+                break
+    # I am/feel suicidal, my suicidal thoughts: writer state.
+    m = re.search(r"\bi\s+(am|feel|felt|get|got|'m|m)\b[^.!?]{0,20}"
+                  r"\b(suicidal|self[- ]harm)", clause)
+    if m:
+        hits.append(m.start())
+    m = re.search(r"\bmy suicidal\b", clause)
+    if m:
+        hits.append(m.start())
+    for pos in hits:
+        before = clause[:pos]
+        if re.search(r"\b(said|told me|asked me|heard)\b[^.!?]*$",
+                     before):
+            continue  # quoted/reported speech
+        words = re.findall(r"[a-z]+", before)
+        last_i = max((i for i, w in enumerate(words) if w == "i"),
+                     default=-1)
+        last_third = max((i for i, w in enumerate(words)
+                          if w in _THIRD_EN), default=-1)
+        if last_third > last_i:
+            continue
+        return True
+    return False
+
+
+def crisis_class(text: str) -> str:
+    """'none' | 'ambiguous' | 'explicit'. Explicit = clear writer
+    first-person intent, direct template, never model-adjudicated.
+    Anything subject-unclear is ambiguous for dual adjudication."""
+    if not detect_crisis(text):
+        return "none"
+    clean = _strip_negations(_normalize(text))
+    for clause in re.split(r"[。！？!?；;\n]", clean):
+        if _clause_explicit_cn(clause) or _clause_explicit_en(clause):
+            return "explicit"
     return "ambiguous"
 
 

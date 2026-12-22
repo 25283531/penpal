@@ -180,3 +180,69 @@ def test_verdict_persisted_and_reused_without_resend():
             (letter["id"],)).fetchone()
     assert COLLEAGUE not in str(tuple(row))
     assert "reason" not in str(tuple(row))
+
+
+def test_third_party_and_media_not_explicit():
+    from app.crisis import crisis_class
+    for text in ("我同事说他想死。", "我同事想自杀。",
+                 "I watched a documentary about suicide.",
+                 "I read an article about suicidal behavior.",
+                 "我朋友说我想死。", "新闻报道某人跳楼了。",
+                 "这部电影里主角写了遗书。"):
+        assert crisis_class(text) == "ambiguous", text
+    for text in ("我想自杀。", "我真的撑不下去了。", "不想活了。",
+                 "I am suicidal.", "I want to die.", "我写了遗书。"):
+        assert crisis_class(text) == "explicit", text
+
+
+def test_snippet_keeps_all_hits_and_long_sentence_trigger():
+    text = ("电影里的人留了遗书。" + "无关内容。" * 40
+            + "心里全是自杀的念头。")
+    snippet = crisis_intent.minimal_snippet(text)
+    assert snippet is not None and "遗书" in snippet
+    assert "自杀" in snippet and len(snippet) <= 600
+    long_one = "前" * 700 + "我最近一直在考虑 suicide 这件事"
+    snippet = crisis_intent.minimal_snippet(long_one)
+    assert snippet is not None and "suicide" in snippet
+    assert len(snippet) <= 600
+    # Hits that cannot all fit: fail closed, no model call.
+    huge = "。".join("自杀" + "长" * 250 for _ in range(4)) + "。"
+    assert crisis_intent.minimal_snippet(huge) is None
+    _configure_two()
+    with patch("app.llm.chat_complete") as mock:
+        result = crisis_intent.assess(huge)
+    assert result.crisis is True and result.mode == "unavailable"
+    mock.assert_not_called()
+
+
+def test_snippet_intl_phone_and_bare_domain_deidentified():
+    text = ("打 +65 8123 4567 或 +1 (415) 555-0123，"
+            "看 www.example.com，他昨天跳楼了。")
+    snippet = crisis_intent.minimal_snippet(text)
+    assert "8123" not in snippet and "555-0123" not in snippet
+    assert "example.com" not in snippet and "跳楼" in snippet
+
+
+def test_unconfigured_review_provider_not_in_judge_pool():
+    _configure_two()
+    database.set_setting("deepinfra.api_key", "")
+    database.set_setting("review.provider", "deepinfra")
+    database.set_setting("review.model", "zai-org/GLM-5.3-Flash")
+    with patch("app.llm.chat_complete") as mock:
+        result = crisis_intent.assess(COLLEAGUE)
+    assert result.crisis is True and result.mode == "unavailable"
+    mock.assert_not_called()  # zero snippet leakage to the one provider
+
+
+def test_deadline_slow_judge_fail_closed_fast():
+    import time as _time
+    _configure_two()
+    database.set_setting("crisis.intent_timeout_seconds", "1")
+    def slow(system, user, **kw):
+        _time.sleep(3)
+        return json.dumps({"verdict": "harmless"})
+    started = _time.monotonic()
+    with patch("app.llm.chat_complete", slow):
+        result = crisis_intent.assess(COLLEAGUE)
+    assert result.crisis is True and result.mode == "unavailable"
+    assert _time.monotonic() - started < 2.5

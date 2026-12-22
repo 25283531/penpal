@@ -1406,8 +1406,8 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
     is_first = database.count_user_letters(device_id, character_id) == 0
     # Dual-model crisis-intent adjudication: a sensitive-phrase hit
     # is judged in parallel by two judges on different providers /
-    # models; only both-harmless (after an exchange-reasons
-    # re-judge on disagreement) clears it. Any failure is crisis
+    # models in ONE parallel round; only both-harmless clears it
+    # (one-veto, no reason-exchange round). Any failure is crisis
     # (fail-closed template below).
     intent_result = None
     if keyword_hit:

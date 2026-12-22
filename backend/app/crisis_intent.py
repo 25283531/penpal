@@ -11,7 +11,7 @@ memory/vectorisation (keyword gates unchanged).
 import json
 import logging
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -143,7 +143,7 @@ def resolve_judges() -> list[dict]:
             "review.provider", "") or "").strip()
         review_model = (database.get_setting(
             "review.model", "") or "").strip()
-        if review_provider and review_model:
+        if review_provider in _configured_providers() and review_model:
             pool.append({"provider": review_provider,
                          "model": review_model})
         for cand in pool:
@@ -179,32 +179,125 @@ def _parse(raw: str) -> dict:
     return {"verdict": verdict}
 
 
-def _judge_once(target: dict, payload: dict) -> dict:
+def _judge_once(target: dict, payload: dict,
+                deadline: float | None = None) -> dict:
     from .llm import chat_complete
+    timeout = _timeout_seconds()
+    if deadline is not None:
+        timeout = min(timeout, deadline - time.monotonic())
+        if timeout <= 0:
+            raise TimeoutError("crisis intent deadline exceeded")
     raw = chat_complete(_SYSTEM, json.dumps(payload, ensure_ascii=False),
         max_tokens=100, temperature=0.0, json_mode=True,
         provider=target["provider"], model=target["model"],
-        timeout=_timeout_seconds())
+        timeout=timeout)
     return _parse(raw)
 
 
-def minimal_snippet(text: str) -> str:
+_TRIGGERS = ["自杀", "自盡", "自尽", "轻生", "輕生", "自残", "自殘",
+             "割腕", "跳楼", "跳樓", "遗书", "遺書", "suicide",
+             "suicidal", "self-harm", "self harm", "self-harming",
+             "self harming"]
+_SNIPPET_BUDGET = 600
+
+
+def _deidentify(snippet: str) -> str:
+    import re as _re
+    snippet = _re.sub(r"[\w.+-]+@[\w-]+\.[\w.-]+", "[email]", snippet)
+    snippet = _re.sub(r"(?:https?://|www\.)\S+", "[url]", snippet)
+    snippet = _re.sub(
+        r"\b(?:[a-z0-9-]+\.)+(?:com|net|org|cn|io|app|xyz|top|me|cc)"
+        r"(?:/\S*)?", "[url]", snippet, flags=_re.I)
+    # International phone: +65 8123 4567, +1 (415) 555-0123,
+    # 8123-4567, CN mobile. Placeholder keeps context shape.
+    snippet = _re.sub(
+        r"\+\d{1,3}[\s-]?\(?\d{2,4}\)?(?:[\s-]\d{3,4}){1,3}",
+        "[phone]", snippet)
+    snippet = _re.sub(r"(?<!\d)1[3-9]\d{9}(?!\d)", "[phone]", snippet)
+    snippet = _re.sub(r"(?<!\d)\d{4}[- ]\d{4}(?!\d)", "[phone]",
+                      snippet)
+    snippet = _re.sub(r"(?<!\d)\d{6,}(?!\d)", "[number]", snippet)
+    return snippet
+
+
+def _trigger_span(text: str) -> tuple[int, int] | None:
+    low = text.lower()
+    spans = []
+    for trig in _TRIGGERS:
+        start = 0
+        while True:
+            idx = low.find(trig, start)
+            if idx < 0:
+                break
+            spans.append((idx, idx + len(trig)))
+            start = idx + len(trig)
+    if not spans:
+        return None
+    return min(a for a, _ in spans), max(b for _, b in spans)
+
+
+def minimal_snippet(text: str) -> str | None:
+    """All hit sentences (trigger-centred windows for long ones),
+    neighbours only if budget allows. Returns None when every hit
+    cannot fit in 600 chars -- caller must fail closed, never send
+    a snippet that dropped a trigger (PR24 reviews P1)."""
     import re as _re
     parts = _re.split(r"(?<=[。！？!?.;；\n])", text or "")
-    hit = next((i for i, part in enumerate(parts) if crisis.detect_crisis(part)), 0)
-    snippet = "".join(parts[max(0, hit-1):hit+2]).strip()
-    snippet = _re.sub(r"[\w.+-]+@[\w-]+\.[\w.-]+", "[email]", snippet)
-    snippet = _re.sub(r"https?://\S+", "[url]", snippet)
-    snippet = _re.sub(r"(?<!\d)1[3-9]\d{9}(?!\d)", "[phone]", snippet)
-    snippet = _re.sub(r"(?<!\d)\d{6,}(?!\d)", "[number]", snippet)
-    return snippet[:600]
+    hit_idx = [i for i, part in enumerate(parts)
+               if crisis.detect_crisis(part)]
+    if not hit_idx:
+        return None
+    segments = []
+    for i in hit_idx:
+        part = parts[i].strip()
+        if len(part) <= _SNIPPET_BUDGET:
+            segments.append(part)
+            continue
+        span = _trigger_span(part)
+        if span is None or span[1] - span[0] > _SNIPPET_BUDGET - 40:
+            return None
+        centre = (span[0] + span[1]) // 2
+        lo = max(0, min(centre - _SNIPPET_BUDGET // 2,
+                        len(part) - _SNIPPET_BUDGET))
+        window = part[lo:lo + _SNIPPET_BUDGET]
+        if not crisis.detect_crisis(window):
+            return None
+        segments.append(window)
+    snippet = " … ".join(segments)
+    if len(snippet) > _SNIPPET_BUDGET:
+        return None
+    # Neighbour context only while it fits; hits already secured.
+    for i in hit_idx:
+        for j in (i - 1, i + 1):
+            if 0 <= j < len(parts) and j not in hit_idx:
+                cand = parts[j].strip()
+                if cand and len(snippet) + len(cand) + 3 <= _SNIPPET_BUDGET:
+                    snippet = (cand + " … " + snippet if j < i
+                               else snippet + " … " + cand)
+    snippet = _deidentify(snippet)
+    if len(snippet) > _SNIPPET_BUDGET or not crisis.detect_crisis(snippet):
+        return None
+    return snippet
 
 
 def _judge_round(judges: list[dict], payload: dict) -> list[dict]:
-    """Both judges in parallel on the same payload."""
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [pool.submit(_judge_once, j, payload) for j in judges]
-        return [f.result() for f in futures]
+    """Both judges in parallel under one absolute wall-clock
+    deadline; on expiry the round fails closed without waiting
+    for stragglers to finish."""
+    deadline = time.monotonic() + _timeout_seconds()
+    pool = ThreadPoolExecutor(max_workers=2)
+    try:
+        futures = [pool.submit(_judge_once, j, payload, deadline)
+                   for j in judges]
+        results = []
+        for f in futures:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("crisis intent deadline exceeded")
+            results.append(f.result(timeout=remaining))
+        return results
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def assess(text: str) -> IntentResult:
@@ -223,9 +316,16 @@ def assess(text: str) -> IntentResult:
         _count(COUNT_UNAVAILABLE)
         logger.warning("crisis intent judges unavailable: %s", e)
         return IntentResult(crisis=True, mode="unavailable")
+    snippet = minimal_snippet(text)
+    if snippet is None:
+        _count(COUNT_UNAVAILABLE)
+        logger.warning("crisis intent snippet cannot fit all hits; "
+                       "failing closed")
+        return IntentResult(crisis=True, judges=judges,
+                            mode="unavailable")
     started = time.monotonic()
     try:
-        final = _judge_round(judges, {"snippet": minimal_snippet(text)})
+        final = _judge_round(judges, {"snippet": snippet})
     except Exception as e:
         _count(COUNT_UNAVAILABLE)
         logger.warning("crisis intent adjudication failed: %s", e)
