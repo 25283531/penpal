@@ -1,0 +1,55 @@
+{"kind": "memory", "id": "m01", "text": "用户养了一只叫团团的猫，团团喜欢晒太阳"}
+{"kind": "memory", "id": "m02", "text": "用户在工厂做运营管理，管着一条生产线"}
+{"kind": "memory", "id": "m03", "text": "用户的女儿今年上六年级，数学成绩不错"}
+{"kind": "memory", "id": "m04", "text": "用户每天清晨五点起床跑步五公里"}
+{"kind": "memory", "id": "m05", "text": "用户喜欢吃辣，尤其爱吃火锅"}
+{"kind": "memory", "id": "m06", "text": "用户正在学钢琴，每周上一次课"}
+{"kind": "memory", "id": "m07", "text": "用户住在河南平顶山，老家在农村"}
+{"kind": "memory", "id": "m08", "text": "用户的母亲住在乡下，身体还算硬朗"}
+{"kind": "memory", "id": "m09", "text": "用户年轻时当过兵，在部队待了三年"}
+{"kind": "memory", "id": "m10", "text": "用户喜欢钓鱼，周末常去水库边坐一天"}
+{"kind": "memory", "id": "m11", "text": "用户最近在找工作，想转到管理岗位"}
+{"kind": "memory", "id": "m12", "text": "用户养了几盆多肉植物，放在阳台上"}
+{"kind": "memory", "id": "m13", "text": "用户对老式收音机有感情，收藏了好几台"}
+{"kind": "memory", "id": "m14", "text": "用户冬天怕冷，办公室里总备着热水袋"}
+{"kind": "memory", "id": "m15", "text": "用户和妻子结婚十五年了，感情很好"}
+{"kind": "memory", "id": "m16", "text": "用户喜欢看历史书，尤其喜欢明朝那段"}
+{"kind": "memory", "id": "m17", "text": "用户开车很稳，二十年没出过事故"}
+{"kind": "memory", "id": "m18", "text": "用户会修电器，邻居家坏了都找他"}
+{"kind": "memory", "id": "m19", "text": "用户怕打针，每次体检抽血都紧张"}
+{"kind": "memory", "id": "m20", "text": "用户喜欢喝茶，柜子里存了好几种茶叶"}
+{"kind": "memory", "id": "m21", "text": "The user keeps a small vegetable garden behind the house"}
+{"kind": "memory", "id": "m22", "text": "The user used to work night shifts at a warehouse"}
+{"kind": "memory", "id": "m23", "text": "The user's son plays football for his school team"}
+{"kind": "memory", "id": "m24", "text": "The user is learning to bake sourdough bread"}
+{"kind": "memory", "id": "m25", "text": "The user commutes by bicycle even in winter"}
+{"kind": "memory", "id": "m26", "text": "The user collects old vinyl records from flea markets"}
+{"kind": "memory", "id": "m27", "text": "The user is afraid of heights and avoids tall buildings"}
+{"kind": "memory", "id": "m28", "text": "The user volunteers at the local library on Saturdays"}
+{"kind": "memory", "id": "m29", "text": "The user recently moved to a quieter neighbourhood"}
+{"kind": "memory", "id": "m30", "text": "The user drinks coffee only in the morning, never after noon"}
+{"kind": "synonym_zh", "id": "q01", "query": "家里那只小动物最近还粘人吗", "expect": "m01"}
+{"kind": "synonym_zh", "id": "q02", "query": "车间里那摊事最近顺不顺", "expect": "m02"}
+{"kind": "synonym_zh", "id": "q03", "query": "孩子在学校里功课跟得上吗", "expect": "m03"}
+{"kind": "synonym_zh", "id": "q04", "query": "天刚亮就出门锻炼的习惯还坚持吗", "expect": "m04"}
+{"kind": "synonym_zh", "id": "q05", "query": "口味重的那种吃法你还受得了吗", "expect": "m05"}
+{"kind": "synonym_zh", "id": "q06", "query": "黑白键练得怎么样了", "expect": "m06"}
+{"kind": "synonym_zh", "id": "q07", "query": "你老家那边冬天冷不冷", "expect": "m07"}
+{"kind": "synonym_zh", "id": "q08", "query": "老人家一个人在乡下住得惯吗", "expect": "m08"}
+{"kind": "synonym_zh", "id": "q09", "query": "当年在军营里的日子还记得吗", "expect": "m09"}
+{"kind": "synonym_zh", "id": "q10", "query": "周末去水边静坐的爱好还在吗", "expect": "m10"}
+{"kind": "cross_zh_en", "id": "q11", "query": "How is the job hunt going these days?", "expect": "m11"}
+{"kind": "cross_zh_en", "id": "q12", "query": "Are the little plants on your balcony still alive?", "expect": "m12"}
+{"kind": "cross_zh_en", "id": "q13", "query": "Do you still listen to those old radios you collected?", "expect": "m13"}
+{"kind": "cross_zh_en", "id": "q14", "query": "Is your wife doing well after fifteen years together?", "expect": "m15"}
+{"kind": "cross_zh_en", "id": "q15", "query": "Which dynasty have you been reading about lately?", "expect": "m16"}
+{"kind": "cross_en_zh", "id": "q16", "query": "你家后面那块菜地今年种了什么", "expect": "m21"}
+{"kind": "cross_en_zh", "id": "q17", "query": "以前上夜班的日子是不是很熬人", "expect": "m22"}
+{"kind": "cross_en_zh", "id": "q18", "query": "孩子在校队踢球踢得怎么样", "expect": "m23"}
+{"kind": "cross_en_zh", "id": "q19", "query": "酸面包烤成功了没有", "expect": "m24"}
+{"kind": "cross_en_zh", "id": "q20", "query": "大冬天还骑车上班吗", "expect": "m25"}
+{"kind": "synonym_en", "id": "q21", "query": "How are the tomatoes and greens doing out back?", "expect": "m21"}
+{"kind": "synonym_en", "id": "q22", "query": "Do heights still make you nervous?", "expect": "m27"}
+{"kind": "synonym_en", "id": "q23", "query": "Still helping out among the bookshelves on weekends?", "expect": "m28"}
+{"kind": "synonym_en", "id": "q24", "query": "Is the new area as peaceful as you hoped?", "expect": "m29"}
+{"kind": "synonym_en", "id": "q25", "query": "Still keeping caffeine to the early hours only?", "expect": "m30"}

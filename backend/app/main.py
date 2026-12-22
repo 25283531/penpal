@@ -285,7 +285,11 @@ class MemoryPatchIn(BaseModel):
 
 class MemorySettingsIn(BaseModel):
     character_id: str
-    disabled_all: bool
+    disabled_all: bool | None = None
+    # Batch 4 cloud-embedding switch (定稿 §4). Optional so old
+    # clients sending only disabled_all keep working.
+    embedding_enabled: bool | None = None
+    keep_existing_embeddings: bool = False
 
 
 class ProcessDueIn(BaseModel):
@@ -1563,6 +1567,8 @@ def list_memories(character_id: str, limit: int = 300,
     return {
         "character_id": character_id,
         "disabled_all": database.memory_disabled_all(device_id, character_id),
+        "embedding_enabled": database.memory_embedding_enabled(
+            device_id, character_id),
         "memories": [_public_memory(m) for m in memories],
     }
 
@@ -1648,8 +1654,20 @@ def put_memory_settings(body: MemorySettingsIn,
     character_id = body.character_id.strip()
     if not database.get_character(character_id):
         raise ApiError(404, "character_not_found", "character not found")
-    database.set_memory_disabled_all(device_id, character_id, body.disabled_all)
-    return {"character_id": character_id, "disabled_all": body.disabled_all}
+    if body.disabled_all is not None:
+        database.set_memory_disabled_all(
+            device_id, character_id, body.disabled_all)
+    if body.embedding_enabled is not None:
+        database.set_memory_embedding_enabled(
+            device_id, character_id, body.embedding_enabled,
+            keep_existing=body.keep_existing_embeddings)
+    return {
+        "character_id": character_id,
+        "disabled_all": database.memory_disabled_all(
+            device_id, character_id),
+        "embedding_enabled": database.memory_embedding_enabled(
+            device_id, character_id),
+    }
 
 
 # ---------- relationships ----------

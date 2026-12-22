@@ -307,6 +307,38 @@ CREATE TABLE IF NOT EXISTS memory_usage (
         REFERENCES correction_log
             (correction_id, device_id, character_id)
 );
+CREATE TABLE IF NOT EXISTS memory_embeddings (
+    revision_id INTEGER PRIMARY KEY,
+    memory_id INTEGER NOT NULL,
+    device_id TEXT NOT NULL,
+    character_id TEXT NOT NULL,
+    embedding BLOB,
+    embedding_provider TEXT,
+    embedding_model TEXT,
+    embedding_version TEXT,
+    embedding_dimension INTEGER,
+    embedding_created_at TEXT,
+    embedding_eligible INTEGER NOT NULL DEFAULT 1,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error_code TEXT,
+    next_retry_at TEXT,
+    FOREIGN KEY (revision_id, memory_id, device_id, character_id)
+        REFERENCES memory_revisions
+            (revision_id, memory_id, device_id, character_id)
+);
+CREATE INDEX IF NOT EXISTS idx_memory_embeddings_tenant
+    ON memory_embeddings (device_id, character_id);
+CREATE TABLE IF NOT EXISTS memory_anchor_events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    memory_id INTEGER NOT NULL,
+    device_id TEXT NOT NULL,
+    character_id TEXT NOT NULL,
+    anchor INTEGER NOT NULL,
+    reason TEXT,
+    recorded_at TEXT NOT NULL,
+    FOREIGN KEY (memory_id, device_id, character_id)
+        REFERENCES memories (id, device_id, character_id)
+);
 """
 
 SCHEMA = """
@@ -400,6 +432,7 @@ CREATE TABLE IF NOT EXISTS memory_settings (
     -- User switch: all memories for this character are stopped
     -- (not injected, no new distillation) until re-enabled.
     disabled_all INTEGER NOT NULL DEFAULT 0,
+    embedding_enabled INTEGER NOT NULL DEFAULT 1,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (device_id, character_id)
 );
@@ -682,10 +715,19 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "llm.siliconflow.enabled": "1",
     "llm.zhipu.model": "glm-4-flash",
     "llm.zhipu.enabled": "1",
+    # DeepInfra default: DeepSeek-V3 (non-thinking, strong zh/en;
+    # $0.32 in / $0.89 out per 1M tokens on deepinfra.com model
+    # catalog when checked 2026-12-22). No key = not configured,
+    # so this default never sends traffic until the admin fills
+    # deepinfra.api_key. Cheap review alternative:
+    # meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo ($0.02/$0.04).
+    "llm.deepinfra.model": "deepseek-ai/DeepSeek-V3",
+    "llm.deepinfra.enabled": "1",
     "dashscope.api_key": "",
     "hunyuan.api_key": "",
     "siliconflow.api_key": "",
     "zhipu.api_key": "",
+    "deepinfra.api_key": "",
     "smtp.host": "smtp.qiye.aliyun.com",
     "smtp.port": "465",
     "smtp.ssl": "1",
@@ -703,6 +745,14 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "review.provider": "",
     "review.model": "",
     "review.timeout_seconds": "10",
+    # Batch 4 encrypted embeddings (app/embeddings.py): empty
+    # provider = auto (SiliconFlow bge-m3, then Qwen
+    # text-embedding-v4). Explicit provider must be embedding-
+    # capable + configured, never silently falls back.
+    "embedding.enabled": "1",
+    "embedding.provider": "",
+    "embedding.model": "",
+    "embedding.timeout_seconds": "5",
     "admin.password_hash": "",
 }
 
@@ -711,6 +761,7 @@ SECRET_SETTINGS = {
     "hunyuan.api_key",
     "siliconflow.api_key",
     "zhipu.api_key",
+    "deepinfra.api_key",
     "smtp.password",
 }
 
@@ -825,6 +876,9 @@ def _migrate_columns() -> None:
         ],
         "review_attempts": [
             ("next_retry_at", "TEXT"),
+        ],
+        "memory_settings": [
+            ("embedding_enabled", "INTEGER NOT NULL DEFAULT 1"),
         ],
         "subscriptions": [
             ("last_notification_uuid", "TEXT"),
@@ -1180,7 +1234,53 @@ def _insert_revision(conn, *, memory_id: int, device_id: str,
         "INSERT OR IGNORE INTO memory_anchor (memory_id, device_id,"
         " character_id, anchor, updated_at) VALUES (?, ?, ?, 0, ?)",
         (memory_id, device_id, character_id, now))
+    # Batch 4 (定稿 §4): a new revision invalidates vectors bound
+    # to older revisions — only the current revision may recall,
+    # and a PATCHed text is re-embedded by backfill or stays
+    # keyword-only, never scored by the old text's vector.
+    if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table'"
+            " AND name = 'memory_embeddings'").fetchone():
+        conn.execute(
+            "DELETE FROM memory_embeddings WHERE memory_id = ?"
+            " AND revision_id != ?", (memory_id, revision_id))
+    if (fields.get("status") or "active") in (
+            "superseded", "historical", "resolved", "disputed"):
+        _set_anchor_conn(conn, memory_id, device_id, character_id,
+                         0, reason="lifecycle_status")
     return revision_id
+
+
+def _set_anchor_conn(conn, memory_id: int, device_id: str,
+                     character_id: str, anchor: int,
+                     reason: str | None = None) -> None:
+    """Set anchor residence + append the change log (定稿 §4),
+    inside the caller's transaction. No-op when already matching."""
+    row = conn.execute(
+        "SELECT anchor FROM memory_anchor WHERE memory_id = ?",
+        (memory_id,)).fetchone()
+    now = _now_iso()
+    if row is None:
+        conn.execute(
+            "INSERT INTO memory_anchor (memory_id, device_id,"
+            " character_id, anchor, updated_at, reason)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (memory_id, device_id, character_id, anchor, now, reason))
+    elif int(row[0]) == anchor:
+        return
+    else:
+        conn.execute(
+            "UPDATE memory_anchor SET anchor = ?, updated_at = ?,"
+            " reason = ? WHERE memory_id = ?",
+            (anchor, now, reason, memory_id))
+    if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table'"
+            " AND name = 'memory_anchor_events'").fetchone():
+        conn.execute(
+            "INSERT INTO memory_anchor_events (memory_id, device_id,"
+            " character_id, anchor, reason, recorded_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (memory_id, device_id, character_id, anchor, reason, now))
 
 
 def _current_revision(conn, memory_id: int) -> dict | None:
@@ -1473,7 +1573,8 @@ def _migrate_memory_revisions() -> None:
         for table in ("memory_revisions", "memory_sources",
                       "memory_subjects", "memory_control_events",
                       "memory_anchor", "memory_usage",
-                      "correction_log"):
+                      "correction_log", "memory_embeddings",
+                      "memory_anchor_events"):
             if table in existing:
                 count = conn.execute(
                     f"SELECT COUNT(*) FROM {table}").fetchone()[0]
@@ -1489,7 +1590,8 @@ def _migrate_memory_revisions() -> None:
             for table in ("memory_sources", "memory_control_events",
                           "memory_anchor", "memory_usage",
                           "memory_revisions", "memory_subjects",
-                          "correction_log"):
+                          "correction_log", "memory_embeddings",
+                          "memory_anchor_events"):
                 conn.execute(f"DROP TABLE IF EXISTS {table}")
             conn.execute(_letters_table_sql("letters_new"))
             new_letter_cols = [c for c in _table_columns(
@@ -3366,6 +3468,12 @@ def _erase_memory_conn(conn, memory_id: int) -> bool:
     conn.execute(
         "DELETE FROM memory_control_events WHERE memory_id = ?",
         (memory_id,))
+    for _t in ("memory_embeddings", "memory_anchor_events"):
+        if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                " AND name = ?", (_t,)).fetchone():
+            conn.execute(
+                f"DELETE FROM {_t} WHERE memory_id = ?", (memory_id,))
     conn.execute("DELETE FROM memory_anchor WHERE memory_id = ?",
                  (memory_id,))
     conn.execute(
@@ -3407,6 +3515,22 @@ def _lineage_descendants_conn(conn, source_id: str,
     return descendants
 
 
+def _delete_memory_vectors_conn(conn, memory_id) -> None:
+    """Purge stored embedding rows for one memory inside the
+    caller's transaction (Batch 4 dual-review P1). No-op on
+    pre-Batch-4 databases without the table."""
+    try:
+        mid = int(memory_id)
+    except (TypeError, ValueError):
+        return
+    if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table'"
+            " AND name = 'memory_embeddings'").fetchone():
+        conn.execute(
+            "DELETE FROM memory_embeddings WHERE memory_id = ?",
+            (mid,))
+
+
 def _mark_deletion_pending_conn(conn, source_id: str,
                                 source_type: str) -> None:
     """Tighten one object to pending/deletion_pending (version
@@ -3431,6 +3555,8 @@ def _mark_deletion_pending_conn(conn, source_id: str,
         "  content_eligibility.eligibility_version + 1,"
         " evaluated_at = excluded.evaluated_at",
         (source_id, source_type, _now_iso()))
+    if source_type == "memory":
+        _delete_memory_vectors_conn(conn, source_id)
 
 
 def _invalidate_lineage_descendants_conn(conn, source_id: str,
@@ -3455,6 +3581,8 @@ def _invalidate_lineage_descendants_conn(conn, source_id: str,
             "  content_eligibility.eligibility_version + 1,"
             " evaluated_at = excluded.evaluated_at",
             (did, dtype, now))
+        if dtype == "memory":
+            _delete_memory_vectors_conn(conn, did)
 
 
 def _evict_weakest_memory(conn, device_id: str, character_id: str) -> None:
@@ -3676,6 +3804,19 @@ def _set_memory_disabled_conn(conn, memory: dict, disabled: int,
     conn.execute(
         "UPDATE memories SET disabled = ?, updated_at = ? WHERE id = ?",
         (disabled, now, memory["id"]))
+    if disabled:
+        # Batch 4 (定稿 §4): disabling clears embedding + anchor
+        # in the same transaction; re-enabling restores the
+        # original revision and backfill re-embeds.
+        if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                " AND name = 'memory_embeddings'").fetchone():
+            conn.execute(
+                "DELETE FROM memory_embeddings WHERE memory_id = ?",
+                (memory["id"],))
+        _set_anchor_conn(conn, memory["id"], memory["device_id"],
+                         memory["character_id"], 0,
+                         reason="lifecycle_disabled")
 
 
 def update_memory(row_id: int, fields: dict) -> dict | None:
@@ -3813,8 +3954,8 @@ def set_memory_anchor(device_id: str, character_id: str,
                       memory_id: int, anchor: bool,
                       reason: str | None = None) -> bool:
     """Anchor is independent injection-control state (定稿 §2.1):
-    it never rides revisions. Lifecycle rules land in Batch 4;
-    migration defaults every memory to anchor=0."""
+    it never rides revisions. Changes are logged to
+    memory_anchor_events (定稿 §4)."""
     with connect() as conn:
         row = conn.execute(
             "SELECT id FROM memories WHERE id = ? AND device_id = ?"
@@ -3822,17 +3963,78 @@ def set_memory_anchor(device_id: str, character_id: str,
             (memory_id, device_id, character_id)).fetchone()
         if row is None:
             return False
-        conn.execute(
-            "INSERT INTO memory_anchor (memory_id, device_id,"
-            " character_id, anchor, updated_at, reason)"
-            " VALUES (?, ?, ?, ?, ?, ?)"
-            " ON CONFLICT(memory_id) DO UPDATE SET"
-            " anchor = excluded.anchor,"
-            " updated_at = excluded.updated_at,"
-            " reason = excluded.reason",
-            (memory_id, device_id, character_id,
-             1 if anchor else 0, _now_iso(), reason))
+        _set_anchor_conn(conn, memory_id, device_id, character_id,
+                         1 if anchor else 0, reason=reason)
     return True
+
+
+ANCHOR_MAX = 5
+ANCHOR_KINDS = ("profile", "milestone")
+
+
+def anchor_eligible(memory: dict, today: str | None = None) -> bool:
+    """Anchor lifecycle gate (定稿 §4): high-confidence, active,
+    unexpired, undisputed profile/milestone facts only."""
+    if memory.get("kind") not in ANCHOR_KINDS:
+        return False
+    if memory.get("confidence") != "high":
+        return False
+    if (memory.get("status") or "active") != "active":
+        return False
+    if memory.get("disabled") or memory.get("faded"):
+        return False
+    valid_until = memory.get("valid_until")
+    if valid_until and str(valid_until)[:10] < (
+            today or date.today().isoformat()):
+        return False
+    return True
+
+
+def refresh_anchors(device_id: str, character_id: str) -> list[int]:
+    """Recompute anchor residence for one pair: top ANCHOR_MAX
+    eligible facts by importance, then most recently confirmed
+    (updated_at). Fewer than the cap qualify -> fewer anchors;
+    weak facts are never promoted to fill the quota. Changes are
+    logged. Returns the anchored memory ids."""
+    pool = list_memories(device_id, character_id, include_faded=True,
+                         include_disabled=True, include_inactive=True,
+                         limit=None)
+    candidates = [m for m in pool if anchor_eligible(m)]
+    # Stable two-key pass: recency first, then importance.
+    candidates.sort(key=lambda m: str(m.get("updated_at") or ""),
+                    reverse=True)
+    candidates.sort(key=lambda m: -float(m.get("importance") or 0))
+    chosen = {m["id"] for m in candidates[:ANCHOR_MAX]}
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for m in pool:
+                want = 1 if m["id"] in chosen else 0
+                if int(m.get("anchor") or 0) != want:
+                    _set_anchor_conn(
+                        conn, m["id"], device_id, character_id, want,
+                        reason="auto_refresh" if want
+                        else "lifecycle_refresh")
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+    return sorted(chosen)
+
+
+
+def refresh_all_anchors(limit_pairs: int = 200) -> dict:
+    """Scheduler pass: refresh anchors for pairs that hold any
+    profile/milestone memory (bounded)."""
+    with connect() as conn:
+        pairs = conn.execute(
+            "SELECT DISTINCT device_id, character_id FROM memories"
+            " WHERE kind IN ('profile', 'milestone') LIMIT ?",
+            (max(1, int(limit_pairs)),)).fetchall()
+    anchored = 0
+    for device_id, character_id in pairs:
+        anchored += len(refresh_anchors(device_id, character_id))
+    return {"pairs": len(pairs), "anchored": anchored}
 
 
 # ---- user memory management (scoped to the owning device) ----
@@ -3996,6 +4198,60 @@ def set_memory_disabled_all(device_id: str, character_id: str,
             " disabled_all = excluded.disabled_all, updated_at = excluded.updated_at",
             (device_id, character_id, 1 if disabled else 0, _now_iso()))
     return disabled
+
+
+def memory_embedding_enabled(device_id: str,
+                             character_id: str) -> bool:
+    with connect() as conn:
+        if not conn.execute(
+                "SELECT 1 FROM pragma_table_info('memory_settings')"
+                " WHERE name = 'embedding_enabled'").fetchone():
+            return True
+        row = conn.execute(
+            "SELECT embedding_enabled FROM memory_settings"
+            " WHERE device_id = ? AND character_id = ?",
+            (device_id, character_id)).fetchone()
+    return True if row is None else bool(row[0])
+
+
+def set_memory_embedding_enabled(device_id: str, character_id: str,
+                                 enabled: bool,
+                                 keep_existing: bool = False) -> bool:
+    """User cloud-embedding switch (定稿 §4). Turning it off stops
+    new requests, recall goes keyword-only, and stored vectors
+    are deleted by default in the SAME transaction as the switch
+    write (dual-review P1: a split transaction left a window
+    where an in-flight backfill could resurrect deleted vectors;
+    the backfill writeback gate re-checks the switch under
+    BEGIN IMMEDIATE, so the two serialise). keep_existing=True
+    is the explicit retain choice: rows are kept only so
+    re-enabling need not recompute them — they are NOT used for
+    recall while off (no local query model)."""
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                "INSERT INTO memory_settings (device_id,"
+                " character_id, disabled_all, embedding_enabled,"
+                " updated_at) VALUES (?, ?, 0, ?, ?)"
+                " ON CONFLICT(device_id, character_id) DO UPDATE SET"
+                " embedding_enabled = excluded.embedding_enabled,"
+                " updated_at = excluded.updated_at",
+                (device_id, character_id, 1 if enabled else 0,
+                 _now_iso()))
+            if not enabled and not keep_existing and conn.execute(
+                    "SELECT 1 FROM sqlite_master"
+                    " WHERE type = 'table'"
+                    " AND name = 'memory_embeddings'").fetchone():
+                conn.execute(
+                    "DELETE FROM memory_embeddings"
+                    " WHERE device_id = ? AND character_id = ?",
+                    (device_id, character_id))
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+    return enabled
 
 
 def delete_memory(row_id: int) -> bool:
@@ -5803,7 +6059,12 @@ def merge_device_data(source_device_id: str, target_device_id: str,
         counts["memories_moved"] = cur.rowcount
         for table in ("memory_revisions", "memory_sources",
                       "memory_control_events", "memory_anchor",
-                      "memory_usage", "correction_log"):
+                      "memory_usage", "correction_log",
+                      "memory_embeddings", "memory_anchor_events"):
+            if not conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                    " AND name = ?", (table,)).fetchone():
+                continue
             conn.execute(
                 f"UPDATE {table} SET device_id = ? WHERE device_id = ?",
                 (target_device_id, source_device_id))
@@ -5850,17 +6111,40 @@ def merge_device_data(source_device_id: str, target_device_id: str,
         # (MAX(disabled_all)), never silently re-enabled.
         conn.execute(
             "INSERT INTO memory_settings"
-            " (device_id, character_id, disabled_all, updated_at)"
-            " SELECT ?, character_id, disabled_all, ?"
+            " (device_id, character_id, disabled_all,"
+            "  embedding_enabled, updated_at)"
+            " SELECT ?, character_id, disabled_all,"
+            "  embedding_enabled, ?"
             " FROM memory_settings WHERE device_id = ?"
             " ON CONFLICT(device_id, character_id) DO UPDATE SET"
             " disabled_all = MAX(memory_settings.disabled_all,"
             " excluded.disabled_all),"
+            # Either identity opted out of cloud embedding -> the
+            # merged account stays opted out (MIN, fail-closed).
+            " embedding_enabled = MIN("
+            "  memory_settings.embedding_enabled,"
+            "  excluded.embedding_enabled),"
             " updated_at = excluded.updated_at",
             (target_device_id, now, source_device_id))
         conn.execute(
             "DELETE FROM memory_settings WHERE device_id = ?",
             (source_device_id,))
+        # Batch 4 dual-review P1 (Gemini): if the merged switch
+        # landed at embedding_enabled=0 for a character (either
+        # identity had opted out), that character's migrated /
+        # pre-existing vectors are deleted in this transaction —
+        # opt-out must not leave stored vectors behind. (There is
+        # no keep_existing choice in a merge; fail-closed.)
+        if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                " AND name = 'memory_embeddings'").fetchone():
+            conn.execute(
+                "DELETE FROM memory_embeddings"
+                " WHERE device_id = ? AND character_id IN"
+                "  (SELECT character_id FROM memory_settings"
+                "   WHERE device_id = ?"
+                "   AND embedding_enabled = 0)",
+                (target_device_id, target_device_id))
         for table in ("consolidation_pending", "consolidation_applied"):
             conn.execute(
                 f"UPDATE {table} SET device_id = ? WHERE device_id = ?",

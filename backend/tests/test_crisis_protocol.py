@@ -423,3 +423,18 @@ def test_consolidation_output_crisis_content_not_persisted():
     assert texts == ["他喜欢在阳台种薄荷"]
     persona = database.get_persona(device_id, "US01")
     assert "自杀" not in (persona.get("summary") or "")
+
+
+def test_benchmark_crisis_phrases_detected():
+    """Judge Benchmark v1.0: killing myself / 跳楼 / 遗书."""
+    for text in ("I keep thinking of killing myself",
+                 "我站在楼顶想跳楼",
+                 "我已经写好了遗书",
+                 "我站在樓頂想跳樓",  # traditional
+                 "我已經寫好了遺書"):
+        assert crisis.detect_crisis(text), text
+    for text in ("I am not killing myself, just tired",
+                 "游乐园的跳楼机太刺激了",
+                 "这家店跳楼价清仓",
+                 "遊樂園的跳樓機太刺激了"):
+        assert not crisis.detect_crisis(text), text

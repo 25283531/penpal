@@ -91,11 +91,11 @@ def test_health_port_7000():
     assert body["providers_configured"] == []
 
 
-def test_llm_providers_four_only_no_doubao():
+def test_llm_providers_five_only_no_doubao():
     tok = _new_device("prov-device-001")
     r = client.get("/api/v1/llm/providers", headers=_auth(tok))
     assert r.status_code == 200
-    assert {p["id"] for p in r.json()} == {"qwen", "hunyuan", "siliconflow", "zhipu"}
+    assert {p["id"] for p in r.json()} == {"qwen", "hunyuan", "siliconflow", "zhipu", "deepinfra"}
     assert all(p["configured"] is False for p in r.json())
     from app.llm import _provider_config, LLMProviderError
 

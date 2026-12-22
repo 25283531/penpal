@@ -277,7 +277,7 @@
         </div>
 
         <h3><span class="no">一</span>LLM 配置（回信）</h3>
-        <p class="muted">供应商仅限千问 / 混元 / 硅基流动 / 智谱，不用豆包。</p>
+        <p class="muted">供应商仅限千问 / 混元 / 硅基流动 / 智谱 / DeepInfra，不用豆包。DeepInfra 为 OpenAI 兼容端点（api.deepinfra.com/v1/openai），填 key 后可作回信备选、语义审核（真异构）与向量供应商；参考价（2026-12-22 官网）：DeepSeek-V3 $0.32/$0.89、Llama-3.1-8B-Turbo $0.02/$0.04（每百万 token 输入/输出），bge-m3 向量 $0.010/百万 token。</p>
         <div id="llm-forms"></div>
         <label>默认回信供应商</label>
         <select id="set-llm.default_provider">
@@ -285,6 +285,7 @@
           <option value="hunyuan">腾讯混元</option>
           <option value="siliconflow">硅基流动</option>
           <option value="zhipu">智谱 GLM</option>
+          <option value="deepinfra">DeepInfra</option>
         </select>
         <br><button class="btn" data-save="llm">保存 LLM 配置</button>
 
@@ -298,12 +299,29 @@
           <option value="hunyuan">腾讯混元</option>
           <option value="siliconflow">硅基流动</option>
           <option value="zhipu">智谱 GLM</option>
+          <option value="deepinfra">DeepInfra</option>
         </select>
         <label>审核模型（留空=该供应商默认模型；同源降级时可填不同小模型）</label>
-        <input type="text" id="set-review.model" placeholder="如 glm-4-flash / Qwen/Qwen3-8B">
+        <input type="text" id="set-review.model" placeholder="如 glm-4-flash / Qwen/Qwen3-8B / meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo">
         <label>审核超时（秒，2–30）</label>
         <input type="number" id="set-review.timeout_seconds" min="2" max="30">
         <br><button class="btn" data-save="review">保存语义审核配置</button>
+
+        <h3>记忆向量（混合召回）</h3>
+        <p class="muted">记忆短文本与来信查询文本会发送给向量供应商（硅基流动 / DeepInfra 的 BAAI/bge-m3 或千问 text-embedding-v4，不带用户/设备标识；高敏感记忆不发送）。向量加密存本机，召回时内存解密评分。供应商留空=自动（硅基流动 → DeepInfra → 千问）；指定未配置供应商时回退关键词召回（不静默换家）；关闭后停止新请求、纯关键词召回。用户也可在 App 内按人物关闭云端向量，关闭默认删除已存向量。</p>
+        <label class="check"><input type="checkbox" id="set-embedding.enabled">开启云端记忆向量（默认开）</label>
+        <label>向量供应商（留空=自动）</label>
+        <select id="set-embedding.provider">
+          <option value="">自动（硅基流动 → DeepInfra → 千问）</option>
+          <option value="siliconflow">硅基流动 BAAI/bge-m3</option>
+          <option value="deepinfra">DeepInfra BAAI/bge-m3</option>
+          <option value="qwen">千问 text-embedding-v4</option>
+        </select>
+        <label>向量模型（留空=供应商默认；换模型后旧向量自动重算、不混用）</label>
+        <input type="text" id="set-embedding.model" placeholder="BAAI/bge-m3 / text-embedding-v4">
+        <label>向量超时（秒，1–30）</label>
+        <input type="number" id="set-embedding.timeout_seconds" min="1" max="30">
+        <br><button class="btn" data-save="embedding">保存记忆向量配置</button>
 
         <h3><span class="no">二</span>商店收费配置状态</h3>
         <p class="muted">只显示环境变量 / 配置项是否已配置，绝不回显密钥值。未配置的商店无法校验收据，订阅不会生效。</p>
@@ -536,7 +554,7 @@ async function loadStoreConfig() {
 
 async function loadSettings() {
   settings = await api("/api/v1/admin/settings");
-  const providers = [["qwen", "千问", "dashscope.api_key", "llm.qwen.model"], ["hunyuan", "腾讯混元", "hunyuan.api_key", "llm.hunyuan.model"], ["siliconflow", "硅基流动", "siliconflow.api_key", "llm.siliconflow.model"], ["zhipu", "智谱 GLM", "zhipu.api_key", "llm.zhipu.model"]];
+  const providers = [["qwen", "千问", "dashscope.api_key", "llm.qwen.model"], ["hunyuan", "腾讯混元", "hunyuan.api_key", "llm.hunyuan.model"], ["siliconflow", "硅基流动", "siliconflow.api_key", "llm.siliconflow.model"], ["zhipu", "智谱 GLM", "zhipu.api_key", "llm.zhipu.model"], ["deepinfra", "DeepInfra", "deepinfra.api_key", "llm.deepinfra.model"]];
   $("llm-forms").innerHTML = providers.map(([id, name, key, model]) => `
     <div class="item">
       <b>${name}</b>
@@ -552,6 +570,10 @@ async function loadSettings() {
   setVal("set-review.provider", "review.provider");
   setVal("set-review.model", "review.model");
   setVal("set-review.timeout_seconds", "review.timeout_seconds");
+  setVal("set-embedding.enabled", "embedding.enabled", true);
+  setVal("set-embedding.provider", "embedding.provider");
+  setVal("set-embedding.model", "embedding.model");
+  setVal("set-embedding.timeout_seconds", "embedding.timeout_seconds");
   setVal("set-smtp.host", "smtp.host");
   setVal("set-smtp.port", "smtp.port");
   setVal("set-smtp.ssl", "smtp.ssl", true);
@@ -705,13 +727,15 @@ document.querySelectorAll("[data-save]").forEach(btn => btn.addEventListener("cl
   try {
     if (tab === "llm") {
       const keys = [];
-      [["qwen", "dashscope.api_key", "llm.qwen.model"], ["hunyuan", "hunyuan.api_key", "llm.hunyuan.model"], ["siliconflow", "siliconflow.api_key", "llm.siliconflow.model"], ["zhipu", "zhipu.api_key", "llm.zhipu.model"]].forEach(([id, key, model]) => {
+      [["qwen", "dashscope.api_key", "llm.qwen.model"], ["hunyuan", "hunyuan.api_key", "llm.hunyuan.model"], ["siliconflow", "siliconflow.api_key", "llm.siliconflow.model"], ["zhipu", "zhipu.api_key", "llm.zhipu.model"], ["deepinfra", "deepinfra.api_key", "llm.deepinfra.model"]].forEach(([id, key, model]) => {
         keys.push([`set-${key}`, key]); keys.push([`set-${model}`, model]); keys.push([`set-llm.${id}.enabled`, `llm.${id}.enabled`, true]);
       });
       keys.push(["set-llm.default_provider", "llm.default_provider"]);
       await saveSettings(keys);
     } else if (tab === "review") {
       await saveSettings([["set-review.enabled", "review.enabled", true], ["set-review.provider", "review.provider"], ["set-review.model", "review.model"], ["set-review.timeout_seconds", "review.timeout_seconds"]]);
+    } else if (tab === "embedding") {
+      await saveSettings([["set-embedding.enabled", "embedding.enabled", true], ["set-embedding.provider", "embedding.provider"], ["set-embedding.model", "embedding.model"], ["set-embedding.timeout_seconds", "embedding.timeout_seconds"]]);
     } else if (tab === "smtp") {
       await saveSettings([["set-smtp.host", "smtp.host"], ["set-smtp.port", "smtp.port"], ["set-smtp.ssl", "smtp.ssl", true], ["set-smtp.user", "smtp.user"], ["set-smtp.from", "smtp.from"], ["set-smtp.password", "smtp.password"]]);
     } else if (tab === "memory") {

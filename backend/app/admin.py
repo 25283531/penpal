@@ -434,7 +434,26 @@ def _validate_settings(values: dict) -> dict[str, str]:
                 continue
             cleaned[key] = val.strip()
             continue
-        if key == "review.provider":
+        if key == "embedding.provider":
+            val = str(raw).strip() if raw is not None else ""
+            if val and val not in ("siliconflow", "deepinfra", "qwen"):
+                raise ApiError(
+                    400, "unknown_embedding_provider",
+                    "embedding provider must be siliconflow, "
+                    "deepinfra or qwen "
+                    "(only verified embedding endpoints)")
+            cleaned[key] = val
+        elif key == "embedding.timeout_seconds":
+            try:
+                n = int(raw)
+            except (TypeError, ValueError):
+                raise ApiError(400, "invalid_embedding_timeout",
+                               "embedding timeout must be an integer")
+            if not 1 <= n <= 30:
+                raise ApiError(400, "invalid_embedding_timeout",
+                               "embedding timeout must be 1-30 seconds")
+            cleaned[key] = str(n)
+        elif key == "review.provider":
             val = str(raw).strip() if raw is not None else ""
             if val and val not in PROVIDER_NAMES:
                 raise ApiError(400, "unknown_llm_provider",

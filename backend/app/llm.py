@@ -5,11 +5,14 @@ client, no vendor SDKs. Server-side only; the Android app never sees keys.
 Keys/models come from the settings table (admin console /admin), never
 from env vars.
 
-Providers (only these four — NO Doubao, no other provider):
+Providers (only these five — NO Doubao, no other provider):
   qwen         阿里云千问 (DashScope compatible mode)
   hunyuan      腾讯混元
   siliconflow  硅基流动
   zhipu        智谱 GLM
+  deepinfra    DeepInfra (OpenAI-compatible; base URL verified
+               2026-12-22 against docs.deepinfra.com/quickstart:
+               https://api.deepinfra.com/v1/openai, Bearer key)
 
 The system prompt encodes the product rules; the output filter in
 content_filter.py enforces them again before anything is stored.
@@ -198,6 +201,7 @@ PROVIDER_NAMES: dict[str, str] = {
     "hunyuan": "腾讯混元",
     "siliconflow": "硅基流动",
     "zhipu": "智谱 GLM",
+    "deepinfra": "DeepInfra",
 }
 
 PROVIDER_BASE_URLS: dict[str, str] = {
@@ -205,6 +209,9 @@ PROVIDER_BASE_URLS: dict[str, str] = {
     "hunyuan": "https://api.hunyuan.cloud.tencent.com/v1",
     "siliconflow": "https://api.siliconflow.cn/v1",
     "zhipu": "https://open.bigmodel.cn/api/paas/v4",
+    # DeepInfra OpenAI-compatible base (docs.deepinfra.com):
+    # /chat/completions and /embeddings hang off this prefix.
+    "deepinfra": "https://api.deepinfra.com/v1/openai",
 }
 
 
@@ -247,6 +254,13 @@ def _provider_config(provider_id: str) -> dict:
             "api_key": get("siliconflow.api_key"),
             "model": get("llm.siliconflow.model"),
             "enabled": get("llm.siliconflow.enabled") == "1",
+        }
+    if provider_id == "deepinfra":
+        return {
+            "base_url": PROVIDER_BASE_URLS["deepinfra"],
+            "api_key": get("deepinfra.api_key"),
+            "model": get("llm.deepinfra.model"),
+            "enabled": get("llm.deepinfra.enabled") == "1",
         }
     return {
         "base_url": PROVIDER_BASE_URLS["zhipu"],
@@ -344,6 +358,50 @@ def _call_provider(provider_id: str, messages: list[dict],
     except (KeyError, IndexError, ValueError) as e:
         raise _ProviderCallFailed(
             f"unexpected {provider_id} response: {resp.text[:300]}") from e
+
+
+def call_embeddings(provider_id: str, model: str, texts: list[str],
+                    timeout: float = 5.0,
+                    dimension: int | None = None) -> list[list[float]]:
+    """One OpenAI-compatible /embeddings call (Batch 4).
+
+    Only app/embeddings.py decides which providers may receive
+    embedding traffic; this is the transport. Raises
+    _ProviderCallFailed on HTTP error / timeout / bad body — the
+    caller owns bounded retries and keyword fallback. The payload
+    carries only the texts and model: no user/device identifiers.
+    """
+    cfg = _provider_config(provider_id)
+    url = f"{cfg['base_url'].rstrip('/')}/embeddings"
+    headers = {
+        "Authorization": f"Bearer {cfg['api_key']}",
+        "Content-Type": "application/json",
+    }
+    payload: dict = {"model": model, "input": texts,
+                     "encoding_format": "float"}
+    if dimension and provider_id == "qwen":
+        # DashScope text-embedding-v3/v4 accept an explicit
+        # dimension; bge-m3 is fixed at 1024 and rejects extras
+        # on some gateways, so it is only sent where documented.
+        payload["dimensions"] = dimension
+    try:
+        with httpx.Client(timeout=timeout, trust_env=False) as client:
+            resp = client.post(url, headers=headers, json=payload)
+    except httpx.HTTPError as e:
+        raise _ProviderCallFailed(
+            f"{provider_id} embeddings request failed: {e}") from e
+    if resp.status_code != 200:
+        raise _ProviderCallFailed(
+            f"{provider_id} embeddings API returned HTTP "
+            f"{resp.status_code}: {resp.text[:300]}")
+    try:
+        data = resp.json()["data"]
+        ordered = sorted(data, key=lambda d: d.get("index", 0))
+        return [list(d["embedding"]) for d in ordered]
+    except (KeyError, IndexError, TypeError, ValueError) as e:
+        raise _ProviderCallFailed(
+            f"unexpected {provider_id} embeddings response: "
+            f"{resp.text[:300]}") from e
 
 
 def _require_explicit_provider(provider_id: str,
