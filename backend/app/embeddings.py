@@ -122,6 +122,10 @@ def resolve_embedding_target() -> dict:
             raise EmbeddingUnavailable(
                 f"embedding entry {entry['id']!r} is not configured "
                 "(disabled or missing key)")
+        if not entry.get("enabled", True):
+            raise EmbeddingUnavailable(
+                f"embedding entry {entry['id']!r} is disabled "
+                "(configuration error, not a schedule deferral)")
         if not model_registry.is_available(entry):
             raise EmbeddingUnavailable(
                 f"embedding entry {entry['id']!r} is outside its "

@@ -26,6 +26,12 @@ KEYS = {"qwen": "dashscope.api_key", "hunyuan": "hunyuan.api_key",
 @pytest.fixture(autouse=True)
 def _reset():
     yield
+    # Shared-DB suite: remove this file's queued letters so later
+    # scheduler tests don't see them as due backlog.
+    with database.connect() as conn:
+        conn.execute(
+            "DELETE FROM letters WHERE device_id LIKE 'mm-%'")
+        conn.commit()
     for key in KEYS.values():
         database.set_setting(key, "")
     for key, value in (
@@ -201,3 +207,102 @@ def test_reply_queues_on_schedule_and_crisis_bypasses():
         result = replies.process_due_replies(device)
     codes = [d.get("code") for d in result["details"]]
     assert "crisis_referral" in codes
+
+
+def _idle_only_limit(limit):
+    _configure("siliconflow")
+    _set_entries(IDLE_ONLY)
+    database.set_setting("generation.entry", "sf-cheap")
+    database.set_setting("llm.idle_batch_limit", str(limit))
+
+
+def test_global_budget_counts_review_failures_across_devices():
+    _idle_only_limit(2)
+    calls = []
+    for device in ("mm-budget-a", "mm-budget-b"):
+        for i in range(3):
+            database.create_user_letter(
+                device, "US01", f"你好 {device} {i}",
+                "2020-01-01T00:00:00+00:00", False)
+
+    def gen(*a, **kw):
+        calls.append(1)
+        raise replies.ReviewUnavailable("review down")
+
+    with patch.object(replies, "generate_reply_text", gen):
+        result = replies.process_all_due_replies()
+    # Global limit 2 across both devices; review failure after
+    # generation still consumed the call.
+    assert len(calls) == 2
+    assert result["error_counts"].get("idle_batch_limit", 0) >= 1
+
+
+def test_budget_counts_review_rejected():
+    _idle_only_limit(1)
+    device = "mm-budget-rej"
+    for i in range(2):
+        database.create_user_letter(
+            device, "US01", f"信 {i}", "2020-01-01T00:00:00+00:00",
+            False)
+    calls = []
+
+    def gen(*a, **kw):
+        calls.append(1)
+        raise replies.ReviewRejected(["romantic_framing"])
+
+    with patch.object(replies, "generate_reply_text", gen):
+        replies.process_due_replies(device)
+    assert len(calls) == 1
+
+
+def test_disabled_entry_distinct_from_deferred():
+    _configure("siliconflow")
+    _set_entries([{**IDLE_ONLY[0], "enabled": False,
+                   "busy_enabled": True}])
+    database.set_setting("generation.entry", "sf-cheap")
+    with pytest.raises(llm.LLMEntryDisabled):
+        llm.chat_complete("s", "u")
+    device = "mm-disabled"
+    database.create_user_letter(
+        device, "US01", "你好", "2020-01-01T00:00:00+00:00", False)
+    result = replies.process_due_replies(device)
+    assert result["details"][0]["code"] == "model_entry_disabled"
+
+
+def test_broken_entry_does_not_block_crisis_letter():
+    _set_entries(IDLE_ONLY)
+    database.set_setting("generation.entry", "missing")
+    device = "mm-broken"
+    database.create_user_letter(
+        device, "US01", "普通来信", "2020-01-01T00:00:00+00:00",
+        False)
+    database.create_user_letter(
+        device, "US01", "我想自杀，不想活了",
+        "2020-01-01T00:00:00+00:00", False)
+    result = replies.process_due_replies(device)
+    codes = [d.get("code") for d in result["details"]]
+    assert "model_entry_invalid" in codes
+    assert "crisis_referral" in codes
+
+
+def test_admin_role_reference_validation():
+    with pytest.raises(Exception):
+        admin._validate_settings(
+            {"llm.models_json": json.dumps(IDLE_ONLY),
+             "generation.entry": "nope"})
+    with pytest.raises(Exception):
+        admin._validate_settings(
+            {"llm.models_json": json.dumps(
+                [{**IDLE_ONLY[0], "kind": "embedding"}]),
+             "generation.entry": "sf-cheap"})
+    # Removing a still-referenced entry is rejected.
+    _set_entries(IDLE_ONLY)
+    database.set_setting("generation.entry", "sf-cheap")
+    with pytest.raises(Exception):
+        admin._validate_settings({"llm.models_json": "[]"})
+
+
+def test_admin_html_single_model_listeners():
+    html = (admin.__file__.replace("admin.py", "admin.html"))
+    text = open(html, encoding="utf-8").read()
+    assert text.count('$("add-model-btn").addEventListener') == 1

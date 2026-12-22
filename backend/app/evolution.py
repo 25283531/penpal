@@ -34,7 +34,8 @@ from . import consolidation_schema, crisis, database, eligibility
 from .consolidation_schema import ConsolidationSchemaError
 from .content_filter import classify_user_letter, contains_banned
 from .lang import EN, detect_language
-from .llm import LLMError, LLMNotConfigured, chat_complete
+from .llm import (LLMDeferred, LLMError, LLMNotConfigured,
+                  LLMProviderError, chat_complete)
 
 # Relationship stages: (minimum user letters sent, stage name,
 # minimum depth score). Count alone never upgrades past 熟悉:
@@ -1258,6 +1259,7 @@ def _structured_consolidation_job(device_id: str, character_id: str,
     job_id = consolidation_schema.job_id_for(key)
     outcome = {"added": 0, "insight": False, "persona_updated": False,
                "pending": False, "idempotent_replay": False,
+               "deferred": False,
                "job_id": job_id, "idempotency_key": key}
     if database.get_consolidation_applied(key) is not None:
         outcome["idempotent_replay"] = True
@@ -1314,6 +1316,12 @@ def _structured_consolidation_job(device_id: str, character_id: str,
         try:
             raw = chat_complete(system, user, max_tokens=800,
                                 temperature=0.15, json_mode=True)
+        except (LLMDeferred, LLMProviderError):
+            # Busy/idle schedule or broken/disabled generation
+            # entry: no model call happened — defer without
+            # queueing/burning pending attempts.
+            outcome["deferred"] = True
+            return outcome
         except (LLMNotConfigured, LLMError):
             return outcome
         try:
@@ -1326,6 +1334,9 @@ def _structured_consolidation_job(device_id: str, character_id: str,
                     user + consolidation_schema.correction_prompt(
                         first_error.errors, language=language),
                     max_tokens=800, temperature=0.15, json_mode=True)
+            except (LLMDeferred, LLMProviderError):
+                outcome["deferred"] = True
+                return outcome
             except (LLMNotConfigured, LLMError) as provider_error:
                 return _queue_pending(
                     raw,
@@ -1633,6 +1644,12 @@ def process_consolidation_pending(
                 database.resolve_consolidation_pending(
                     row["idempotency_key"])
                 counts["resolved"] += 1
+            elif out.get("deferred"):
+                # Schedule window closed / entry disabled: leave
+                # the row untouched — attempts must not burn
+                # toward the cap while no model call can happen.
+                counts["processed"] -= 1
+                counts["skipped"] += 1
             elif out["pending"]:
                 # _queue_pending already bumped attempts on the
                 # (possibly subset) key; a subset row supersedes

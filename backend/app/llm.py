@@ -243,6 +243,17 @@ class LLMProviderError(ValueError):
     """Requested provider id is unknown or not configured (maps to HTTP 400)."""
 
 
+class LLMEntryDisabled(LLMProviderError):
+    """Assigned registry entry is disabled — a configuration error,
+    not a busy/idle deferral (no recovery time exists)."""
+
+    def __init__(self, entry_id: str):
+        self.entry_id = entry_id
+        super().__init__(
+            f"generation model entry {entry_id!r} is disabled; "
+            "re-enable it or assign another entry in /admin")
+
+
 def _provider_config(provider_id: str) -> dict:
     if provider_id not in PROVIDER_NAMES:
         raise LLMProviderError(
@@ -498,6 +509,8 @@ def _generation_entry_or_defer():
         raise LLMProviderError(str(e)) from e
     if entry is None:
         return None
+    if not entry.get("enabled", True):
+        raise LLMEntryDisabled(entry["id"])
     if not model_registry.is_available(entry):
         raise LLMDeferred(
             entry["id"], model_registry.next_available(entry))

@@ -189,6 +189,11 @@ def resolve_review_target(generation_provider: str | None,
                 f"review entry {entry['id']!r} provider "
                 f"{entry['provider']!r} is not configured; "
                 "refusing to fall back silently")
+        if not entry.get("enabled", True):
+            raise ReviewUnavailable(
+                f"review entry {entry['id']!r} is disabled; "
+                "dynamic replies pause (configuration error, "
+                "not a schedule deferral)")
         if not model_registry.is_available(entry):
             raise ReviewUnavailable(
                 f"review entry {entry['id']!r} is outside its "

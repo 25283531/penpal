@@ -23,7 +23,9 @@ from .content_filter import (
     boundary_instruction, classify_user_letter, validate_reply)
 from .context import build_reply_context_with_memories, cited_memory_ids
 from .lang import EN, detect_language
-from .llm import LLMDeferred, LLMError, LLMNotConfigured, generate_reply_text
+from .llm import (LLMDeferred, LLMEntryDisabled, LLMError,
+                  LLMNotConfigured, LLMProviderError,
+                  generate_reply_text)
 from . import semantic_review
 from .semantic_review import ReviewRejected, ReviewUnavailable
 
@@ -127,6 +129,23 @@ def _empty_all_result(day: str) -> dict:
     }
 
 
+def _idle_generation_budget() -> dict | None:
+    """Shared per-pass generation-call budget when the assigned
+    generation entry is idle-only, else None (unlimited). One
+    budget object is shared across ALL devices in a scheduler
+    pass — the limit is global, not per device."""
+    try:
+        from . import model_registry
+        entry = model_registry.role_entry("generation")
+        if entry is not None and entry["idle_enabled"] \
+                and not entry["busy_enabled"]:
+            return {"limit": model_registry.idle_batch_limit(),
+                    "used": 0}
+    except Exception:
+        return None  # broken registry fails per-letter in generation
+    return None
+
+
 def process_all_due_replies(day: str | None = None, process_fn=None) -> dict:
     """Process every device's due letters for `day` (default today).
 
@@ -139,11 +158,15 @@ def process_all_due_replies(day: str | None = None, process_fn=None) -> dict:
     """
     today = day or datetime.now(timezone.utc).isoformat()
     fn = process_fn or process_due_replies
+    budget = _idle_generation_budget() if process_fn is None else None
     result = _empty_all_result(today)
     for device_id in database.devices_with_due_letters(today):
         result["devices"] += 1
         try:
-            per_device = fn(device_id, today)
+            per_device = (fn(device_id, today,
+                             generation_budget=budget)
+                          if process_fn is None
+                          else fn(device_id, today))
         except Exception as e:  # noqa: BLE001 — one bad device must not block the rest
             result["failed"] += 1
             result["error_counts"]["scheduler_device_failed"] = (
@@ -176,7 +199,8 @@ def process_all_due_replies(day: str | None = None, process_fn=None) -> dict:
     return result
 
 
-def process_due_replies(device_id: str, day: str | None = None) -> dict:
+def process_due_replies(device_id: str, day: str | None = None,
+                        generation_budget: dict | None = None) -> dict:
     """Process this device's due letters for `day` (default today).
 
     Returns {"processed": n, "replied": n, "queued": n, "failed": n,
@@ -197,16 +221,10 @@ def process_due_replies(device_id: str, day: str | None = None) -> dict:
     # Idle-only generation spreads its backlog: at most
     # llm.idle_batch_limit letters per scheduler pass, the rest
     # stay queued for later passes inside the idle window.
-    idle_only_limit = None
-    try:
-        from . import model_registry
-        _entry = model_registry.role_entry("generation")
-        if _entry is not None and _entry["idle_enabled"] \
-                and not _entry["busy_enabled"]:
-            idle_only_limit = model_registry.idle_batch_limit()
-    except Exception:
-        idle_only_limit = None  # broken registry fails in generation
-    generated_this_pass = 0
+    # Manual trigger (no shared budget passed) gets its own
+    # per-call budget; scheduler passes share one global budget.
+    budget = (generation_budget if generation_budget is not None
+              else _idle_generation_budget())
     for letter in due:
         result["processed"] += 1
         char = database.character_for_llm(letter["character_id"], device_id)
@@ -237,8 +255,7 @@ def process_due_replies(device_id: str, day: str | None = None) -> dict:
                 "status": "replied", "code": "crisis_referral",
             })
             continue
-        if idle_only_limit is not None \
-                and generated_this_pass >= idle_only_limit:
+        if budget is not None and budget["used"] >= budget["limit"]:
             result["queued"] += 1
             result["details"].append({
                 "letter_id": letter["id"],
@@ -276,10 +293,16 @@ def process_due_replies(device_id: str, day: str | None = None) -> dict:
             context, injected = build_reply_context_with_memories(
                 device_id, letter["character_id"],
                 query_text=letter["text"], language=language)
+            # Reserve budget BEFORE the generation call: review
+            # failure/rejection after generation still consumed a
+            # model call and must count (PR23 P1). Refunded only
+            # when generation never ran (deferred / not configured
+            # / broken entry — handled in except blocks below).
+            if budget is not None:
+                budget["used"] += 1
             text = generate_reply_text(char, letter["text"], context=context,
                                        language=language,
                                        boundary_note=boundary_note)
-            generated_this_pass += 1
         except ReviewUnavailable as e:
             # Fail-closed (定稿 §5.1.4): classifier timeout/failure
             # pauses sending. The letter stays in_transit and is
@@ -316,6 +339,8 @@ def process_due_replies(device_id: str, day: str | None = None) -> dict:
                 "next_retry_at": state["next_retry_at"]})
             continue
         except LLMDeferred as e:
+            if budget is not None:
+                budget["used"] -= 1  # no generation call happened
             # Busy/idle schedule: queue until the model's window
             # opens. Not a failure, no attempt counting, and no
             # reroute to a busy-time model (cost intent).
@@ -329,10 +354,45 @@ def process_due_replies(device_id: str, day: str | None = None) -> dict:
                                    if e.next_available else None)})
             continue
         except LLMNotConfigured:
+            if budget is not None:
+                budget["used"] -= 1  # no generation call happened
             result["queued"] += 1
             result["llm_unavailable"] = True
             result["details"].append({"letter_id": letter["id"], "status": "queued_no_llm",
                                       "code": "llm_not_configured"})
+            continue
+        except LLMEntryDisabled as e:
+            if budget is not None:
+                budget["used"] -= 1  # no generation call happened
+            # Disabled assigned entry = configuration error, not a
+            # schedule deferral: surface it distinctly + aggregate
+            # alert counter; letter stays queued for re-enable.
+            try:
+                database.record_violation("生成模型条目已禁用")
+            except Exception:
+                pass
+            result["queued"] += 1
+            result["llm_unavailable"] = True
+            result["details"].append({
+                "letter_id": letter["id"], "status": "queued_no_llm",
+                "code": "model_entry_disabled", "entry": e.entry_id,
+                "error": str(e)[:200]})
+            continue
+        except LLMProviderError as e:
+            if budget is not None:
+                budget["used"] -= 1  # no generation call happened
+            # Broken role entry / provider config: fail this letter
+            # only — never abort the pass (a crisis letter later in
+            # the list must still get its static template).
+            try:
+                database.record_violation("生成模型配置错误")
+            except Exception:
+                pass
+            result["queued"] += 1
+            result["llm_unavailable"] = True
+            result["details"].append({
+                "letter_id": letter["id"], "status": "queued_no_llm",
+                "code": "model_entry_invalid", "error": str(e)[:200]})
             continue
         except LLMError as e:
             result["failed"] += 1
