@@ -312,7 +312,7 @@ def _set_record(conn, source_id: str, source_type: str, eligibility: str,
         (source_id, source_type, risk_class, eligibility, reason_code,
          policy_version, _now_iso()),
     )
-    if source_type == TYPE_MEMORY and eligibility != ELIGIBLE:
+    if eligibility != ELIGIBLE:
         # Batch 4 dual-review P1: a memory that stops being
         # eligible (crisis rescan, lineage invalidation,
         # deletion_pending, pending publish) must not keep a
@@ -320,16 +320,33 @@ def _set_record(conn, source_id: str, source_type: str, eligibility: str,
         # eligibility tightening, so no reader can observe
         # ineligible-but-vectorised state. Table may be absent
         # on pre-Batch-4 databases.
-        try:
-            memory_id = int(source_id)
-        except (TypeError, ValueError):
-            memory_id = None
-        if memory_id is not None and conn.execute(
+        # Round 2 P1: this must also cover DESCENDANT memories
+        # when a lineage SOURCE tightens to pending — the
+        # descendant's own record stays eligible (so restoring
+        # the source restores it, publish semantics unchanged)
+        # but its effective eligibility is pending, so its
+        # vector must go in this same transaction.
+        if conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table'"
                 " AND name = 'memory_embeddings'").fetchone():
-            conn.execute(
-                "DELETE FROM memory_embeddings WHERE memory_id = ?",
-                (memory_id,))
+            memory_ids: list[int] = []
+            if source_type == TYPE_MEMORY:
+                try:
+                    memory_ids.append(int(source_id))
+                except (TypeError, ValueError):
+                    pass
+            for did, dtype in _descendants(conn, source_id,
+                                           source_type):
+                if dtype == TYPE_MEMORY:
+                    try:
+                        memory_ids.append(int(did))
+                    except (TypeError, ValueError):
+                        continue
+            for memory_id in memory_ids:
+                conn.execute(
+                    "DELETE FROM memory_embeddings"
+                    " WHERE memory_id = ?",
+                    (memory_id,))
     return _get_row(conn, source_id, source_type)
 
 
@@ -518,7 +535,10 @@ def set_eligibility(source_id, source_type: str, eligibility: str,
                     policy_version: int = POLICY_VERSION) -> dict:
     """Explicitly set a record, always bumping eligibility_version.
     Setting ineligible cascades to all lineage descendants in the
-    same transaction. Returns the new record."""
+    same transaction; setting pending purges descendant memories'
+    stored vectors in the same transaction (their own records stay
+    eligible so restoring the source restores them, but effective
+    eligibility is pending meanwhile). Returns the new record."""
     sid, stype = _norm_id(source_id), _norm_type(source_type)
     if eligibility not in _ELIGIBILITIES:
         raise ValueError(f"unknown eligibility: {eligibility}")

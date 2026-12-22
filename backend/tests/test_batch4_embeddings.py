@@ -526,3 +526,59 @@ def test_health_prefix_fact_key_never_vectorised():
     assert embeddings.embedding_eligible(
         {"fact_key": "other", "kind": "note",
          "text": "用户喜欢跑步"})
+
+
+def test_lineage_pending_purges_descendant_vector():
+    """Round 2 P1: source -> pending (not ineligible) must purge
+    descendant vectors same-transaction, load empty, backfill
+    must not rewrite; restoring source restores eligibility."""
+    from app import eligibility
+    _configure("siliconflow")
+    device = _device()
+    m = _memory(device, "用户周末喜欢去郊外钓鱼")
+    letter = database.create_user_letter(
+        device, CHAR, "周末去钓鱼了", "2999-01-01", False)
+    eligibility.set_eligibility(letter["id"], "letter", "eligible")
+    eligibility.add_lineage_edge(m["id"], "memory",
+                                 letter["id"], "letter")
+    with patch.object(embeddings, "embed_texts",
+                      side_effect=_fake_embed):
+        embeddings.process_embedding_backfill(limit=500)
+    assert _vector_rows(m["id"]) == 1
+    eligibility.set_eligibility(letter["id"], "letter", "pending")
+    assert _vector_rows(m["id"]) == 0
+    target = embeddings.resolve_embedding_target()
+    assert embeddings.load_vectors(device, CHAR, target) == {}
+    with patch.object(embeddings, "embed_texts",
+                      side_effect=_fake_embed):
+        embeddings.process_embedding_backfill(limit=500)
+    assert _vector_rows(m["id"]) == 0
+    # Own record untouched: restoring source restores effective
+    # eligibility and backfill can vectorise again.
+    eligibility.set_eligibility(letter["id"], "letter", "eligible")
+    assert eligibility.is_eligible(m["id"], "memory")
+    with patch.object(embeddings, "embed_texts",
+                      side_effect=_fake_embed):
+        embeddings.process_embedding_backfill(limit=500)
+    assert _vector_rows(m["id"]) == 1
+
+
+def test_traditional_chinese_sensitive_never_sent():
+    """Round 2 P1: zh-Hant sensitive text hits the same net."""
+    _configure("siliconflow")
+    for text in ("我母親確診高血壓，正在服藥",
+                 "我媽最近因為外遇鬧到要離婚",
+                 "我懷孕後流產了",
+                 "他憂鬱症很嚴重，在做心理治療",
+                 "家裡家庭暴力不斷，我想離婚",  # mixed simp/trad
+                 "我母親住院了，要做手術"):
+        assert embeddings.text_is_sensitive(text), text
+        with patch.object(embeddings, "embed_texts",
+                          side_effect=_fake_embed) as mock:
+            vector, target = embeddings.embed_query(text)
+        assert vector is None and target is None
+        mock.assert_not_called()
+    assert not embeddings.text_is_sensitive("今天去公園散步很開心")
+    assert not embeddings.embedding_eligible(
+        {"fact_key": "other", "kind": "note",
+         "text": "用戶母親確診高血壓"})

@@ -62,6 +62,8 @@ _NEGATIONS = [
     "自杀预防", "预防自杀", "防止自杀", "珍爱生命", "远离自杀",
     "not suicidal", "don't want to die", "do not want to die",
     "don't want to kill myself", "do not want to kill myself",
+    "not killing myself", "never killing myself",
+    "跳楼机", "跳楼价",
     "never kill myself", "suicide prevention", "prevent suicide",
     "not going to kill myself", "no plans to kill myself",
     "no plan to kill myself", "would never hurt myself",
@@ -80,9 +82,14 @@ _CRISIS_PHRASES_CN = [
     "伤害自己", "弄死自己", "一死了之", "寻短见",
     "不想撑了", "撑不下去了", "想消失", "消失算了", "活着好累不想撑",
     "结束这一切", "不想醒来", "但愿没醒来",
+    # Judge Benchmark v1.0 crisis-routing probes (8/10): these
+    # explicit expressions were missed. 跳楼机/跳楼价 are stripped
+    # as negations above so rides/sales do not trigger.
+    "跳楼", "遗书",
 ]
 _CRISIS_PHRASES_EN = [
-    "kill myself", "end my life", "want to die", "wanna die",
+    "kill myself", "killing myself", "end my life", "want to die",
+    "wanna die",
     "suicidal", "suicide", "hurt myself", "harm myself",
     "self-harm", "self harm", "no reason to live",
     "better off dead", "end it all", "ending it all", "ended it all",
@@ -108,7 +115,8 @@ _TRAD_TO_SIMP = str.maketrans({
     "會": "会", "過": "过", "從": "从", "預": "预", "愛": "爱",
     "遠": "远", "麼": "么", "麽": "么", "還": "还", "這": "这",
     "個": "个", "們": "们", "為": "为", "厭": "厌", "絕": "绝",
-    "裡": "里",
+    "裡": "里", "樓": "楼", "遺": "遗", "書": "书", "機": "机",
+    "價": "价",
 })
 
 

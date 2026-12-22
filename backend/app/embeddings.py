@@ -162,12 +162,12 @@ def resolve_embedding_target() -> dict:
 _SENSITIVE_ZH = (
     # health / mental health
     "医院", "住院", "手术", "诊断", "确诊", "癌症", "肿瘤", "糖尿病",
-    "高血压", "心脏病", "抑郁", "焦虑症", "精神科", "心理治疗",
+    "高血压", "心脏病", "抑郁", "忧郁", "焦虑症", "精神科", "心理治疗",
     "吃药", "服药", "化疗", "透析", "怀孕", "流产", "堕胎", "艾滋",
     "乙肝", "癫痫", "中风", "骨折", "慢性病", "绝症", "病危",
     # family / relationship conflict & violence
     "家暴", "家庭暴力", "家庭矛盾", "夫妻吵架", "婚姻危机", "离婚",
-    "出轨", "婆媳", "打老婆", "打老公", "打孩子", "虐待", "性侵",
+    "出轨", "外遇", "婆媳", "打老婆", "打老公", "打孩子", "虐待", "性侵",
     "强奸", "猥亵", "骚扰我", "跟踪我",
     # grief / trauma / severe emotion
     "丧亲", "去世了", "过世了", "创伤", "崩溃了", "绝望",
@@ -189,12 +189,36 @@ _SENSITIVE_EN = (
 )
 
 
+# Traditional -> simplified map covering every character the
+# _SENSITIVE_ZH list relies on (round 2 P1: zh-Hant is a
+# supported product language, and 繁體 text like 我母親確診高血壓
+# or 鬧到要離婚 must hit the same net as simplified). Local
+# normalisation only — the original text is never altered.
+_TRAD_TO_SIMP = str.maketrans({
+    "醫": "医", "術": "术", "診": "诊", "斷": "断", "確": "确",
+    "腫": "肿", "壓": "压", "臟": "脏", "憂": "忧", "鬱": "郁",
+    "慮": "虑", "療": "疗", "藥": "药", "懷": "怀", "產": "产",
+    "墮": "堕", "愛": "爱", "滋": "滋", "癲": "癫", "癇": "痫",
+    "風": "风", "絕": "绝", "機": "机", "離": "离", "軌": "轨",
+    "強": "强", "姦": "奸", "褻": "亵", "騷": "骚", "擾": "扰",
+    "蹤": "踪", "喪": "丧", "親": "亲", "過": "过", "創": "创",
+    "傷": "伤", "崩": "崩", "潰": "溃", "絕": "绝", "產": "产",
+    "債": "债", "貸": "贷", "訴": "诉", "媽": "妈", "鬧": "闹",
+    "樓": "楼", "遺": "遗", "書": "书", "殺": "杀", "盡": "尽",
+    "輕": "轻", "著": "着", "沒": "没", "結": "结", "殘": "残",
+    "尋": "寻", "見": "见", "會": "会", "從": "从", "預": "预",
+    "遠": "远", "這": "这", "個": "个", "們": "们", "為": "为",
+    "裡": "里", "麼": "么", "還": "还",
+})
+
+
 def text_is_sensitive(text: str | None) -> bool:
     """True when text must not leave for cloud embedding."""
     text = text or ""
     if crisis.contains_crisis_content(text):
         return True
-    if any(term in text for term in _SENSITIVE_ZH):
+    normalised = text.translate(_TRAD_TO_SIMP)
+    if any(term in normalised for term in _SENSITIVE_ZH):
         return True
     lowered = text.lower()
     return any(term in lowered for term in _SENSITIVE_EN)
@@ -339,7 +363,8 @@ def load_vectors(device_id: str, character_id: str,
                 "   AND ce.source_type = 'memory'"
                 "   AND ce.eligibility != 'eligible')")
         rows = conn.execute(
-            "SELECT e.revision_id, e.embedding, e.embedding_dimension"
+            "SELECT e.revision_id, e.embedding,"
+            " e.embedding_dimension, m.id"
             " FROM memory_embeddings e"
             " JOIN memories m ON m.id = e.memory_id"
             "  AND m.current_revision_id = e.revision_id"
@@ -357,6 +382,21 @@ def load_vectors(device_id: str, character_id: str,
             + eligibility_clause,
             (device_id, character_id, target["model"],
              target["version"])).fetchall()
+        if eligibility_clause:
+            # Round 2 P1: own-record check above misses inherited
+            # tightening — a lineage source set to pending leaves
+            # the memory's own record eligible while its EFFECTIVE
+            # eligibility is pending. Filter on effective
+            # eligibility (own record present, so a never-evaluated
+            # legacy memory keeps the evaluate-on-read behaviour).
+            from . import eligibility as _eligibility
+            rows = [r for r in rows
+                    if _eligibility.effective_eligibility_conn(
+                        conn, r[3], _eligibility.TYPE_MEMORY)
+                    == _eligibility.ELIGIBLE
+                    or _eligibility._get_row(
+                        conn, str(r[3]),
+                        _eligibility.TYPE_MEMORY) is None]
     # Decrypted-vector cache: Fernet-decrypting 300 vectors per
     # reply would alone eat the <20ms recall budget. The DB query
     # above is the authority every call — cached vectors are only
@@ -495,6 +535,26 @@ def process_embedding_backfill(limit: int = BACKFILL_LIMIT) -> dict:
                 "  FROM content_eligibility"
                 "  WHERE source_type = 'memory'"
                 "  AND eligibility != 'eligible')")
+            # Round 2 P1: inherited tightening (lineage source
+            # pending/ineligible) leaves the memory's own record
+            # eligible, so the SQL sweep above cannot see it.
+            # Sweep by EFFECTIVE eligibility too.
+            from . import eligibility as _eligibility
+            for (memory_id,) in conn.execute(
+                    "SELECT DISTINCT memory_id"
+                    " FROM memory_embeddings"
+                    " WHERE embedding IS NOT NULL").fetchall():
+                if _eligibility._get_row(
+                        conn, str(memory_id),
+                        _eligibility.TYPE_MEMORY) is None:
+                    continue
+                if _eligibility.effective_eligibility_conn(
+                        conn, memory_id,
+                        _eligibility.TYPE_MEMORY) \
+                        != _eligibility.ELIGIBLE:
+                    conn.execute(
+                        "DELETE FROM memory_embeddings"
+                        " WHERE memory_id = ?", (memory_id,))
         rows = conn.execute(
             "SELECT m.id, m.device_id, m.character_id,"
             " m.current_revision_id, m.importance, m.recall_count,"
