@@ -793,6 +793,64 @@ def test_letter_delete_restores_evidence_memory_descendants(
     assert summary_record["eligibility"] == "pending"
 
 
+def test_cross_deletion_does_not_restore_other_pending_isolation(
+        isolated_db, monkeypatch):
+    # L1 and L2 both evidence A (memory_sources only, no lineage
+    # edges from either letter); B derives from A via lineage.
+    # L1's deletion fails to commit (A/B quarantined), then L2's
+    # deletion commits: that must NOT lift L1's isolation. Only
+    # when L1's own deletion finally commits do A/B restore.
+    device = "rev-cross-deletion-restore"
+    letter1 = database.create_user_letter(
+        device, "US01", "我住在新加坡。", "2999-01-01", False)
+    letter2 = database.create_user_letter(
+        device, "US01", "我确实住在新加坡，养了一只猫。",
+        "2999-01-01", False)
+    mem_a = database.create_memory(
+        device, "US01", "profile", "他住在新加坡",
+        source_letter_ids=[letter1["id"], letter2["id"]])
+    mem_b = database.create_memory(
+        device, "US01", "note", "他周末常去植物园")
+    for letter, text in ((letter1, "我住在新加坡。"),
+                         (letter2, "我确实住在新加坡，养了一只猫。")):
+        eligibility.evaluate_letter(
+            {"id": letter["id"], "direction": "user", "text": text})
+    eligibility.evaluate_text(mem_a["id"], "memory", mem_a["text"])
+    eligibility.evaluate_text(mem_b["id"], "memory", mem_b["text"])
+    eligibility.add_lineage_edge(
+        mem_b["id"], "memory", mem_a["id"], "memory")
+    assert eligibility.is_eligible(mem_a["id"], "memory")
+    assert eligibility.is_eligible(mem_b["id"], "memory")
+
+    _unreachable_object_store(monkeypatch)
+    with pytest.raises(tombstones.DeletionNotCommitted):
+        database.delete_letter_for_device(device, letter1["id"])
+    for mid in (mem_a["id"], mem_b["id"]):
+        record = eligibility.get_eligibility(mid, "memory")
+        assert record["eligibility"] == "pending"
+        assert record["reason_code"] == "deletion_pending"
+
+    monkeypatch.delenv("PENPAL_TOMBSTONE_OBJECT_ENDPOINT")
+    monkeypatch.delenv("PENPAL_TOMBSTONE_OBJECT_BUCKET")
+    # L2 commits while L1 is still deletion-pending: A still
+    # cites L1 as remaining evidence, so neither A nor its
+    # lineage descendant B may restore.
+    assert database.delete_letter_for_device(device, letter2["id"])
+    for mid in (mem_a["id"], mem_b["id"]):
+        record = eligibility.get_eligibility(mid, "memory")
+        assert record["eligibility"] == "pending", record
+        assert record["reason_code"] == "deletion_pending"
+        assert not eligibility.is_eligible(mid, "memory")
+    assert eligibility.filter_eligible_memories(
+        database.list_memories(device, "US01")) == []
+
+    # L1's own deletion commits: remaining evidence is gone,
+    # A re-evaluates and both restore.
+    assert database.delete_letter_for_device(device, letter1["id"])
+    assert eligibility.is_eligible(mem_a["id"], "memory")
+    assert eligibility.is_eligible(mem_b["id"], "memory")
+
+
 def test_supersede_writer_writes_back_source_revisions(isolated_db):
     # The supersede writer moves the old fact's revision pointer
     # inside the publish transaction; the new revision must be

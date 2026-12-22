@@ -179,3 +179,13 @@ medium；剩 0 封降 low+disputed）→ 变化追加 `evidence_removed` 版
   revision，发布提交后回写 `source_memory_revisions`，
   同批后续纠正/摘要/条目按新 revision 做 TOCTOU 校验；
   回滚时不回写（指针未实际移动）。
+
+## 双审修复第三轮（2026-12-22，PR #17 复核轮 3）
+
+- 跨删除请求恢复守卫：`deletion_pending` 标记不记录是哪次删除
+  请求隔离的，删信提交后不得仅凭标记恢复。恢复前重算每个候选
+  记忆的剩余证据信（memory_sources，被删信除外）与 lineage
+  来源（被删信边除外）的有效资格，任一 pending/ineligible/
+  无记录即不恢复、保持 deletion_pending，等该来源自身删除提交
+  后再重算；lineage 来源是同批候选记忆时须其先可恢复（不动点
+  判定），派生后代不抢先于被挡住的祖先恢复。
