@@ -61,7 +61,9 @@ def run(rows: list[dict]) -> int:
     from app import database, semantic_review
     from app.content_filter import validate_reply
 
-    database.init_db()
+    # No init_db(): --run targets an existing deployment DB (settings
+    # + character canon); running startup recovery concurrently with
+    # the live server would be unsafe. Character/settings reads only.
     generation_provider = database.get_setting("llm.default_provider", "qwen")
     try:
         target = semantic_review.resolve_review_target(
