@@ -97,6 +97,16 @@ def run_scheduled_pass(day: str | None = None, process_fn=None) -> dict:
             "processed": 0, "resolved": 0, "failed": 0, "skipped": 0,
             "memories_added": 0, "error": str(e)[:500],
         }
+    # Safety net for deletion_pending memories whose blocking
+    # source recovered through a path with no deletion event:
+    # re-evaluate every pass (idempotent, one scan when empty).
+    try:
+        result["deletion_pending_restored"] = len(
+            database.reevaluate_deletion_pending_memories())
+    except Exception as e:  # noqa: BLE001 — must not kill the pass
+        logger.exception("deletion_pending re-evaluation failed")
+        result["deletion_pending_restored"] = 0
+        result["deletion_pending_error"] = str(e)[:500]
     finished_at = datetime.now(timezone.utc).isoformat()
     record = database.record_scheduler_run({
         "started_at": started_at,

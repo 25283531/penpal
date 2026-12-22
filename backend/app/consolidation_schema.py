@@ -1,20 +1,35 @@
-"""Strict structured-output contract for memory consolidation (Batch 1 / L).
+"""Strict structured-output contract for memory consolidation.
 
-Design source: Slowfriend 记忆性格演化架构设计定稿 §3.2. The model may
-only *propose* memories; nothing it returns becomes a memory or a
-persona summary until it passes this deterministic schema.
+Design source: Slowfriend 记忆性格演化架构设计定稿 §2.1/§2.3/§3.2/§3.3
+(Batch 1 / L structured output, Batch 2 / B+J controlled enums and
+correction proposals). The model may only *propose* memories and
+corrections; nothing it returns becomes a memory, a revision or a
+persona summary until it passes this deterministic schema and the
+backend transaction checks in evolution/database.
 
-Contract (schema_version ``consolidation-schema-v1``):
+Contract (schema_version ``consolidation-schema-v2``; v1 payloads
+with only the old fields remain valid — new fields are optional and
+only appear in the normalized output when the model supplied them,
+so stored v1 validated results re-validate unchanged):
 
-- Top level must be a JSON object with exactly the fields
-  ``memories`` and ``persona_summary``. **Unknown fields are
-  rejected** (not silently ignored) at every level, so a model
-  inventing e.g. ``entity``/``fact_key``/``corrections`` ahead of the
-  batch that defines them fails validation and is retried / queued
-  instead of being half-applied.
+- Top level must be a JSON object with fields drawn only from
+  ``memories`` / ``persona_summary`` / ``corrections`` (the first
+  two required). **Unknown fields are rejected** (not silently
+  ignored) at every level.
 - ``memories`` is a list of at most 5 items, at most 1 of kind
   ``insight``. Each item is an object with fields drawn only from
-  ``kind`` / ``text`` / ``emotion`` / ``importance``:
+  ``kind`` / ``text`` / ``emotion`` / ``importance`` plus the
+  Batch 2 controlled fields ``entity`` / ``fact_key`` /
+  ``subject_label`` / ``confidence`` / ``update_reason`` /
+  ``valid_from`` / ``valid_to`` / ``valid_until`` / ``event_time``
+  / ``time_precision`` (enums below; the model may not invent
+  values):
+- ``corrections`` is a list of at most 5 correction *proposals*
+  (§3.3): ``target_memory_id`` (the [#id] shown in the prompt),
+  ``text`` (the corrected fact), optional ``kind`` / ``entity`` /
+  ``fact_key`` / ``correction_type`` / validity fields. The
+  backend verifies the target belongs to the current
+  (device, character) before applying anything.
 
   - ``kind`` (required): one of :data:`MEMORY_KINDS` — the same set
     ``database.MEMORY_KINDS`` exposes (single source of truth here,
@@ -63,22 +78,76 @@ from .lang import EN
 # when this contract changes. A version change yields a new
 # idempotency key, i.e. an intentional re-extraction (定稿 §3.2);
 # retries of the same job keep the same key and never re-apply.
-EXTRACTOR_VERSION = "consolidation-extractor-v1"
-PROMPT_VERSION = "consolidation-prompt-v1"
-SCHEMA_VERSION = "consolidation-schema-v1"
+EXTRACTOR_VERSION = "consolidation-extractor-v2"
+PROMPT_VERSION = "consolidation-prompt-v2"
+SCHEMA_VERSION = "consolidation-schema-v2"
 
 MEMORY_KINDS = frozenset({
     "profile", "preference", "milestone", "progress", "note",
     "emotion", "insight",
 })
 
+# ---- Batch 2 controlled enums (定稿 §2.1/§2.3; LLM may not invent) ----
+FAMILY_ROLES = frozenset({
+    "mother", "father", "spouse", "partner", "child", "sibling",
+    "grandparent", "other",
+})
+ENTITIES = frozenset(
+    {"user", "user.friend", "other"}
+    | {f"user.family.{role}" for role in FAMILY_ROLES})
+FACT_KEYS = frozenset({
+    "primary_residence", "temporary_location", "work_location",
+    "travel_destination", "occupation", "company",
+    "relationship_status", "family_member", "health_self",
+    "health_family", "pet", "goal_active", "habit", "hobby", "other",
+})
+# Single-value slots may auto-supersede under §2.3 typed rules;
+# multi-value slots only append / correction-by-id, never overwrite
+# by key (two cats must not cover each other).
+SINGLE_VALUE_FACT_KEYS = frozenset({
+    "primary_residence", "temporary_location", "work_location",
+    "travel_destination", "occupation", "company",
+    "relationship_status", "health_self",
+})
+MULTI_VALUE_FACT_KEYS = frozenset({
+    "family_member", "health_family", "pet", "goal_active",
+    "habit", "hobby",
+})
+CONFIDENCES = frozenset({"high", "medium", "low"})
+MEMORY_STATUSES = frozenset({
+    "active", "resolved", "superseded", "disputed", "historical",
+})
+UPDATE_REASONS = frozenset({
+    "correction", "new_period", "temporary_change", "contradiction",
+    "unknown",
+})
+TIME_PRECISIONS = frozenset({"exact", "day", "month", "year", "fuzzy"})
+EVIDENCE_TYPES = frozenset({
+    "direct", "correction", "repeated", "inference",
+})
+
 MAX_MEMORIES = 5
+MAX_CORRECTIONS = 5
 MAX_INSIGHTS = 1
 MAX_EMOTION_CHARS = 32
+MAX_SUBJECT_LABEL_CHARS = 64
 DEFAULT_IMPORTANCE = 0.6
 
-_TOP_FIELDS = frozenset({"memories", "persona_summary"})
-_MEMORY_FIELDS = frozenset({"kind", "text", "emotion", "importance"})
+_TOP_FIELDS = frozenset({"memories", "persona_summary", "corrections"})
+_MEMORY_FIELDS = frozenset({
+    "kind", "text", "emotion", "importance", "entity", "fact_key",
+    "subject_label", "confidence", "update_reason", "valid_from",
+    "valid_to", "valid_until", "event_time", "time_precision",
+})
+_CORRECTION_FIELDS = frozenset({
+    "target_memory_id", "text", "kind", "entity", "fact_key",
+    "subject_label", "correction_type", "valid_from", "valid_to",
+    "valid_until", "event_time", "time_precision",
+})
+_TIME_FIELDS = ("valid_from", "valid_to", "valid_until", "event_time")
+_TIME_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?"
+    r"(Z|[+-]\d{2}:?\d{2})?)?$")
 
 # Whole-payload markdown fence: opening ``` with an optional json
 # info string, closing ``` on its own line, nothing outside.
@@ -160,7 +229,7 @@ def validate_consolidation(data: object,
         errors.append(
             "output: unknown field(s) "
             + ", ".join(repr(k[:64]) for k in unknown)
-            + " (allowed: memories, persona_summary)")
+            + " (allowed: memories, persona_summary, corrections)")
     for field in ("memories", "persona_summary"):
         if field not in data:
             errors.append(f"output.{field}: required field missing")
@@ -204,9 +273,142 @@ def validate_consolidation(data: object,
                     f"output.persona_summary: at most {cap} chars, "
                     f"got {len(summary)}")
 
+    corrections_out: list[dict] = []
+    if "corrections" in data:
+        raw_corrections = data.get("corrections")
+        if not isinstance(raw_corrections, list):
+            errors.append(
+                f"output.corrections: must be an array, got "
+                f"{type(raw_corrections).__name__}")
+        else:
+            if len(raw_corrections) > MAX_CORRECTIONS:
+                errors.append(
+                    f"output.corrections: at most {MAX_CORRECTIONS} "
+                    f"items, got {len(raw_corrections)}")
+            for i, item in enumerate(raw_corrections):
+                normalized = _validate_correction(
+                    item, i, language, errors)
+                if normalized is not None:
+                    corrections_out.append(normalized)
+
     if errors:
         raise ConsolidationSchemaError(errors)
-    return {"memories": memories_out, "persona_summary": summary}
+    out = {"memories": memories_out, "persona_summary": summary}
+    # Only present when the model supplied it: v1 payloads (and
+    # stored v1 validated results) normalize to the exact v1 shape.
+    if "corrections" in data:
+        out["corrections"] = corrections_out
+    return out
+
+
+def _validate_optional_fact_fields(item: dict, path: str,
+                                   errors: list[str],
+                                   fields: tuple[str, ...]) -> dict:
+    """Validate the Batch 2 optional controlled fields present in
+    ``item``; return {field: normalized} for supplied non-null
+    values only. Enum values are never invented/coerced."""
+    ok = True
+    out: dict = {}
+    enum_fields = {
+        "entity": ENTITIES, "fact_key": FACT_KEYS,
+        "confidence": CONFIDENCES, "update_reason": UPDATE_REASONS,
+        "correction_type": UPDATE_REASONS,
+        "time_precision": TIME_PRECISIONS,
+    }
+    for field in fields:
+        if field not in item or item[field] is None:
+            continue
+        value = item[field]
+        if field in enum_fields:
+            if not isinstance(value, str) \
+                    or value not in enum_fields[field]:
+                errors.append(
+                    f"{path}.{field}: must be one of "
+                    + "|".join(sorted(enum_fields[field])))
+                ok = False
+            else:
+                out[field] = value
+        elif field == "subject_label":
+            if not isinstance(value, str) \
+                    or not value.strip() \
+                    or len(value.strip()) > MAX_SUBJECT_LABEL_CHARS:
+                errors.append(
+                    f"{path}.subject_label: must be a non-empty "
+                    f"string of at most {MAX_SUBJECT_LABEL_CHARS} "
+                    f"chars")
+                ok = False
+            else:
+                out[field] = value.strip()
+        elif field in _TIME_FIELDS:
+            if not isinstance(value, str) \
+                    or not _TIME_RE.match(value.strip()):
+                errors.append(
+                    f"{path}.{field}: must be an ISO date or "
+                    f"datetime (YYYY-MM-DD[...]) or null")
+                ok = False
+            else:
+                out[field] = value.strip()
+    if not ok:
+        out["_invalid"] = True
+    return out
+
+
+def _validate_correction(item: object, index: int,
+                         language: str | None,
+                         errors: list[str]) -> dict | None:
+    path = f"output.corrections[{index}]"
+    if not isinstance(item, dict):
+        errors.append(f"{path}: must be an object, got "
+                      f"{type(item).__name__}")
+        return None
+    ok = True
+    unknown = sorted(set(item) - _CORRECTION_FIELDS)
+    if unknown:
+        errors.append(
+            f"{path}: unknown field(s) "
+            + ", ".join(repr(k[:64]) for k in unknown)
+            + " (allowed: " + ", ".join(sorted(_CORRECTION_FIELDS))
+            + ")")
+        ok = False
+    target = item.get("target_memory_id")
+    if isinstance(target, bool) or not isinstance(target, int) \
+            or target <= 0:
+        errors.append(
+            f"{path}.target_memory_id: must be a positive integer "
+            f"(the [#id] shown in the prompt)")
+        ok = False
+    text = item.get("text")
+    if not isinstance(text, str) or not text.strip():
+        errors.append(f"{path}.text: must be a non-empty string")
+        ok = False
+        text = ""
+    else:
+        text = text.strip()
+        cap = _text_cap(language)
+        if len(text) > cap:
+            errors.append(f"{path}.text: at most {cap} chars, "
+                          f"got {len(text)}")
+            ok = False
+    kind = item.get("kind")
+    if kind is not None and (not isinstance(kind, str)
+                             or kind not in MEMORY_KINDS):
+        errors.append(
+            f"{path}.kind: must be one of "
+            + "|".join(sorted(MEMORY_KINDS)))
+        ok = False
+    fact = _validate_optional_fact_fields(
+        item, path, errors,
+        ("entity", "fact_key", "subject_label", "correction_type",
+         *_TIME_FIELDS, "time_precision"))
+    if fact.pop("_invalid", False):
+        ok = False
+    if not ok:
+        return None
+    out = {"target_memory_id": int(target), "text": text}
+    if kind is not None:
+        out["kind"] = kind
+    out.update(fact)
+    return out
 
 
 def _validate_memory(item: object, index: int,
@@ -223,7 +425,7 @@ def _validate_memory(item: object, index: int,
         errors.append(
             f"{path}: unknown field(s) "
             + ", ".join(repr(k[:64]) for k in unknown)
-            + " (allowed: kind, text, emotion, importance)")
+            + " (allowed: " + ", ".join(sorted(_MEMORY_FIELDS)) + ")")
         ok = False
 
     kind = item.get("kind")
@@ -284,14 +486,34 @@ def _validate_memory(item: object, index: int,
         ok = False
         importance = DEFAULT_IMPORTANCE
 
+    fact = _validate_optional_fact_fields(
+        item, path, errors,
+        ("entity", "fact_key", "subject_label", "confidence",
+         "update_reason", *_TIME_FIELDS, "time_precision"))
+    if fact.pop("_invalid", False):
+        ok = False
+    # Multi-value slots must identify their subject (定稿 §2.1:
+    # subject_id distinguishes two cats / two daughters); a label
+    # is how the model names it, the backend registers/reuses the
+    # stable subject_id. Without a label the fact cannot be told
+    # apart from a sibling subject, so reject rather than guess.
+    if fact.get("fact_key") in MULTI_VALUE_FACT_KEYS \
+            and "subject_label" not in fact:
+        errors.append(
+            f"{path}.subject_label: required for multi-value "
+            f"fact_key {fact['fact_key']}")
+        ok = False
+
     if not ok:
         return None
-    return {
+    out = {
         "kind": kind,
         "text": text,
         "emotion": emotion,
         "importance": float(importance),
     }
+    out.update(fact)
+    return out
 
 
 def parse_and_validate(raw: str, language: str | None = None) -> dict:
@@ -334,6 +556,8 @@ def correction_prompt(errors: list[str],
     output itself is deliberately not echoed back."""
     detail = "\n".join(f"- {e}" for e in errors)
     kinds = "|".join(sorted(MEMORY_KINDS))
+    entities = "|".join(sorted(ENTITIES))
+    fact_keys = "|".join(sorted(FACT_KEYS))
     if language == EN:
         return (
             "\n\nYour previous output failed strict schema "
@@ -341,18 +565,39 @@ def correction_prompt(errors: list[str],
             "Redo the task above and return ONLY one JSON object, "
             "no markdown fence, no prose before or after, exactly: "
             '{"memories": [{"kind": "' + kinds + '", "text": "...", '
-            '"emotion": "..." or null, "importance": 0.0-1.0}], '
+            '"emotion": "..." or null, "importance": 0.0-1.0, '
+            '"entity": "' + entities + '", "fact_key": "'
+            + fact_keys + '", "subject_label": "..." or null, '
+            '"confidence": "high|medium|low", "update_reason": '
+            '"correction|new_period|temporary_change|contradiction|unknown", '
+            '"valid_from": "YYYY-MM-DD" or null, "valid_to": null, '
+            '"valid_until": null, "event_time": null, '
+            '"time_precision": "exact|day|month|year|fuzzy"}], '
+            '"corrections": [{"target_memory_id": 12, "text": "...", '
+            '"correction_type": "correction"}], '
             '"persona_summary": "..."}. '
             f"At most {MAX_MEMORIES} memories, at most "
-            f"{MAX_INSIGHTS} insight, no unknown fields anywhere."
+            f"{MAX_INSIGHTS} insight, at most {MAX_CORRECTIONS} "
+            "corrections, no unknown fields anywhere, enum values "
+            "only from the lists above."
         )
     return (
         "\n\n你上一次的输出未通过严格 Schema 校验：\n" + detail + "\n"
         "请重做上面的任务，只返回一个 JSON 对象，不要 markdown 代码围栏、"
         "不要任何前后文字，格式严格为："
         '{"memories": [{"kind": "' + kinds + '", "text": "...", '
-        '"emotion": "..." 或 null, "importance": 0.0-1.0}], '
+        '"emotion": "..." 或 null, "importance": 0.0-1.0, '
+        '"entity": "' + entities + '", "fact_key": "'
+        + fact_keys + '", "subject_label": "..." 或 null, '
+        '"confidence": "high|medium|low", "update_reason": '
+        '"correction|new_period|temporary_change|contradiction|unknown", '
+        '"valid_from": "YYYY-MM-DD" 或 null, "valid_to": null, '
+        '"valid_until": null, "event_time": null, '
+        '"time_precision": "exact|day|month|year|fuzzy"}], '
+        '"corrections": [{"target_memory_id": 12, "text": "...", '
+        '"correction_type": "correction"}], '
         '"persona_summary": "..."}。'
-        f"最多 {MAX_MEMORIES} 条记忆、最多 {MAX_INSIGHTS} 条 insight，"
-        "任何层级都不许出现未知字段。"
+        f"最多 {MAX_MEMORIES} 条记忆、最多 {MAX_INSIGHTS} 条 insight、"
+        f"最多 {MAX_CORRECTIONS} 条 corrections，"
+        "任何层级都不许出现未知字段，枚举只能用上面列出的值。"
     )

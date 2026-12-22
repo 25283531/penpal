@@ -67,6 +67,18 @@ def encrypt_text(plaintext: str) -> str:
     return get_fernet().encrypt(plaintext.encode("utf-8")).decode("ascii")
 
 
+def hmac_digest(text: str) -> str:
+    """Keyed digest for equality lookup of an encrypted label
+    (memory_subjects.subject_label_hash, Batch 2): Fernet tokens are
+    non-deterministic, so subject reuse needs a lookup key that does
+    not expose the label to a plain dictionary attack on the DB
+    alone. Keyed with the encryption key file bytes; never log the
+    input or the key."""
+    return hmac.new(load_or_create_key(),
+                    (text or "").encode("utf-8"),
+                    hashlib.sha256).hexdigest()
+
+
 def fingerprint_for_key(key: bytes | str) -> str:
     """SHA256 fingerprint (first 12 hex chars) of one key value.
 

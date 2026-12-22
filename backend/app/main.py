@@ -59,7 +59,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 
-from . import admin, billing, crisis, database, email_auth, evolution, scheduler
+from . import (admin, billing, crisis, database, email_auth,
+               evolution, scheduler, tombstones)
 from .auth import (
     get_current_device, get_optional_device, issue_token, verify_token,
 )
@@ -1346,6 +1347,8 @@ def process_due(body: ProcessDueIn | None = None, device_id: str = Depends(get_c
 # exactly like a nonexistent one.
 
 def _public_memory(m: dict) -> dict:
+    # Additive Batch 2 fields (entity/fact_key/confidence/status/
+    # validity/anchor/revision) — old clients ignore them.
     return {
         "id": m["id"],
         "character_id": m["character_id"],
@@ -1358,6 +1361,17 @@ def _public_memory(m: dict) -> dict:
         "disabled": bool(m.get("disabled")),
         "created_at": m.get("created_at"),
         "updated_at": m.get("updated_at"),
+        "entity": m.get("entity") or "user",
+        "fact_key": m.get("fact_key") or "other",
+        "subject_id": m.get("subject_id"),
+        "confidence": m.get("confidence") or "medium",
+        "status": m.get("status") or "active",
+        "anchor": bool(m.get("anchor")),
+        "valid_from": m.get("valid_from"),
+        "valid_to": m.get("valid_to"),
+        "valid_until": m.get("valid_until"),
+        "current_revision_id": m.get("current_revision_id"),
+        "revision_no": m.get("revision_no"),
     }
 
 
@@ -1370,7 +1384,8 @@ def list_memories(character_id: str, limit: int = 300,
         raise ApiError(404, "character_not_found", "character not found")
     memories = database.list_memories(
         device_id, character_id, include_faded=True,
-        include_disabled=True, limit=max(1, min(300, limit)))
+        include_disabled=True, include_inactive=True,
+        limit=max(1, min(300, limit)))
     return {
         "character_id": character_id,
         "disabled_all": database.memory_disabled_all(device_id, character_id),
@@ -1409,9 +1424,41 @@ def patch_memory(memory_id: int, body: MemoryPatchIn,
 @app.delete("/api/v1/memories/{memory_id}")
 def delete_memory(memory_id: int,
                   device_id: str = Depends(get_current_device)):
-    if not database.delete_memory_for_device(device_id, memory_id):
+    # Tombstone protocol (定稿 §2.5): success only after the
+    # independent fault domain commits the deletion. When it
+    # cannot confirm, the memory is isolated (disabled) and the
+    # API says so — never a false "deleted".
+    try:
+        deleted = database.delete_memory_for_device(
+            device_id, memory_id)
+    except tombstones.DeletionNotCommitted:
+        raise ApiError(
+            503, "deletion_pending",
+            "deletion could not be confirmed yet; the memory has "
+            "been disabled and deletion will complete on recovery")
+    if not deleted:
         raise ApiError(404, "memory_not_found", "memory not found")
     return {"deleted": True, "id": memory_id}
+
+
+@app.delete("/api/v1/letters/{letter_id}")
+def delete_letter(letter_id: int,
+                  device_id: str = Depends(get_current_device)):
+    _require_registered(device_id)
+    # Same tombstone protocol as memory deletion, then evidence
+    # re-evaluation of memories distilled from this letter
+    # (定稿 §2.1b) in one transaction.
+    try:
+        deleted = database.delete_letter_for_device(
+            device_id, letter_id)
+    except tombstones.DeletionNotCommitted:
+        raise ApiError(
+            503, "deletion_pending",
+            "deletion could not be confirmed yet and will "
+            "complete on recovery")
+    if not deleted:
+        raise ApiError(404, "letter_not_found", "letter not found")
+    return {"deleted": True, "id": letter_id}
 
 
 @app.put("/api/v1/memories/settings")
