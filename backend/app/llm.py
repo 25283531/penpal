@@ -315,7 +315,8 @@ class _ProviderCallFailed(Exception):
 
 def _call_provider(provider_id: str, messages: list[dict],
                    max_tokens: int, temperature: float,
-                   timeout: float = 90.0) -> str:
+                   timeout: float = 90.0, json_mode: bool = False,
+                   model: str | None = None) -> str:
     cfg = _provider_config(provider_id)
     url = f"{cfg['base_url'].rstrip('/')}/chat/completions"
     headers = {
@@ -324,11 +325,15 @@ def _call_provider(provider_id: str, messages: list[dict],
     }
     try:
         with httpx.Client(timeout=timeout, trust_env=False) as client:
-            resp = client.post(
-                url, headers=headers,
-                json={"model": cfg["model"], "messages": messages,
-                      "temperature": temperature, "max_tokens": max_tokens},
-            )
+            payload = {"model": model or cfg["model"],
+                       "messages": messages,
+                       "temperature": temperature,
+                       "max_tokens": max_tokens}
+            if json_mode:
+                # OpenAI-compatible structured-output hint; callers
+                # still schema-validate (never trust the hint).
+                payload["response_format"] = {"type": "json_object"}
+            resp = client.post(url, headers=headers, json=payload)
     except httpx.HTTPError as e:
         raise _ProviderCallFailed(f"{provider_id} request failed: {e}") from e
     if resp.status_code != 200:
@@ -341,23 +346,59 @@ def _call_provider(provider_id: str, messages: list[dict],
             f"unexpected {provider_id} response: {resp.text[:300]}") from e
 
 
+def _require_explicit_provider(provider_id: str,
+                               model: str | None = None) -> None:
+    """An explicitly named provider must be usable as named.
+
+    Unknown, disabled, or unconfigured (missing key/base URL,
+    or missing model when no explicit model is given) raises
+    LLMProviderError — never silently fall back to the default
+    provider. The heterogeneous eval judge depends on this:
+    --judge-provider X must mean X or a hard failure."""
+    cfg = _provider_config(provider_id)  # raises if unknown
+    if not cfg["enabled"]:
+        raise LLMProviderError(
+            f"LLM provider '{provider_id}' is disabled; enable it "
+            "in the admin console (/admin)")
+    missing = [f for f in ("api_key", "base_url") if not cfg[f]]
+    if not model and not cfg["model"]:
+        missing.append("model")
+    if missing:
+        raise LLMProviderError(
+            f"LLM provider '{provider_id}' is not configured "
+            f"(missing: {', '.join(missing)}); set its key in the "
+            "admin console (/admin)")
+
+
 def _call_with_failover(messages: list[dict], max_tokens: int,
                         temperature: float, timeout: float = 90.0,
                         preferred: str | None = None,
-                        allow_failover: bool = True) -> str:
+                        allow_failover: bool = True,
+                        json_mode: bool = False,
+                        model: str | None = None) -> str:
     """Call the default provider; on HTTP error / timeout / bad body,
     automatically fail over to the next configured provider (each
     failover is counted in violation_stats as 供应商故障切换 and
     logged). Raises LLMNotConfigured when nothing is configured and
     LLMError when every configured provider failed."""
-    order = _provider_order(preferred)
-    if not allow_failover:
-        order = order[:1]
+    if preferred is not None:
+        # Explicit provider: strict, no fallback to default even
+        # when it is unconfigured (judge heterogeneity guard).
+        _require_explicit_provider(preferred, model)
+        order = [preferred]
+        if allow_failover:
+            order += [pid for pid in _configured_providers()
+                      if pid != preferred]
+    else:
+        order = _provider_order(preferred)
+        if not allow_failover:
+            order = order[:1]
     errors: list[str] = []
     for i, provider_id in enumerate(order):
         try:
             return _call_provider(provider_id, messages, max_tokens,
-                                  temperature, timeout=timeout)
+                                  temperature, timeout=timeout,
+                                  json_mode=json_mode, model=model)
         except _ProviderCallFailed as e:
             errors.append(str(e))
             if i + 1 < len(order):
@@ -373,17 +414,24 @@ def _call_with_failover(messages: list[dict], max_tokens: int,
 
 def chat_complete(
     system: str, user: str, max_tokens: int = 500, temperature: float = 0.7,
+    json_mode: bool = False, provider: str | None = None,
+    model: str | None = None,
 ) -> str:
     """One raw chat completion via the default provider, failing over
     to other configured providers on error. Used by the
     memory-evolution module (consolidation / reflection) — unlike
     the reply helper it applies no product-specific prompt or output
-    filter; the caller validates the result. Raises
+    filter; the caller validates the result. json_mode asks the
+    provider for a JSON object (hint only). Raises
     LLMNotConfigured / LLMError like the other helpers."""
+    # An explicit provider/model (e.g. heterogeneous eval judge)
+    # is honoured strictly: no failover back to the default model.
     return _call_with_failover(
         [{"role": "system", "content": system},
          {"role": "user", "content": user}],
-        max_tokens=max_tokens, temperature=temperature, timeout=60.0)
+        max_tokens=max_tokens, temperature=temperature, timeout=60.0,
+        preferred=provider, allow_failover=provider is None,
+        json_mode=json_mode, model=model)
 
 
 def _language_instruction(language: str) -> str:
@@ -474,7 +522,7 @@ def build_system_prompt(character: dict, language: str,
 def generate_reply_text(
     character: dict, user_letter: str, context: str | None = None,
     provider: str | None = None, max_attempts: int = 2,
-    language: str | None = None,
+    language: str | None = None, model: str | None = None,
 ) -> str:
     """Generate one pen-pal reply in the incoming letter's language,
     validating each attempt with the language-aware content filter.
@@ -495,7 +543,9 @@ def generate_reply_text(
         if not cfg["enabled"]:
             raise LLMProviderError(
                 f"LLM provider '{provider}' is disabled; enable it in the admin console (/admin)")
-        missing = [f for f in ("api_key", "base_url", "model") if not cfg[f]]
+        missing = [f for f in ("api_key", "base_url") if not cfg[f]]
+        if not model and not cfg["model"]:
+            missing.append("model")
         if missing:
             raise LLMProviderError(
                 f"LLM provider '{provider}' is not configured "
@@ -532,7 +582,7 @@ def generate_reply_text(
             messages, max_tokens=max_tokens,
             temperature=0.8 if attempt == 0 else 0.5,
             timeout=90.0, preferred=provider,
-            allow_failover=provider is None)
+            allow_failover=provider is None, model=model)
         ok, problems = validate_reply(text, language=lang)
         if ok:
             return text

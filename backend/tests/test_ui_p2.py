@@ -18,7 +18,8 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from app import billing, database  # noqa: E402
 from app.characters import UNLOCK_ORDER  # noqa: E402
-from app.main import app  # noqa: E402
+from app.main import _character_unlock_fields, app  # noqa: E402
+from app.membership import tier_for  # noqa: E402
 
 database.init_db()
 client = TestClient(app)
@@ -265,6 +266,132 @@ def test_premium_all_open_and_communicated_never_relocks():
     assert r.json()["unlocked"] is True
     r = client.get("/api/v1/characters/HK01", headers=_auth(tok))
     assert r.json()["unlocked"] is False
+
+
+def test_can_open_now_reflects_member_choice_quota():
+    """Round 2 C: can_open_now / open_paths.member_choice follow
+    member_choice_remaining — member at 0 cannot open, premium is
+    not limited by the member quota, already-open is always
+    False."""
+    char = {"id": "HK01", "unlocked_by_default": False}
+
+    def fields(plan, unlocked, remaining):
+        return _character_unlock_fields(char, {
+            "plan": plan, "tier": tier_for(plan),
+            "unlocked": {"HK01"} if unlocked else set(),
+            "sources": {}, "communicated": set(),
+            "entitled": [], "points": 0,
+            "member_choice_remaining": remaining,
+        })
+
+    for remaining in (3, 1):
+        f = fields("member", False, remaining)
+        assert f["can_open_now"] is True
+        assert f["open_paths"]["member_choice"] is True
+        assert f["open_paths"]["member_choice_remaining"] == remaining
+    f = fields("member", False, 0)
+    assert f["can_open_now"] is False
+    assert f["open_paths"]["member_choice"] is False
+    assert f["open_paths"]["member_choice_remaining"] == 0
+    # Already open: no choice needed, whatever the quota.
+    f = fields("member", True, 3)
+    assert f["can_open_now"] is False
+    assert f["open_paths"]["member_choice"] is False
+    # Premium is not bound by the member quota (a theoretically
+    # still-locked pen pal could open at remaining=0); in
+    # practice premium has everyone open, which turns it off.
+    f = fields("premium", False, 0)
+    assert f["can_open_now"] is True
+    assert f["open_paths"]["member_choice"] is True
+    f = fields("premium", True, 0)
+    assert f["can_open_now"] is False
+    assert f["open_paths"]["member_choice"] is False
+    # Free never gets the choice path.
+    f = fields("free", False, 3)
+    assert f["can_open_now"] is False
+    assert f["open_paths"]["member_choice"] is False
+
+
+def test_open_already_unlocked_writes_no_choice_row_or_quota():
+    """Round 2 C: re-opening an already-open pen pal (default /
+    points / communicated / earlier member choice) returns it
+    as-is — no member_choice row, no quota consumed — even when
+    the quota is exhausted."""
+    tok, device_id = _registered("p2-reopen@example.com")
+    _subscribe(device_id, "member")
+    # Default-open, twice.
+    for _ in range(2):
+        r = client.post("/api/v1/unlocks/US01/open", headers=_auth(tok))
+        assert r.status_code == 200, r.text
+        assert r.json()["unlock_source"] == "default"
+        assert r.json()["can_open_now"] is False
+        assert r.json()["open_paths"]["member_choice"] is False
+    assert "US01" not in database.unlock_sources(device_id)
+    assert database.member_choice_remaining(device_id) == 3
+    # Points-granted.
+    database.grant_unlock(device_id, "UK02", "points_or_referral")
+    r = client.post("/api/v1/unlocks/UK02/open", headers=_auth(tok))
+    assert r.status_code == 200, r.text
+    assert r.json()["unlock_source"] == "points_or_referral"
+    assert database.member_choice_remaining(device_id) == 3
+    # Communicated (written to, no unlock row).
+    database.create_user_letter(
+        device_id, "CA02", "你好。", "2999-01-01", False)
+    r = client.post("/api/v1/unlocks/CA02/open", headers=_auth(tok))
+    assert r.status_code == 200, r.text
+    assert r.json()["unlocked"] is True
+    assert "CA02" not in database.unlock_sources(device_id)
+    assert database.member_choice_remaining(device_id) == 3
+    # Locked pen pal advertises the remaining quota exactly.
+    r = client.get("/api/v1/characters/US02", headers=_auth(tok))
+    assert r.json()["can_open_now"] is True
+    assert r.json()["open_paths"]["member_choice"] is True
+    assert r.json()["open_paths"]["member_choice_remaining"] == 3
+    # Spend the quota; remaining in the response counts down.
+    for cid, left in (("US02", 2), ("US03", 1), ("US04", 0)):
+        r = client.post(f"/api/v1/unlocks/{cid}/open", headers=_auth(tok))
+        assert r.status_code == 200, r.text
+        assert r.json()["open_paths"]["member_choice_remaining"] == left
+    # At remaining=0 a still-locked pen pal cannot open now.
+    r = client.get("/api/v1/characters/US05", headers=_auth(tok))
+    assert r.json()["can_open_now"] is False
+    assert r.json()["open_paths"]["member_choice"] is False
+    assert r.json()["open_paths"]["member_choice_remaining"] == 0
+    r = client.post("/api/v1/unlocks/US05/open", headers=_auth(tok))
+    assert r.status_code == 403
+    assert r.json()["code"] == "member_choice_quota_exceeded"
+    # ...but already-open pen pals still return fine, quota-free.
+    r = client.post("/api/v1/unlocks/US02/open", headers=_auth(tok))
+    assert r.status_code == 200, r.text
+    r = client.post("/api/v1/unlocks/US01/open", headers=_auth(tok))
+    assert r.status_code == 200, r.text
+    assert "US01" not in database.unlock_sources(device_id)
+    assert database.member_choice_opens_last_30d(device_id) == 3
+    assert database.member_choice_remaining(device_id) == 0
+
+
+def test_open_premium_and_free_already_open_writes_no_choice_row():
+    """Round 2 C: premium opening an (already all-open) pen pal
+    writes no premium_choice row; free opening a default-open
+    pen pal likewise returns it without a row."""
+    tok, device_id = _registered("p2-reopen-premium@example.com")
+    _subscribe(device_id, "premium")
+    for _ in range(2):
+        r = client.post("/api/v1/unlocks/HK01/open", headers=_auth(tok))
+        assert r.status_code == 200, r.text
+        assert r.json()["unlocked"] is True
+        assert r.json()["unlock_source"] == "premium"
+        assert r.json()["can_open_now"] is False
+        assert r.json()["open_paths"]["member_choice"] is False
+        assert r.json()["open_paths"]["premium_all_open"] is True
+    assert "HK01" not in database.unlock_sources(device_id)
+    assert database.member_choice_remaining(device_id) == 3
+
+    tok, device_id = _registered("p2-reopen-free@example.com")
+    r = client.post("/api/v1/unlocks/US01/open", headers=_auth(tok))
+    assert r.status_code == 200, r.text
+    assert r.json()["unlock_source"] == "default"
+    assert "US01" not in database.unlock_sources(device_id)
 
 
 def test_membership_fields_distinguish_open_vs_active():

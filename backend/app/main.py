@@ -382,6 +382,8 @@ def _unlock_context(device_id: str) -> dict:
         "entitled": entitled,
         "points": points,
         "referral_count": refs,
+        "member_choice_remaining":
+            database.member_choice_remaining(device_id),
         "reply_counts": database.reply_counts_by_character(device_id),
         "sent_photos": database.sent_photos_by_character(device_id),
     }
@@ -403,6 +405,18 @@ def _character_unlock_fields(char: dict, ctx: dict) -> dict:
         source = "communicated"
     else:
         source = None
+    # Member-choice availability must reflect the actual quota
+    # (review round 2): a member with no choice opens left in the
+    # rolling 30 days cannot open now, and an already-open pen pal
+    # needs no choice at all. Premium is never limited by the
+    # member quota (in practice premium has everyone open already,
+    # so `unlocked` is what turns this off there).
+    remaining = ctx.get("member_choice_remaining")
+    member_choice_available = bool(
+        not unlocked
+        and ctx["tier"]["can_choose_open"]
+        and (ctx["plan"] == "premium"
+             or (remaining is not None and remaining > 0)))
     queue_index = UNLOCK_ORDER.index(cid) if cid in UNLOCK_ORDER else None
     entitled_n = len(ctx["entitled"])
     points_threshold = None
@@ -417,15 +431,15 @@ def _character_unlock_fields(char: dict, ctx: dict) -> dict:
         "unlocked": unlocked,
         "unlock_state": "open" if unlocked else "locked",
         "unlock_source": source if unlocked else None,
-        "can_open_now": bool(
-            not unlocked and ctx["tier"]["can_choose_open"]),
+        "can_open_now": member_choice_available,
         "open_paths": {
             "points_threshold": points_threshold,
             "points_remaining": points_remaining,
             "queue_position": (
                 max(0, queue_index - entitled_n + 1)
                 if queue_index is not None and not unlocked else None),
-            "member_choice": bool(ctx["tier"]["can_choose_open"]),
+            "member_choice": member_choice_available,
+            "member_choice_remaining": remaining,
             "premium_all_open": bool(ctx["tier"]["all_characters_open"]),
         },
     }
@@ -1504,21 +1518,36 @@ def open_character(character_id: str,
     if not char:
         raise ApiError(404, "character_not_found", "character not found")
     plan = billing.current_tier(device_id)
+    # Materialise points/referral entitlement first (same grant-on-
+    # read as the character list), then: an already-open pen pal
+    # (default / points / referral / communicated / premium all-
+    # open / earlier choice while subscribed) is returned as-is —
+    # no member_choice/premium_choice row is written and no quota
+    # is consumed (review round 2). Writing a choice row for e.g.
+    # a default or communicated pen pal would burn member quota
+    # and could re-lock them after expiry.
+    database.evaluate_unlocks(device_id, grant=True)
+    if character_id in database.unlocked_character_ids(device_id, plan):
+        return _public_character_for(char, _unlock_context(device_id))
     if plan not in ("member", "premium"):
         raise ApiError(
             403, "member_required_for_early_open",
             "early opening a pen pal by choice needs a membership; "
             "points and referrals also open pen pals")
-    if plan == "member" and character_id not in database.unlocked_character_ids(device_id, plan):
-        if (database.member_choice_opens_last_30d(device_id)
-                >= database.MEMBER_CHOICE_OPENS_PER_30D):
+    if plan == "member":
+        # Quota check + grant in one BEGIN IMMEDIATE transaction:
+        # concurrent opens cannot exceed the 30-day cap.
+        remaining = database.grant_member_choice_unlock(
+            device_id, character_id)
+        if remaining is None:
             raise ApiError(
                 403, "member_choice_quota_exceeded",
                 "member early-open quota for this period is used up; "
                 "points and referrals also open pen pals")
-    database.grant_unlock(
-        device_id, character_id,
-        "premium_choice" if plan == "premium" else "member_choice")
+    else:
+        # Premium normally has the whole roster open, so this is
+        # only reachable for a theoretically still-locked pen pal.
+        database.grant_unlock(device_id, character_id, "premium_choice")
     return _public_character_for(char, _unlock_context(device_id))
 
 
@@ -1584,5 +1613,7 @@ def membership_status(device_id: str = Depends(get_current_device)):
         # P2: opening pen pals early (member choice / premium all)
         # is a separate benefit from max_active_characters.
         "can_choose_open": tier["can_choose_open"],
+        "member_choice_remaining":
+            database.member_choice_remaining(device_id),
         "all_characters_open": tier["all_characters_open"],
     }

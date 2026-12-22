@@ -18,7 +18,7 @@ without a real generated reply.
 import logging
 from datetime import date, datetime, timezone
 
-from . import crisis, database, evolution
+from . import crisis, database, eligibility, evolution
 from .content_filter import validate_reply
 from .context import build_reply_context_with_memories, cited_memory_ids
 from .lang import EN, detect_language
@@ -84,11 +84,30 @@ def deliver_crisis_reply(device_id: str, letter: dict, char_name: str) -> dict |
     mid-delivery rolls back, leaving the letter in_transit for
     retry instead of replied-with-no-reply.
     """
-    return database.claim_and_create_reply(
+    reply = database.claim_and_create_reply(
         device_id, letter["id"], letter["character_id"],
         _crisis_text(char_name, language=detect_language(letter["text"])),
         violation_type="危机转介",
     )
+    # P0-2: explicit isolation marks at the crisis entry point
+    # (定稿 §1.1) — original letter + template reply ineligible,
+    # reply lineage -> crisis letter, so descendants cascade.
+    # Marking failure must never block the crisis reply itself;
+    # read-path lazy evaluation remains the backstop.
+    try:
+        eligibility.set_eligibility(
+            letter["id"], eligibility.TYPE_LETTER,
+            eligibility.INELIGIBLE, reason_code="crisis_detected")
+        if reply is not None:
+            eligibility.add_lineage_edge(
+                reply["id"], eligibility.TYPE_LETTER,
+                letter["id"], eligibility.TYPE_LETTER)
+            eligibility.set_eligibility(
+                reply["id"], eligibility.TYPE_LETTER,
+                eligibility.INELIGIBLE, reason_code="crisis_template")
+    except Exception:
+        logger.exception("crisis eligibility marking failed")
+    return reply
 
 
 def _empty_all_result(day: str) -> dict:

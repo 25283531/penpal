@@ -17,14 +17,21 @@ character A can never recall character B's letters.
   dropped, at most one insight). The persona summary is rewritten in
   the character's own first-person voice. Without an LLM key the
   rule-based pass still runs — consolidation never fails a request.
+  LLM output must pass the strict schema in
+  ``app/consolidation_schema.py`` (定稿 §3.2): one correction retry
+  with the validation errors, then the job is queued in
+  ``consolidation_pending`` — no pseudo memories, no persona update.
+  Applied jobs are recorded under a deterministic idempotency key
+  so a replay never writes memories twice.
 
 No open-source memory project, no embeddings, no vector DB: plain
 SQLite + rule-based decay + at most one LLM call per pair per day.
 """
-import json
+import hashlib
 from datetime import date, datetime, timedelta, timezone
 
-from . import crisis, database
+from . import consolidation_schema, crisis, database, eligibility
+from .consolidation_schema import ConsolidationSchemaError
 from .content_filter import contains_banned
 from .lang import EN, detect_language
 from .llm import LLMError, LLMNotConfigured, chat_complete
@@ -263,9 +270,9 @@ def depth_score(device_id: str, character_id: str) -> int:
     average length, topic diversity, user-initiated sharing, and
     durable memories distilled so far. Crisis letters are excluded
     (they must not drive relationship upgrades either)."""
-    letters = [lt for lt in database.list_thread(device_id, character_id)
-               if lt["direction"] == "user"
-               and not crisis.detect_crisis(lt["text"])]
+    letters = eligibility.filter_eligible_letters(
+        [lt for lt in database.list_thread(device_id, character_id)
+         if lt["direction"] == "user"])
     if not letters:
         return 0
     score = 0
@@ -289,8 +296,8 @@ def depth_score(device_id: str, character_id: str) -> int:
                   if any(m in lt["text"].lower() for m in _SHARING_MARKERS))
     if sharing >= max(1, len(letters) * 0.3):
         score += 1
-    memories = [m for m in database.list_memories(device_id, character_id)
-                if not crisis.contains_crisis_content(m["text"])]
+    memories = eligibility.filter_eligible_memories(
+        database.list_memories(device_id, character_id))
     if len(memories) >= 5:
         score += 1
     return score
@@ -426,7 +433,8 @@ def _dedupe_memories(device_id: str, character_id: str) -> int:
 
 
 def _rule_based_summary(device_id: str, character_id: str,
-                        language: str | None = None) -> str:
+                        language: str | None = None,
+                        top_memories: list[dict] | None = None) -> str:
     """Fallback persona summary when no LLM consolidation has run.
 
     Never promises permanent memory ("我会一直记得" is exactly the
@@ -437,8 +445,9 @@ def _rule_based_summary(device_id: str, character_id: str,
     char = database.get_character(character_id) or {}
     persona = database.get_persona(device_id, character_id)
     letters = database.count_user_letters(device_id, character_id)
-    top = [m for m in database.list_memories(device_id, character_id)
-           if not crisis.contains_crisis_content(m["text"])]
+    top = top_memories if top_memories is not None else \
+        eligibility.filter_eligible_memories(
+            database.list_memories(device_id, character_id))
     name = char.get("name", "your pen pal")
     if language == EN:
         if char.get("is_ai_persona"):
@@ -467,18 +476,6 @@ def _rule_based_summary(device_id: str, character_id: str,
     return text
 
 
-def _clean_llm_output(raw: str) -> dict | None:
-    try:
-        start = raw.index("{")
-        end = raw.rindex("}") + 1
-        data = json.loads(raw[start:end])
-    except (ValueError, IndexError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    return data
-
-
 # Identity/relationship/rule instructions a user letter might try to
 # plant into long-term memory. The distillation prompt forbids
 # recording them; this is the output-side backstop.
@@ -499,13 +496,120 @@ def _banned(text: str) -> bool:
     return any(m in lowered for m in _POLLUTION_MARKERS)
 
 
+def _persona_summary_writer(device_id: str, character_id: str,
+                            summary: str, summary_source: str):
+    """content_writer for commit_lineage_and_publish: writes the
+    persona summary body inside the publish transaction, so body +
+    lineage + eligibility commit or roll back together (review
+    P0: no publish-then-update_persona window). get_persona runs
+    NOW, before the transaction, to guarantee the row exists —
+    inside the writer it would open a second connection and block
+    on the held write lock. Encryption matches update_persona."""
+    database.get_persona(device_id, character_id)
+
+    def write(conn) -> None:
+        conn.execute(
+            "UPDATE persona SET summary = ?, summary_source = ?,"
+            " updated_at = ? WHERE device_id = ? AND character_id = ?",
+            (database.encrypt_text(summary or ""), summary_source,
+             datetime.now(timezone.utc).isoformat(),
+             device_id, character_id))
+
+    return write
+
+
+def _old_summary_gate(device_id: str, character_id: str,
+                      raw_old_summary: str):
+    """Gate the previous persona_summary into generation input.
+
+    Returns (old_summary_for_prompt, replace_lineage,
+    source_summary_id, snapshot_sources). The old summary enters
+    the prompt only when effectively eligible; then the snapshot
+    covers the summary object ITSELF plus its lineage sources, so
+    any change to the old summary during generation (even a pure
+    version bump) rejects the publish, and distilled memories
+    record lineage to the summary object. When excluded, the new
+    summary does not derive from it: replace_lineage=True and no
+    summary source is recorded."""
+    summary_id = eligibility.persona_summary_id(device_id, character_id)
+    if raw_old_summary:
+        eligibility.evaluate_text(
+            summary_id, eligibility.TYPE_PERSONA_SUMMARY, raw_old_summary)
+    if raw_old_summary and eligibility.is_eligible(
+            summary_id, eligibility.TYPE_PERSONA_SUMMARY):
+        snapshot_sources = (
+            [(summary_id, eligibility.TYPE_PERSONA_SUMMARY)]
+            + eligibility.lineage_sources(
+                summary_id, eligibility.TYPE_PERSONA_SUMMARY))
+        return raw_old_summary, False, summary_id, snapshot_sources
+    return "", True, None, []
+
+
 def _apply_llm_consolidation(device_id: str, character_id: str, data: dict,
-                             language: str | None = None) -> dict:
+                             language: str | None = None,
+                             source_letter_ids: list[int] | None = None,
+                             source_memory_ids: list[int] | None = None,
+                             snapshot: dict | None = None,
+                             summary_replace_lineage: bool = False,
+                             source_summary_id: str | None = None) -> dict:
+    """Apply a schema-validated consolidation payload (see
+    consolidation_schema). The banned/crisis/reflection/dedupe
+    filters below stay as defence in depth: schema validity says
+    the shape is right, not that the content may be persisted.
+
+    When source_letter_ids is given (production path), every
+    distilled memory and the persona_summary record lineage to
+    those letters AND to the existing memories fed into the
+    prompt (source_memory_ids — review P0-2: an input memory later
+    invalidated must cascade into everything distilled from it),
+    published atomically via eligibility.commit_lineage_and_publish
+    against the version snapshot captured before generation
+    (定稿 §1.1): a memory whose publish fails stays pending/
+    ineligible and never enters ordinary context; a summary whose
+    publish fails is not written at all. summary_replace_lineage
+    means the old summary was excluded from generation input, so
+    the new summary's lineage replaces (not accumulates) the old
+    edges. source_summary_id is set when the old summary DID enter
+    the prompt: distilled memories then record lineage to the
+    summary object itself (invalidating an old-summary source
+    cascades into them), while the new summary never self-references
+    — its derivation from the old summary is the retained old edges
+    plus the new sources. The summary body is written by a
+    content_writer inside the publish transaction. A (kind, text)
+    duplicate that is still unpublished (pending job retry / partial
+    publish) is re-published against the current sources instead of
+    being skipped or duplicated. source_letter_ids=None is the
+    legacy direct-call path: no lineage, text evaluated only."""
     added = 0
+    published = 0
+    publish_failed = 0
+    summary_attempted = False
+    sources: list[tuple] = []
+    memory_sources: list[tuple] = []
+    if source_letter_ids is not None:
+        sources = ([(lid, eligibility.TYPE_LETTER)
+                    for lid in source_letter_ids]
+                   + [(mid, eligibility.TYPE_MEMORY)
+                      for mid in (source_memory_ids or [])])
+        memory_sources = list(sources)
+        if source_summary_id:
+            memory_sources.append(
+                (source_summary_id, eligibility.TYPE_PERSONA_SUMMARY))
     insight_written = False
     reflection = _reflection_enabled()
-    existing = {(m["kind"], m["text"]) for m in database.list_memories(device_id, character_id, include_faded=True,
-                                       include_disabled=True, limit=None)}
+    existing: dict[tuple[str, str], dict] = {}
+    for m in database.list_memories(device_id, character_id,
+                                    include_faded=True,
+                                    include_disabled=True, limit=None):
+        key = (m["kind"], m["text"])
+        if key not in existing:
+            existing[key] = m
+        elif eligibility.is_eligible(m["id"], eligibility.TYPE_MEMORY) \
+                and not eligibility.is_eligible(
+                    existing[key]["id"], eligibility.TYPE_MEMORY):
+            # Prefer an already-eligible duplicate for the dedupe
+            # decision over an unpublished one.
+            existing[key] = m
     for item in (data.get("memories") or [])[:5]:
         if not isinstance(item, dict):
             continue
@@ -525,30 +629,133 @@ def _apply_llm_consolidation(device_id: str, character_id: str, data: dict,
                 continue
             insight_written = True
         if (kind, text) in existing:
+            row = existing[(kind, text)]
+            if source_letter_ids is not None and not eligibility.is_eligible(
+                    row["id"], eligibility.TYPE_MEMORY):
+                # Pending-job retry / partial publish: the row was
+                # created by an earlier attempt but never published.
+                # Re-publish THIS row against the current sources
+                # instead of skipping it forever or adding a copy.
+                republish_sources = list(memory_sources)
+                if source_summary_id and (
+                        str(source_summary_id),
+                        eligibility.TYPE_PERSONA_SUMMARY) in \
+                        eligibility.descendants(
+                            row["id"], eligibility.TYPE_MEMORY):
+                    # The summary already derives from this memory;
+                    # adding memory <- summary would close a cycle
+                    # (single-node summary cannot version itself).
+                    republish_sources = [
+                        s for s in republish_sources
+                        if s[1] != eligibility.TYPE_PERSONA_SUMMARY]
+                # Pre-existing edges were not generation inputs, so
+                # extend the snapshot with their current versions;
+                # commit still checks their effective eligibility.
+                republish_snapshot = dict(snapshot or {})
+                for edge in eligibility.lineage_sources(
+                        row["id"], eligibility.TYPE_MEMORY):
+                    if edge not in republish_snapshot:
+                        republish_snapshot.update(
+                            eligibility.snapshot_versions([edge]))
+                if eligibility.commit_lineage_and_publish(
+                        row["id"], eligibility.TYPE_MEMORY,
+                        republish_sources, republish_snapshot):
+                    published += 1
+                else:
+                    publish_failed += 1
+                    if eligibility.get_eligibility(
+                            row["id"], eligibility.TYPE_MEMORY) is None:
+                        # No record at all: fail closed so lazy text
+                        # evaluation cannot resurrect it. A pending /
+                        # ineligible record is left exactly as is
+                        # (never loosen ineligible to pending).
+                        eligibility.set_eligibility(
+                            row["id"], eligibility.TYPE_MEMORY,
+                            eligibility.PENDING,
+                            reason_code="publish_rejected")
             continue
+        raw_importance = item.get("importance")
         try:
-            importance = float(item.get("importance") or 0.6)
+            # importance=0 is a real value, not "missing" (falsy bug).
+            importance = (0.6 if raw_importance is None
+                          else float(raw_importance))
         except (TypeError, ValueError):
             importance = 0.6
         emotion = item.get("emotion") if kind != "insight" else None
         if emotion is not None:
             emotion = str(emotion)[:10] or None
-        database.create_memory(
+        created = database.create_memory(
             device_id, character_id, kind, text,
             importance=database.normalize_importance(importance),
             emotion=emotion,
+            # Production path: row + pending record atomically, so
+            # a crash before publish leaves it fail-closed.
+            eligibility_pending=source_letter_ids is not None,
         )
-        existing.add((kind, text))
+        existing[(kind, text)] = created
         added += 1
+        if source_letter_ids is not None:
+            if eligibility.commit_lineage_and_publish(
+                    created["id"], eligibility.TYPE_MEMORY,
+                    memory_sources, snapshot):
+                published += 1
+            else:
+                publish_failed += 1
+                # Brand-new unpublished row: mark pending so lazy
+                # text evaluation can never resurrect it.
+                eligibility.set_eligibility(
+                    created["id"], eligibility.TYPE_MEMORY,
+                    eligibility.PENDING,
+                    reason_code="publish_rejected")
+        else:
+            eligibility.evaluate_text(
+                created["id"], eligibility.TYPE_MEMORY, text)
     persona_updated = False
     summary = str(data.get("persona_summary") or "").strip()
     if (summary and len(summary) <= (480 if language == EN else 200)
             and not _banned(summary)
             and not crisis.contains_crisis_content(summary)):
-        database.update_persona(device_id, character_id,
-                                {"summary": summary, "summary_source": "llm"})
-        persona_updated = True
-    return {"added": added, "insight": insight_written, "persona_updated": persona_updated}
+        if source_letter_ids is not None:
+            summary_attempted = True
+            summary_id = eligibility.persona_summary_id(
+                device_id, character_id)
+            # No self-reference: the summary's own derivation from
+            # the old summary is retained old edges + new sources.
+            # Input memories that themselves derive from the summary
+            # (distilled in an earlier round) cannot become summary
+            # sources — that would close a cycle in the single-node
+            # summary graph; they stay in the snapshot, so their
+            # version/eligibility is still publish-checked.
+            summary_sources = list(sources)
+            if source_summary_id:
+                derived_from_summary = set(eligibility.descendants(
+                    summary_id, eligibility.TYPE_PERSONA_SUMMARY))
+                summary_sources = [
+                    s for s in summary_sources
+                    if (str(s[0]), s[1]) not in derived_from_summary]
+            # Atomic: body + edges + eligibility in one transaction
+            # via content_writer; on failure the old summary
+            # text/edges/record are untouched (P0-1).
+            if eligibility.commit_lineage_and_publish(
+                    summary_id, eligibility.TYPE_PERSONA_SUMMARY,
+                    summary_sources, snapshot,
+                    replace=summary_replace_lineage,
+                    content_writer=_persona_summary_writer(
+                        device_id, character_id, summary, "llm")):
+                persona_updated = True
+            else:
+                publish_failed += 1
+        else:
+            eligibility.evaluate_text(
+                eligibility.persona_summary_id(device_id, character_id),
+                eligibility.TYPE_PERSONA_SUMMARY, summary)
+            database.update_persona(device_id, character_id,
+                                    {"summary": summary, "summary_source": "llm"})
+            persona_updated = True
+    return {"added": added, "published": published,
+            "publish_failed": publish_failed,
+            "summary_attempted": summary_attempted,
+            "insight": insight_written, "persona_updated": persona_updated}
 
 
 def _identity_card(character_id: str, language: str) -> str:
@@ -637,6 +844,398 @@ def _consolidation_prompt(events: dict, memories: list[dict],
     return system, user
 
 
+def _input_fingerprint(events: dict, memories: list[dict],
+                       old_summary: str,
+                       source_summary_id: str | None,
+                       snapshot: dict | None) -> dict:
+    """Fingerprint of EVERY input that entered the generation
+    prompt, persisted (encrypted) alongside a publish-failed
+    validated result. Reuse on retry is allowed only against
+    this exact input set: a result distilled from [L1, L2] must
+    never be re-applied against the clean subset [L1] after L2
+    is invalidated — that would launder L2's content into
+    eligible memory with lineage only to L1 (review P0).
+    Content hashes pin the actual prompt text (letters are
+    excerpted identically on rebuild); snapshot versions are
+    recorded for audit. A pure eligibility-version bump with
+    identical content and restored eligibility (pending ->
+    eligible) does not by itself invalidate reuse — content
+    identity plus current eligibility is the guard."""
+    def _h(text: str) -> str:
+        return hashlib.sha256(
+            (text or "").encode("utf-8")).hexdigest()
+    return {
+        "source_letter_ids": [int(lt["id"])
+                              for lt in events["letters"]],
+        "letter_hashes": {str(lt["id"]): _h(lt.get("text") or "")
+                          for lt in events["letters"]},
+        "source_memory_ids": [int(m["id"]) for m in memories[:20]],
+        "memory_hashes": {str(m["id"]): _h(
+            f"{m.get('kind')}\x00{m.get('text') or ''}")
+            for m in memories[:20]},
+        "source_summary_id": source_summary_id,
+        "summary_hash": _h(old_summary or ""),
+        "snapshot_versions": {
+            f"{sid}\x00{stype}": version
+            for (sid, stype), version in (snapshot or {}).items()},
+    }
+
+
+def _validated_reuse_ok(fingerprint, events: dict,
+                        memories: list[dict], old_summary: str,
+                        source_summary_id: str | None) -> bool:
+    """Strict reuse gate for a stored validated result.
+
+    Letters: the current (eligibility-filtered) set must equal
+    the generation set exactly — any shrink/growth discards.
+    Memories: every generation input memory must still be in
+    the current eligible input list with identical content
+    (newly published memories from a partial publish may also
+    be present; they were not generation inputs and do not
+    taint the stored result). Summary: same presence/id and
+    identical content. Missing/malformed fingerprint (legacy
+    rows queued before fingerprinting) fails closed."""
+    if not isinstance(fingerprint, dict):
+        return False
+    try:
+        fp_letters = [int(i) for i in
+                      fingerprint["source_letter_ids"]]
+        cur_letters = [int(lt["id"]) for lt in events["letters"]]
+        if sorted(fp_letters) != sorted(cur_letters):
+            return False
+        cur_hashes = _input_fingerprint(
+            events, memories, old_summary, source_summary_id,
+            None)
+        if fingerprint.get("letter_hashes") != \
+                cur_hashes["letter_hashes"]:
+            return False
+        fp_memories = [int(i) for i in
+                       fingerprint["source_memory_ids"]]
+        fp_mem_hashes = fingerprint.get("memory_hashes") or {}
+        for mid in fp_memories:
+            if fp_mem_hashes.get(str(mid)) != \
+                    cur_hashes["memory_hashes"].get(str(mid)):
+                return False
+        if fingerprint.get("source_summary_id") != source_summary_id:
+            return False
+        if fingerprint.get("summary_hash") != \
+                cur_hashes["summary_hash"]:
+            return False
+    except (KeyError, TypeError, ValueError):
+        return False
+    return True
+
+
+def _structured_consolidation(device_id: str, character_id: str,
+                              events: dict, memories: list[dict],
+                              old_summary: str, language: str,
+                              snapshot: dict | None = None,
+                              summary_replace_lineage: bool = False,
+                              source_summary_id: str | None = None,
+                              validated_result: dict | None = None) -> dict:
+    """One structured-output consolidation job (定稿 §3.2).
+
+    Strict schema validation replaces brace-truncation salvage:
+    invalid output gets exactly one correction retry carrying the
+    validation errors; a second failure queues the job in
+    consolidation_pending and writes nothing — no pseudo memories,
+    no persona update. A job whose idempotency key already applied
+    is a replay: no LLM call, no writes. Provider failures
+    (LLMNotConfigured/LLMError on the first call) keep the
+    historical behaviour — no pending row, caller may fall back to
+    the rule-based summary; a provider failure on the correction
+    retry still queues the job, because the first output was
+    already known-invalid.
+    """
+    source_letter_ids = [lt["id"] for lt in events["letters"]]
+    key = consolidation_schema.idempotency_key(
+        device_id, character_id, source_letter_ids)
+    job_id = consolidation_schema.job_id_for(key)
+    outcome = {"added": 0, "insight": False, "persona_updated": False,
+               "pending": False, "idempotent_replay": False,
+               "job_id": job_id, "idempotency_key": key}
+    if database.get_consolidation_applied(key) is not None:
+        outcome["idempotent_replay"] = True
+        return outcome
+
+    def _queue_pending(raw: str, error_reason: str,
+                       validated: dict | None = None) -> dict:
+        database.record_consolidation_pending(
+            job_id=job_id, idempotency_key=key, device_id=device_id,
+            character_id=character_id,
+            source_letter_ids=source_letter_ids,
+            extractor_version=consolidation_schema.EXTRACTOR_VERSION,
+            prompt_version=consolidation_schema.PROMPT_VERSION,
+            schema_version=consolidation_schema.SCHEMA_VERSION,
+            result_hash=((validated or {}).get("result_hash")
+                         or consolidation_schema.result_hash(raw)),
+            error_reason=error_reason,
+            validated_result=validated)
+        outcome["pending"] = True
+        return outcome
+
+    raw = ""
+    stored_hash = ""
+    if validated_result is not None and not _validated_reuse_ok(
+            validated_result.get("input_fingerprint")
+            if isinstance(validated_result, dict) else None,
+            events, memories, old_summary, source_summary_id):
+        # Input set shrank/changed since generation (a source
+        # was invalidated, excluded, or replaced): the stored
+        # result may carry that source's content, so DISCARD it
+        # and regenerate from the current clean inputs only.
+        # Never re-apply it against a subset (review P0).
+        validated_result = None
+    if validated_result is not None:
+        # Retry of a publish-failed job: re-apply the EXACT
+        # schema-validated result persisted (encrypted) at queue
+        # time — never re-call the LLM, whose non-deterministic
+        # output defeats (kind,text) dedupe (round 3 P1-1).
+        # Re-validate defensively; a corrupt payload re-queues
+        # (stored payload preserved) and applies nothing.
+        try:
+            data = consolidation_schema.validate_consolidation(
+                validated_result["data"], language=language)
+        except Exception as exc:  # noqa: BLE001
+            return _queue_pending(
+                "", "stored validated result invalid: "
+                    f"{type(exc).__name__}",
+                validated=validated_result)
+        stored_hash = validated_result.get("result_hash") or ""
+    else:
+        system, user = _consolidation_prompt(
+            events, memories, character_id=character_id,
+            language=language, old_summary=old_summary)
+        try:
+            raw = chat_complete(system, user, max_tokens=800,
+                                temperature=0.15, json_mode=True)
+        except (LLMNotConfigured, LLMError):
+            return outcome
+        try:
+            data = consolidation_schema.parse_and_validate(
+                raw, language=language)
+        except ConsolidationSchemaError as first_error:
+            try:
+                raw = chat_complete(
+                    system,
+                    user + consolidation_schema.correction_prompt(
+                        first_error.errors, language=language),
+                    max_tokens=800, temperature=0.15, json_mode=True)
+            except (LLMNotConfigured, LLMError) as provider_error:
+                return _queue_pending(
+                    raw,
+                    "attempt 1: " + "; ".join(first_error.errors)
+                    + f" | correction retry provider error: "
+                      f"{type(provider_error).__name__}")
+            try:
+                data = consolidation_schema.parse_and_validate(
+                    raw, language=language)
+            except ConsolidationSchemaError as second_error:
+                return _queue_pending(
+                    raw,
+                    "attempt 1: " + "; ".join(first_error.errors)
+                    + " | attempt 2: " + "; ".join(second_error.errors))
+    applied = _apply_llm_consolidation(
+        device_id, character_id, data, language=language,
+        source_letter_ids=source_letter_ids,
+        source_memory_ids=[m["id"] for m in memories[:20]],
+        snapshot=snapshot,
+        summary_replace_lineage=summary_replace_lineage,
+        source_summary_id=source_summary_id)
+    if applied["publish_failed"]:
+        # P1-1: a publish rejection (TOCTOU/invalidated source)
+        # must NOT record applied — that would permanently skip
+        # these letters. Queue pending for reprocessing instead;
+        # already-published parts dedupe on the rerun.
+        outcome.update(applied)
+        # Persist the validated result (encrypted) so the retry
+        # re-applies THIS result instead of regenerating.
+        return _queue_pending(
+            raw,
+            f"publish_rejected: {applied['publish_failed']} derived"
+            " object(s) failed lineage publish (source changed or"
+            " ineligible during generation)",
+            validated={"data": data,
+                       "result_hash": stored_hash or
+                       consolidation_schema.result_hash(raw),
+                       "input_fingerprint": _input_fingerprint(
+                           events, memories, old_summary,
+                           source_summary_id, snapshot)})
+    database.record_consolidation_applied(
+        job_id=job_id, idempotency_key=key, device_id=device_id,
+        character_id=character_id, source_letter_ids=source_letter_ids,
+        extractor_version=consolidation_schema.EXTRACTOR_VERSION,
+        prompt_version=consolidation_schema.PROMPT_VERSION,
+        schema_version=consolidation_schema.SCHEMA_VERSION,
+        result_hash=stored_hash or
+        consolidation_schema.result_hash(raw),
+        memories_added=applied["added"])
+    database.resolve_consolidation_pending(key)
+    outcome.update(applied)
+    return outcome
+
+
+# A pending job is retried by process_consolidation_pending until
+# its attempts reach this cap; at the cap it is skipped and left
+# visible in consolidation_pending (never silently dropped).
+CONSOLIDATION_PENDING_MAX_ATTEMPTS = 5
+CONSOLIDATION_PENDING_DEFAULT_LIMIT = 20
+
+
+def _bump_consolidation_pending(row: dict, error_reason: str) -> None:
+    """Record one more failed reprocessing attempt on the same
+    pending row (attempts + 1, latest reason; hash kept)."""
+    database.record_consolidation_pending(
+        job_id=row["job_id"], idempotency_key=row["idempotency_key"],
+        device_id=row["device_id"], character_id=row["character_id"],
+        source_letter_ids=row["source_letter_ids"],
+        extractor_version=row["extractor_version"],
+        prompt_version=row["prompt_version"],
+        schema_version=row["schema_version"],
+        result_hash=row["result_hash"], error_reason=error_reason)
+
+
+def process_consolidation_pending(
+        limit: int = CONSOLIDATION_PENDING_DEFAULT_LIMIT) -> dict:
+    """Real consumer for the consolidation_pending queue.
+
+    Each queued job is rebuilt from its recorded source_letter_ids
+    (letters re-read via list_thread, eligibility-filtered; input
+    memories and the old summary re-gated; fresh version snapshot)
+    and re-run through _structured_consolidation. Success (applied
+    ledger entry, including an idempotent replay) resolves the
+    pending row; failure increments attempts — schema/publish
+    failures already bump via _queue_pending, provider failures and
+    rebuild errors bump here. Rows at the attempts cap are skipped
+    and remain visible. If eligibility filtering shrinks the
+    source set, the job identity follows the eligible subset: a
+    re-queued subset row supersedes the original row. A job whose
+    sources are all gone/ineligible is never distilled from
+    nothing — it fails and bumps. Never raises per job; returns
+    counts for the scheduler pass result."""
+    counts = {"processed": 0, "resolved": 0, "failed": 0,
+              "skipped": 0, "memories_added": 0}
+    if not _evolution_enabled():
+        return counts
+    rows = database.list_consolidation_pending(
+        limit=max(0, int(limit)),
+        max_attempts=CONSOLIDATION_PENDING_MAX_ATTEMPTS)
+    counts["skipped"] += database.count_consolidation_pending_capped(
+        CONSOLIDATION_PENDING_MAX_ATTEMPTS)
+    for row in rows:
+        device_id = row["device_id"]
+        character_id = row["character_id"]
+        if int(row.get("attempts") or 0) >= \
+                CONSOLIDATION_PENDING_MAX_ATTEMPTS:
+            counts["skipped"] += 1
+            continue
+        counts["processed"] += 1
+        try:
+            if database.memory_disabled_all(device_id, character_id):
+                # User stopped memory for this character: leave the
+                # row queued (no attempt burned) until re-enabled.
+                counts["processed"] -= 1
+                counts["skipped"] += 1
+                continue
+            if database.get_consolidation_applied(
+                    row["idempotency_key"]) is not None:
+                # Applied but the pending row survived (crash
+                # between ledger and resolve): just resolve it.
+                database.resolve_consolidation_pending(
+                    row["idempotency_key"])
+                counts["resolved"] += 1
+                continue
+            if row.get("validated_result_state") == "decrypt_failed":
+                # A stored validated result exists but cannot be
+                # decrypted/parsed. Fail closed: never silently
+                # regenerate (that would defeat deterministic
+                # retry and could duplicate), never apply.
+                # Bump attempts; row stays visible until cap.
+                _bump_consolidation_pending(
+                    row, "pending reprocessing: stored validated "
+                    "result decrypt_failed (fail-closed, "
+                    "no regeneration)")
+                counts["failed"] += 1
+                continue
+            thread = database.list_thread(device_id, character_id)
+            by_id = {lt["id"]: lt for lt in thread}
+            source_ids = list(dict.fromkeys(
+                int(i) for i in (row["source_letter_ids"] or [])))
+            letters = [by_id[i] for i in source_ids if i in by_id]
+            eligible = eligibility.filter_eligible_letters(letters)
+            if not eligible:
+                _bump_consolidation_pending(
+                    row, "pending reprocessing: source letters no"
+                    " longer eligible")
+                counts["failed"] += 1
+                continue
+            # Same excerpt caps as database.events_since.
+            events = {"letters": [
+                {**lt, "text": (lt["text"] or "")[
+                    :(600 if detect_language(lt["text"]) == EN
+                      else 300)]}
+                for lt in eligible]}
+            memories = eligibility.filter_eligible_memories(
+                database.list_memories(device_id, character_id))[:20]
+            persona = database.get_persona(device_id, character_id)
+            (old_summary, summary_replace_lineage, source_summary_id,
+             summary_snapshot_sources) = _old_summary_gate(
+                device_id, character_id, persona.get("summary") or "")
+            user_letters = [lt for lt in eligible
+                            if lt["direction"] == "user"]
+            if user_letters:
+                language = detect_language(user_letters[-1]["text"])
+            else:
+                thread_user = [lt for lt in thread
+                               if lt["direction"] == "user"]
+                language = detect_language(
+                    thread_user[-1]["text"] if thread_user else "")
+            snapshot_sources = (
+                [(lt["id"], eligibility.TYPE_LETTER) for lt in eligible]
+                + [(m["id"], eligibility.TYPE_MEMORY)
+                   for m in memories[:20]]
+                + summary_snapshot_sources)
+            snapshot = eligibility.snapshot_versions(snapshot_sources)
+            out = _structured_consolidation(
+                device_id, character_id, events, memories,
+                old_summary, language, snapshot=snapshot,
+                summary_replace_lineage=summary_replace_lineage,
+                source_summary_id=source_summary_id,
+                validated_result=row.get("validated_result"))
+            counts["memories_added"] += out.get("added", 0)
+            if out["idempotent_replay"] or \
+                    database.get_consolidation_applied(
+                        out["idempotency_key"]) is not None:
+                # Applied (possibly under the eligible-subset key):
+                # the original row is done either way.
+                database.resolve_consolidation_pending(
+                    row["idempotency_key"])
+                counts["resolved"] += 1
+            elif out["pending"]:
+                # _queue_pending already bumped attempts on the
+                # (possibly subset) key; a subset row supersedes
+                # the original so the queue holds one row per job.
+                if out["idempotency_key"] != row["idempotency_key"]:
+                    database.resolve_consolidation_pending(
+                        row["idempotency_key"])
+                counts["failed"] += 1
+            else:
+                # Provider failure on the first call: nothing was
+                # queued or applied by _structured_consolidation.
+                _bump_consolidation_pending(
+                    row, "pending reprocessing: provider unavailable")
+                counts["failed"] += 1
+        except Exception as exc:  # noqa: BLE001 — one job must not block the queue
+            counts["failed"] += 1
+            try:
+                _bump_consolidation_pending(
+                    row, "pending reprocessing error: "
+                    f"{type(exc).__name__}")
+            except Exception:  # noqa: BLE001 — row stays visible regardless
+                pass
+    return counts
+
+
 def run_consolidation(device_id: str, character_id: str, force: bool = False) -> dict:
     """One consolidation run for a (device, character) pair. Never raises."""
     if not _evolution_enabled():
@@ -649,21 +1248,20 @@ def run_consolidation(device_id: str, character_id: str, force: bool = False) ->
     try:
         last_run = database.get_consolidation_last_run(device_id, character_id)
         events = database.events_since(device_id, character_id, last_run)
-        # Crisis isolation across rounds: a crisis letter (and our
-        # template reply) must never be distilled into persona
-        # memory by a LATER consolidation. events_since truncates to
-        # 120 chars, so detect on the full text from list_thread.
-        full_text = {lt["id"]: lt["text"]
-                     for lt in database.list_thread(device_id, character_id)}
-        events["letters"] = [
-            lt for lt in events["letters"]
-            if not (
-                (lt["direction"] == "user"
-                 and crisis.detect_crisis(full_text.get(lt["id"], lt["text"])))
-                or (lt["direction"] != "user"
-                    and crisis.is_crisis_template(full_text.get(lt["id"], lt["text"])))
-            )
-        ]
+        # Crisis isolation across rounds (§1.1 unified gate): a
+        # crisis letter (and our template reply), and anything
+        # pending/invalidated, must never be distilled into persona
+        # memory by a LATER consolidation. events_since truncates
+        # excerpts, so evaluate on the full text from list_thread.
+        full_by_id = {lt["id"]: lt
+                      for lt in database.list_thread(device_id, character_id)}
+        eligible_ids = {
+            lt["id"] for lt in eligibility.filter_eligible_letters(
+                [full_by_id.get(lt["id"], lt) for lt in events["letters"]])
+        }
+        events["letters"] = [lt for lt in events["letters"]
+                             if lt["id"] in eligible_ids]
+        source_letter_ids = [lt["id"] for lt in events["letters"]]
         deduped = _dedupe_memories(device_id, character_id)
         fade = apply_fading(device_id, character_id)
         has_events = bool(events["letters"])
@@ -680,56 +1278,120 @@ def run_consolidation(device_id: str, character_id: str, force: bool = False) ->
         persona_updated = False
         added = 0
         insight = False
+        structured_pending = False
+        idempotent_replay = False
+        job_id = None
+        idempotency_key = None
         if has_events:
-            try:
-                memories = [m for m in database.list_memories(device_id, character_id)
-                            if not crisis.contains_crisis_content(m["text"])][:20]
-                old_summary = persona_before.get("summary") or ""
-                if crisis.contains_crisis_content(old_summary):
-                    old_summary = ""
-                system, user = _consolidation_prompt(
-                    events, memories, character_id=character_id,
-                    language=language, old_summary=old_summary)
-                raw = chat_complete(system, user, max_tokens=800, temperature=0.7)
-                data = _clean_llm_output(raw)
-                if data:
-                    out = _apply_llm_consolidation(
-                        device_id, character_id, data, language=language)
-                    added = out["added"]
-                    insight = out["insight"]
-                    persona_updated = out["persona_updated"]
-            except (LLMNotConfigured, LLMError):
-                pass
-        if not persona_updated:
+            memories = eligibility.filter_eligible_memories(
+                database.list_memories(device_id, character_id))[:20]
+            # Old summary enters the prompt only through the same
+            # gate; when it does, the snapshot covers the summary
+            # object itself and its lineage sources, and distilled
+            # memories record lineage to it. When excluded, the new
+            # summary does not derive from it and its lineage edges
+            # are replaced.
+            (old_summary, summary_replace_lineage, source_summary_id,
+             summary_snapshot_sources) = _old_summary_gate(
+                device_id, character_id,
+                persona_before.get("summary") or "")
+            # Version snapshot of every generation input, captured
+            # before the LLM call: publish re-checks it, so a source
+            # invalidated/changed mid-generation cannot be published
+            # against stale state (§1.1 TOCTOU).
+            snapshot_sources = (
+                [(lid, eligibility.TYPE_LETTER)
+                 for lid in source_letter_ids]
+                + [(m["id"], eligibility.TYPE_MEMORY)
+                   for m in memories[:20]]
+                + summary_snapshot_sources)
+            snapshot = eligibility.snapshot_versions(snapshot_sources)
+            out = _structured_consolidation(
+                device_id, character_id, events, memories,
+                old_summary, language, snapshot=snapshot,
+                summary_replace_lineage=summary_replace_lineage,
+                source_summary_id=source_summary_id)
+            added = out["added"]
+            insight = out["insight"]
+            persona_updated = out["persona_updated"]
+            structured_pending = out["pending"]
+            idempotent_replay = out["idempotent_replay"]
+            job_id = out["job_id"]
+            idempotency_key = out["idempotency_key"]
+        if not persona_updated and not structured_pending \
+                and not idempotent_replay:
             # Rule-based fallback only fills a summary that has never
             # been LLM-written; it must not overwrite (and flatten)
             # an LLM summary on a day consolidation happened to fail.
+            # A schema-pending job skips the fallback entirely (and
+            # the warmth nudge below): queued means persona is not
+            # touched at all. A replay likewise writes nothing.
             if persona_before.get("summary_source") != "llm" or not persona_before.get("summary"):
-                database.update_persona(
-                    device_id, character_id,
-                    {"summary": _rule_based_summary(
-                        device_id, character_id, language=language),
-                     "summary_source": "rule"})
-                persona_updated = True
+                # Snapshot every generation input BEFORE generating
+                # (P0-1: the old order snapshotted after generation
+                # and cleared edges before publish).
+                rule_top = eligibility.filter_eligible_memories(
+                    database.list_memories(device_id, character_id))
+                rule_sources = (
+                    [(lid, eligibility.TYPE_LETTER)
+                     for lid in source_letter_ids]
+                    + ([(rule_top[0]["id"], eligibility.TYPE_MEMORY)]
+                       if rule_top else []))
+                rule_snapshot = eligibility.snapshot_versions(rule_sources)
+                rule_summary = _rule_based_summary(
+                    device_id, character_id, language=language,
+                    top_memories=rule_top)
+                summary_id = eligibility.persona_summary_id(
+                    device_id, character_id)
+                if rule_sources:
+                    # Body + lineage + eligibility in one transaction
+                    # via content_writer, same as the LLM summary.
+                    if eligibility.commit_lineage_and_publish(
+                            summary_id,
+                            eligibility.TYPE_PERSONA_SUMMARY,
+                            rule_sources, rule_snapshot, replace=True,
+                            content_writer=_persona_summary_writer(
+                                device_id, character_id, rule_summary,
+                                "rule")):
+                        persona_updated = True
+                else:
+                    eligibility.evaluate_text(
+                        summary_id,
+                        eligibility.TYPE_PERSONA_SUMMARY, rule_summary)
+                    database.update_persona(
+                        device_id, character_id,
+                        {"summary": rule_summary,
+                         "summary_source": "rule"})
+                    persona_updated = True
         recent_low = [
-            m for m in database.list_memories(device_id, character_id)
+            m for m in eligibility.filter_eligible_memories(
+                database.list_memories(device_id, character_id))
             if m.get("emotion") in LOW_EMOTIONS
             and (_parse_day(m["created_at"]) or _today()) >= _today() - timedelta(days=7)
         ]
-        if recent_low:
+        if recent_low and not structured_pending \
+                and not idempotent_replay:
             persona = database.get_persona(device_id, character_id)
             traits = dict(persona["traits"])
             traits["warmth"] = max(0.0, min(1.0, traits.get("warmth", 0.5) + 0.05))
             database.update_persona(device_id, character_id, {"traits": traits})
+        # last_run advances even for a pending job: the pending row
+        # (source ids + versions + hash) is the durable queue record
+        # for later reprocessing, and advancing keeps the daily
+        # throttle instead of re-burning two LLM calls per letter.
         database.set_consolidation_last_run(device_id, character_id, _utcnow_str())
         return {
-            "status": "done",
+            "status": "pending" if structured_pending else "done",
             "deduped": deduped,
             "decayed": fade["decayed"],
             "faded": fade["faded"],
             "memories_added": added,
             "insight": insight,
             "persona_updated": persona_updated,
+            "pending": structured_pending,
+            "idempotent_replay": idempotent_replay,
+            "job_id": job_id,
+            "idempotency_key": idempotency_key,
         }
     except Exception:
         return {"status": "error"}

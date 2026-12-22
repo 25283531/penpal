@@ -49,9 +49,11 @@ from .characters import (
     BY_ID, CHARACTERS, EN_FIELDS, UNLOCK_ORDER, enclosed_photo_catalog,
     placeholder_photos,
 )
+from .consolidation_schema import MEMORY_KINDS
 from .lang import EN as LANG_EN, detect_language
 from .config import settings
-from .crypto import decrypt_or_keep, encrypt_text, is_encrypted
+from .crypto import (decrypt_or_keep, decrypt_text,
+                     encrypt_text, is_encrypted)
 
 CHARACTERS_TABLE_SQL = """CREATE TABLE characters (
     id TEXT PRIMARY KEY,
@@ -222,6 +224,46 @@ CREATE TABLE IF NOT EXISTS consolidation_runs (
     character_id TEXT NOT NULL,
     last_run_at TEXT NOT NULL,
     PRIMARY KEY (device_id, character_id)
+);
+-- Batch 1 / L structured output (定稿 §3.2): a consolidation job
+-- whose LLM output failed strict schema validation twice (initial +
+-- one correction retry) lands here instead of producing pseudo
+-- memories or a persona update. One row per idempotency key;
+-- re-runs of the same job bump attempts on the same row. Only the
+-- SHA-256 of the raw output is stored, never the output itself.
+CREATE TABLE IF NOT EXISTS consolidation_pending (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    device_id TEXT NOT NULL,
+    character_id TEXT NOT NULL,
+    source_letter_ids TEXT NOT NULL,
+    extractor_version TEXT NOT NULL,
+    prompt_version TEXT NOT NULL,
+    schema_version TEXT NOT NULL,
+    result_hash TEXT NOT NULL,
+    validated_result_enc TEXT,
+    error_reason TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+-- Idempotency ledger for successfully applied consolidation jobs:
+-- a replay with the same key is recognised before any LLM call and
+-- never writes memories/persona twice.
+CREATE TABLE IF NOT EXISTS consolidation_applied (
+    idempotency_key TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    character_id TEXT NOT NULL,
+    source_letter_ids TEXT NOT NULL,
+    extractor_version TEXT NOT NULL,
+    prompt_version TEXT NOT NULL,
+    schema_version TEXT NOT NULL,
+    result_hash TEXT NOT NULL,
+    memories_added INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS point_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -465,6 +507,11 @@ def connect() -> sqlite3.Connection:
 def init_db() -> None:
     with connect() as conn:
         conn.executescript(SCHEMA)
+    # Crisis content-eligibility + lineage tables (design §1.1).
+    # DDL lives in app/eligibility.py (single source); imported
+    # lazily because eligibility imports this module for connect().
+    from . import eligibility as _eligibility
+    _eligibility.ensure_tables()
     _migrate_columns()
     _migrate_character_age_nullable()
     _migrate_token_versions()
@@ -520,6 +567,9 @@ def _migrate_columns() -> None:
             ("region_country", "TEXT"),
             ("region_state", "TEXT"),
             ("region_source", "TEXT"),
+        ],
+        "consolidation_pending": [
+            ("validated_result_enc", "TEXT"),
         ],
         "subscriptions": [
             ("last_notification_uuid", "TEXT"),
@@ -2431,10 +2481,9 @@ def count_unread_replies(device_id: str) -> int:
 
 # ---- memories (per device x character) ----
 
-MEMORY_KINDS = {
-    "profile", "preference", "milestone", "progress", "note",
-    "emotion", "insight",
-}
+# MEMORY_KINDS is defined once in app/consolidation_schema.py (the
+# structured-output contract) and imported at the top of this module,
+# so the DB layer and the schema validator can never drift apart.
 
 MEMORY_COLUMNS = (
     "id, device_id, character_id, kind, text, importance, emotion, recall_count,"
@@ -2499,8 +2548,12 @@ def _evict_weakest_memory(conn, device_id: str, character_id: str) -> None:
 
 def create_memory(
     device_id: str, character_id: str, kind: str, text: str, importance: float = 0.5,
-    emotion: str | None = None,
+    emotion: str | None = None, eligibility_pending: bool = False,
 ) -> dict:
+    """eligibility_pending=True writes the memory row AND its
+    content_eligibility pending record in ONE transaction (review
+    round 2): a crash can never leave a derived memory with no
+    eligibility record for lazy text evaluation to resurrect."""
     if kind not in MEMORY_KINDS:
         raise ValueError(f"unknown memory kind: {kind}")
     now = _now_iso()
@@ -2511,6 +2564,9 @@ def create_memory(
         while count >= MAX_MEMORIES_PER_CHARACTER:
             _evict_weakest_memory(conn, device_id, character_id)
             count -= 1
+        if eligibility_pending:
+            from . import eligibility as _eligibility
+            _eligibility.ensure_tables(conn)
         cur = conn.execute(
             "INSERT INTO memories (device_id, character_id, kind, text, importance,"
             " emotion, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -2518,6 +2574,14 @@ def create_memory(
              normalize_importance(importance), emotion, now, now),
         )
         row_id = cur.lastrowid
+        if eligibility_pending:
+            conn.execute(
+                "INSERT INTO content_eligibility (source_id, source_type,"
+                " risk_class, eligibility, reason_code, policy_version,"
+                " eligibility_version, evaluated_at)"
+                " VALUES (?, 'memory', 'unknown', 'pending',"
+                " 'pending_publish', 1, 1, ?)",
+                (str(row_id), now))
     return get_memory(row_id)
 
 
@@ -2738,6 +2802,178 @@ def set_consolidation_last_run(device_id: str, character_id: str, when: str) -> 
         )
 
 
+# ---- consolidation pending queue + applied ledger (Batch 1 / L) ----
+# A job that fails strict schema validation twice is queued in
+# consolidation_pending (no pseudo memories, no persona update); a
+# job that applied successfully is recorded in consolidation_applied
+# so a replay with the same idempotency key is a no-op. Neither
+# table stores letter text or raw model output in plaintext — source
+# ids, version stamps, the output hash and the (value-free) error
+# reason, plus (publish-failure path only) the schema-validated
+# result encrypted at rest for deterministic retry.
+
+def _consolidation_job_row(row) -> dict | None:
+    if row is None:
+        return None
+    d = dict(row)
+    try:
+        d["source_letter_ids"] = json.loads(d["source_letter_ids"])
+    except (ValueError, TypeError):
+        d["source_letter_ids"] = []
+    enc = d.pop("validated_result_enc", None)
+    d["validated_result"] = None
+    # Distinguish "no stored result" (schema-failed job: retry
+    # regenerates) from "stored result undecryptable" (retry
+    # must fail closed, never silently regenerate). Strict
+    # decrypt only: a plaintext/tampered payload is not a
+    # validated result.
+    d["validated_result_state"] = "none"
+    if enc:
+        try:
+            parsed = json.loads(decrypt_text(enc))
+            if not isinstance(parsed, dict):
+                raise ValueError("validated result is not an object")
+            d["validated_result"] = parsed
+            d["validated_result_state"] = "ok"
+        except Exception:  # noqa: BLE001 — any failure is fail-closed
+            d["validated_result"] = None
+            d["validated_result_state"] = "decrypt_failed"
+    return d
+
+
+def record_consolidation_pending(
+    *, job_id: str, idempotency_key: str, device_id: str,
+    character_id: str, source_letter_ids: list[int],
+    extractor_version: str, prompt_version: str, schema_version: str,
+    result_hash: str, error_reason: str,
+    validated_result: dict | None = None,
+) -> dict:
+    """Queue (or re-queue) a failed consolidation job. Same
+    idempotency key => same row, attempts + 1, latest hash/error.
+    validated_result (schema-validated payload + its result hash)
+    is stored ENCRYPTED so a retry can re-apply the exact same
+    result without re-calling the LLM (review round 3 P1-1:
+    regeneration is non-deterministic and (kind,text) dedupe
+    cannot recognise semantic duplicates). A re-queue without a
+    validated result keeps the previously stored one."""
+    now = _now_iso()
+    validated_enc = (encrypt_text(json.dumps(
+        validated_result, ensure_ascii=False))
+        if validated_result is not None else None)
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO consolidation_pending (job_id, idempotency_key,"
+            " device_id, character_id, source_letter_ids,"
+            " extractor_version, prompt_version, schema_version,"
+            " result_hash, validated_result_enc, error_reason,"
+            " attempts, status, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'pending', ?, ?)"
+            " ON CONFLICT(idempotency_key) DO UPDATE SET"
+            " result_hash = excluded.result_hash,"
+            " validated_result_enc = COALESCE("
+            "excluded.validated_result_enc,"
+            " consolidation_pending.validated_result_enc),"
+            " error_reason = excluded.error_reason,"
+            " attempts = consolidation_pending.attempts + 1,"
+            " status = 'pending', updated_at = excluded.updated_at",
+            (job_id, idempotency_key, device_id, character_id,
+             json.dumps([int(i) for i in source_letter_ids]),
+             extractor_version, prompt_version, schema_version,
+             result_hash, validated_enc, error_reason[:2000],
+             now, now),
+        )
+    return get_consolidation_pending(idempotency_key)
+
+
+def get_consolidation_pending(idempotency_key: str) -> dict | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM consolidation_pending WHERE idempotency_key = ?",
+            (idempotency_key,),
+        ).fetchone()
+    return _consolidation_job_row(row)
+
+
+def list_consolidation_pending(device_id: str | None = None,
+                               character_id: str | None = None,
+                               limit: int | None = None,
+                               max_attempts: int | None = None,
+                               ) -> list[dict]:
+    q = "SELECT * FROM consolidation_pending WHERE status = 'pending'"
+    params: list = []
+    if device_id is not None:
+        q += " AND device_id = ?"
+        params.append(device_id)
+    if character_id is not None:
+        q += " AND character_id = ?"
+        params.append(character_id)
+    if max_attempts is not None:
+        # Filter capped dead-letter rows in SQL BEFORE the limit,
+        # so they cannot head-of-line block newer pending rows.
+        q += " AND attempts < ?"
+        params.append(int(max_attempts))
+    q += " ORDER BY id"
+    if limit is not None:
+        q += " LIMIT ?"
+        params.append(max(0, int(limit)))
+    with connect() as conn:
+        rows = conn.execute(q, params).fetchall()
+    return [_consolidation_job_row(r) for r in rows]
+
+
+def count_consolidation_pending_capped(max_attempts: int) -> int:
+    """Pending rows at/over the attempts cap (dead-letter,
+    visible but not retried) — for consumer skipped counts."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM consolidation_pending"
+            " WHERE status = 'pending' AND attempts >= ?",
+            (int(max_attempts),)).fetchone()
+    return int(row[0]) if row else 0
+
+
+def resolve_consolidation_pending(idempotency_key: str) -> bool:
+    """Drop the pending row once the same job finally applies."""
+    with connect() as conn:
+        cur = conn.execute(
+            "DELETE FROM consolidation_pending WHERE idempotency_key = ?",
+            (idempotency_key,),
+        )
+        return cur.rowcount > 0
+
+
+def get_consolidation_applied(idempotency_key: str) -> dict | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM consolidation_applied WHERE idempotency_key = ?",
+            (idempotency_key,),
+        ).fetchone()
+    return _consolidation_job_row(row)
+
+
+def record_consolidation_applied(
+    *, job_id: str, idempotency_key: str, device_id: str,
+    character_id: str, source_letter_ids: list[int],
+    extractor_version: str, prompt_version: str, schema_version: str,
+    result_hash: str, memories_added: int,
+) -> bool:
+    """Record a successfully applied job. Returns False when the
+    key was already recorded (replay — caller must not re-apply)."""
+    with connect() as conn:
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO consolidation_applied"
+            " (idempotency_key, job_id, device_id, character_id,"
+            "  source_letter_ids, extractor_version, prompt_version,"
+            "  schema_version, result_hash, memories_added, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (idempotency_key, job_id, device_id, character_id,
+             json.dumps([int(i) for i in source_letter_ids]),
+             extractor_version, prompt_version, schema_version,
+             result_hash, int(memories_added), _now_iso()),
+        )
+        return cur.rowcount > 0
+
+
 def events_since(device_id: str, character_id: str, since: str | None) -> dict:
     """Recent letters for consolidation (decrypted in memory only,
     excerpted per language). Never returned by any API."""
@@ -2944,14 +3180,67 @@ CHOICE_UNLOCK_SOURCES = ("member_choice", "premium_choice")
 
 
 def member_choice_opens_last_30d(device_id: str) -> int:
+    # julianday() both sides: created_at is ISO-8601 with a 'T'
+    # separator and offset, so a string comparison against
+    # datetime('now', ...) misjudges rows on the boundary date
+    # ('T' > ' ' makes any time that day look >= the cutoff).
     with connect() as conn:
         row = conn.execute(
             "SELECT COUNT(*) AS n FROM unlocks WHERE device_id = ?"
             " AND source = 'member_choice'"
-            " AND created_at >= datetime('now', '-30 days')",
+            " AND julianday(created_at)"
+            " >= julianday('now', '-30 days')",
             (device_id,),
         ).fetchone()
     return int(row["n"])
+
+
+def member_choice_remaining(device_id: str) -> int:
+    """Choice opens left in the rolling 30-day window."""
+    return max(0, MEMBER_CHOICE_OPENS_PER_30D
+               - member_choice_opens_last_30d(device_id))
+
+
+def grant_member_choice_unlock(device_id: str,
+                               character_id: str) -> int | None:
+    """Atomically check the 30-day quota and grant a member-choice
+    unlock (BEGIN IMMEDIATE: concurrent opens cannot jointly pass
+    the count check and exceed the cap). Returns remaining quota
+    after the grant, or None when the quota is exhausted. An
+    already-granted character consumes no quota."""
+    conn = connect()
+    conn.isolation_level = None
+    try:
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            existing = conn.execute(
+                "SELECT source FROM unlocks WHERE device_id = ?"
+                " AND character_id = ?",
+                (device_id, character_id)).fetchone()
+            used = conn.execute(
+                "SELECT COUNT(*) AS n FROM unlocks WHERE device_id = ?"
+                " AND source = 'member_choice'"
+                " AND julianday(created_at)"
+                " >= julianday('now', '-30 days')",
+                (device_id,)).fetchone()["n"]
+            if existing is None and used >= MEMBER_CHOICE_OPENS_PER_30D:
+                conn.execute("ROLLBACK")
+                return None
+            if existing is None:
+                conn.execute(
+                    "INSERT INTO unlocks (device_id, character_id,"
+                    " source, created_at) VALUES (?, ?,"
+                    " 'member_choice', ?)",
+                    (device_id, character_id, _now_iso()))
+                used += 1
+            conn.execute("COMMIT")
+            return max(0, MEMBER_CHOICE_OPENS_PER_30D - used)
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+    finally:
+        conn.close()
 
 
 def grant_unlock(device_id: str, character_id: str, source: str) -> None:
