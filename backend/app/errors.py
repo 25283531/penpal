@@ -49,6 +49,7 @@ ERROR_CODES: dict[str, str] = {
     "relationship_not_found": "no such relationship",
     "relationship_expired": "relationship ended >30 days ago / reconnect window passed",
     "letter_not_found": "no such letter",
+    "deletion_pending": "deletion not yet confirmed by the independent fault domain; target isolated, completes on recovery",
     "not_ai_reply": "only AI replies can be marked read",
     "invalid_date": "date must be YYYY-MM-DD",
     "self_referral": "cannot refer yourself",

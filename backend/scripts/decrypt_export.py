@@ -66,6 +66,7 @@ def main() -> int:
         return 2
 
     conn = sqlite3.connect(str(db_path))
+    conn.execute("PRAGMA foreign_keys=ON")
     conn.row_factory = sqlite3.Row
     out: dict[str, list[dict]] = {}
     counts: dict[str, int] = {}

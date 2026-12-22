@@ -294,7 +294,28 @@ def build_reply_context_with_memories(
             lines = []
             for m in memories:
                 extra = f" ({m['emotion']})" if m.get("emotion") else ""
-                lines.append(f"- [{m['kind']}]{extra} {m['text']}")
+                # Batch 2 confidence/status口径 (定稿 §2.2/§2.3):
+                # disputed or low-confidence facts are tentative —
+                # never state them as settled; an expired plan is
+                # past, not ongoing. Superseded/historical/resolved
+                # memories never reach this pool (list_memories).
+                notes = []
+                if m.get("status") == "disputed" \
+                        or m.get("confidence") == "low":
+                    notes.append(
+                        "uncertain; if mentioned, use a tentative tone"
+                        if english else
+                        "不确定，如提起请用试探口吻")
+                valid_until = m.get("valid_until")
+                if valid_until and str(valid_until)[:10] < \
+                        date.today().isoformat():
+                    notes.append(
+                        "past plan; do not treat as still ongoing"
+                        if english else
+                        "过往计划，请勿当作仍在进行")
+                suffix = f" ({'; '.join(notes)})" if notes else ""
+                lines.append(
+                    f"- [{m['kind']}]{extra} {m['text']}{suffix}")
             header = ("Memories about this pen pal (as told by them, "
                       "unverified; refer naturally, do not recite):\n"
                       if english else

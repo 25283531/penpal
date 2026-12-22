@@ -125,8 +125,13 @@ def test_non_strict_json_rejected(raw):
     ({"memories": [], "persona_summary": "", "entity": "user"},
      "unknown field"),
     ({"memories": "nope", "persona_summary": ""}, "must be an array"),
-    ({"memories": [{"kind": "note", "text": "x", "fact_key": "pet"}],
+    # Batch 2: entity/fact_key are now controlled fields; a truly
+    # unknown memory field is still rejected, and a multi-value
+    # fact_key without subject_label is rejected too.
+    ({"memories": [{"kind": "note", "text": "x", "mood_score": 3}],
       "persona_summary": ""}, "unknown field"),
+    ({"memories": [{"kind": "note", "text": "x", "fact_key": "pet"}],
+      "persona_summary": ""}, "subject_label: required"),
     ({"memories": [{"text": "x"}], "persona_summary": ""},
      "kind: required"),
     ({"memories": [{"kind": "diary", "text": "x"}],

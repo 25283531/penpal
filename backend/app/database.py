@@ -49,11 +49,14 @@ from .characters import (
     BY_ID, CHARACTERS, EN_FIELDS, UNLOCK_ORDER, enclosed_photo_catalog,
     placeholder_photos,
 )
-from .consolidation_schema import MEMORY_KINDS
+from .consolidation_schema import (
+    CONFIDENCES, ENTITIES, FACT_KEYS, MEMORY_KINDS, MEMORY_STATUSES,
+    MULTI_VALUE_FACT_KEYS, SINGLE_VALUE_FACT_KEYS, UPDATE_REASONS,
+)
 from .lang import EN as LANG_EN, detect_language
 from .config import settings
 from .crypto import (decrypt_or_keep, decrypt_text,
-                     encrypt_text, is_encrypted)
+                     encrypt_text, hmac_digest, is_encrypted)
 
 CHARACTERS_TABLE_SQL = """CREATE TABLE characters (
     id TEXT PRIMARY KEY,
@@ -83,6 +86,200 @@ CHARACTERS_TABLE_SQL = """CREATE TABLE characters (
     relationship TEXT NOT NULL DEFAULT '知己',
     unlocked_by_default INTEGER NOT NULL DEFAULT 1
 )"""
+
+# ---- Batch 2 (B+J) memory schema: immutable revisions (定稿 §2.1) ----
+# Field ownership: memories is the identity/control row (disabled
+# cache, recall/fading operational state, current_revision_id
+# pointer); every fact field lives on memory_revisions and a
+# committed revision is NEVER updated — changes append a new
+# revision and CAS-move the pointer in the same transaction.
+# kind/text/emotion/importance columns on memories are a synced
+# cache of the current revision for legacy readers (decrypt_export,
+# raw-row backfill); current-state queries read through the
+# revision. importance additionally carries operational ranking
+# state (recall bump / fading decay) that is not a fact change and
+# therefore does not mint revisions; the revision's importance is
+# the snapshot at fact-change time.
+# Circular FK memories.current_revision_id <-> revisions.memory_id
+# is resolved by insert order inside one transaction (memories row
+# with NULL pointer -> first revision -> backfill pointer), NOT by
+# DEFERRABLE constraints (定稿二选一写死). NULL pointer outside a
+# transaction only occurs for legacy raw-inserted rows, which are
+# backfilled on migration / first write and read via LEFT JOIN
+# COALESCE until then.
+
+def _letters_table_sql(name: str = "letters") -> str:
+    return f"""CREATE TABLE {name} (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id TEXT NOT NULL,
+    character_id TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    text TEXT NOT NULL,
+    status TEXT NOT NULL,
+    reply_due_at TEXT,
+    is_first INTEGER NOT NULL DEFAULT 0,
+    ai_generated INTEGER NOT NULL DEFAULT 0,
+    read_at TEXT,
+    user_read_at TEXT,
+    character_read_at TEXT,
+    enclosed_photo TEXT,
+    sender_place TEXT,
+    sender_country TEXT,
+    recipient_place TEXT,
+    recipient_country TEXT,
+    created_at TEXT NOT NULL,
+    replied_at TEXT,
+    UNIQUE (id, device_id, character_id)
+)"""
+
+
+def _memories_table_sql(name: str = "memories") -> str:
+    return f"""CREATE TABLE {name} (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id TEXT NOT NULL,
+    character_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    text TEXT NOT NULL,
+    importance REAL NOT NULL DEFAULT 0.5,
+    emotion TEXT,
+    recall_count INTEGER NOT NULL DEFAULT 0,
+    last_recalled_at TEXT,
+    faded INTEGER NOT NULL DEFAULT 0,
+    disabled INTEGER NOT NULL DEFAULT 0,
+    current_revision_id INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (id, device_id, character_id),
+    FOREIGN KEY (current_revision_id, id)
+        REFERENCES memory_revisions (revision_id, memory_id)
+)"""
+
+
+MEMORY_BATCH2_DDL = """
+CREATE TABLE IF NOT EXISTS memory_subjects (
+    subject_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id TEXT NOT NULL,
+    character_id TEXT NOT NULL,
+    subject_label TEXT NOT NULL,
+    subject_label_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    deleted_at TEXT,
+    UNIQUE (subject_id, device_id, character_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_subjects_label
+    ON memory_subjects (device_id, character_id, subject_label_hash)
+    WHERE deleted_at IS NULL;
+CREATE TABLE IF NOT EXISTS memory_revisions (
+    revision_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    memory_id INTEGER NOT NULL,
+    device_id TEXT NOT NULL,
+    character_id TEXT NOT NULL,
+    revision_no INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    text TEXT NOT NULL,
+    entity TEXT NOT NULL DEFAULT 'user',
+    fact_key TEXT NOT NULL DEFAULT 'other',
+    subject_id INTEGER,
+    valid_from TEXT,
+    valid_to TEXT,
+    valid_until TEXT,
+    event_time TEXT,
+    time_precision TEXT,
+    confidence TEXT NOT NULL DEFAULT 'medium',
+    importance REAL NOT NULL DEFAULT 0.5,
+    emotion TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    superseded_by INTEGER,
+    update_reason TEXT,
+    recorded_at TEXT NOT NULL,
+    system_from TEXT NOT NULL,
+    change_reason TEXT NOT NULL DEFAULT 'create',
+    source_run_id TEXT,
+    migration_batch_id TEXT,
+    UNIQUE (memory_id, revision_no),
+    UNIQUE (revision_id, memory_id),
+    UNIQUE (revision_id, memory_id, device_id, character_id),
+    FOREIGN KEY (memory_id, device_id, character_id)
+        REFERENCES memories (id, device_id, character_id),
+    FOREIGN KEY (subject_id, device_id, character_id)
+        REFERENCES memory_subjects (subject_id, device_id, character_id)
+);
+CREATE INDEX IF NOT EXISTS idx_memory_revisions_slot
+    ON memory_revisions (device_id, character_id, entity, fact_key, status);
+CREATE TABLE IF NOT EXISTS memory_sources (
+    source_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    memory_id INTEGER NOT NULL,
+    revision_id INTEGER NOT NULL,
+    device_id TEXT NOT NULL,
+    character_id TEXT NOT NULL,
+    source_letter_id INTEGER NOT NULL,
+    evidence_type TEXT NOT NULL DEFAULT 'direct',
+    evidence_span TEXT,
+    recorded_at TEXT NOT NULL,
+    UNIQUE (revision_id, source_letter_id, evidence_type),
+    FOREIGN KEY (revision_id, memory_id, device_id, character_id)
+        REFERENCES memory_revisions
+            (revision_id, memory_id, device_id, character_id),
+    FOREIGN KEY (source_letter_id, device_id, character_id)
+        REFERENCES letters (id, device_id, character_id)
+);
+CREATE INDEX IF NOT EXISTS idx_memory_sources_letter
+    ON memory_sources (source_letter_id);
+CREATE TABLE IF NOT EXISTS memory_control_events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    memory_id INTEGER NOT NULL,
+    device_id TEXT NOT NULL,
+    character_id TEXT NOT NULL,
+    action TEXT NOT NULL CHECK (action IN ('disable', 'enable')),
+    recorded_at TEXT NOT NULL,
+    actor TEXT NOT NULL DEFAULT 'user',
+    reason TEXT,
+    previous_state INTEGER,
+    new_state INTEGER,
+    FOREIGN KEY (memory_id, device_id, character_id)
+        REFERENCES memories (id, device_id, character_id)
+);
+CREATE TABLE IF NOT EXISTS memory_anchor (
+    memory_id INTEGER PRIMARY KEY,
+    device_id TEXT NOT NULL,
+    character_id TEXT NOT NULL,
+    anchor INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    reason TEXT,
+    FOREIGN KEY (memory_id, device_id, character_id)
+        REFERENCES memories (id, device_id, character_id)
+);
+CREATE TABLE IF NOT EXISTS memory_usage (
+    usage_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    letter_id INTEGER,
+    memory_id INTEGER NOT NULL,
+    device_id TEXT NOT NULL,
+    character_id TEXT NOT NULL,
+    revision_id INTEGER,
+    injected_at TEXT NOT NULL,
+    injection_rank INTEGER,
+    confidence_at_use TEXT,
+    status_at_use TEXT,
+    claimed_usage INTEGER,
+    usage_validation TEXT,
+    user_corrected INTEGER NOT NULL DEFAULT 0,
+    correction_id INTEGER,
+    FOREIGN KEY (memory_id, device_id, character_id)
+        REFERENCES memories (id, device_id, character_id)
+);
+CREATE TABLE IF NOT EXISTS correction_log (
+    correction_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id TEXT NOT NULL,
+    character_id TEXT NOT NULL,
+    target_memory_id INTEGER,
+    new_revision_id INTEGER,
+    trigger_letter_ids TEXT NOT NULL DEFAULT '[]',
+    correction_type TEXT,
+    result TEXT NOT NULL,
+    user_confirmed INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+"""
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS devices (
@@ -142,32 +339,7 @@ CREATE TABLE IF NOT EXISTS relationships (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (device_id, character_id)
 );
-CREATE TABLE IF NOT EXISTS letters (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    device_id TEXT NOT NULL,
-    character_id TEXT NOT NULL,
-    direction TEXT NOT NULL,
-    text TEXT NOT NULL,
-    status TEXT NOT NULL,
-    reply_due_at TEXT,
-    is_first INTEGER NOT NULL DEFAULT 0,
-    ai_generated INTEGER NOT NULL DEFAULT 0,
-    read_at TEXT,
-    user_read_at TEXT,
-    character_read_at TEXT,
-    -- P2: photo enclosed with an AI reply (JSON: photo_id/layer/scene/
-    -- caption/label/required_replies/reply_number; URL signed at the
-    -- API boundary, never stored signed) + postmark place snapshots
-    -- (sender/recipient place + country at send time; user side is
-    -- country + province/state only).
-    enclosed_photo TEXT,
-    sender_place TEXT,
-    sender_country TEXT,
-    recipient_place TEXT,
-    recipient_country TEXT,
-    created_at TEXT NOT NULL,
-    replied_at TEXT
-);
+__LETTERS_DDL__;
 -- P2: photos already sent to a user, one row per (device, character,
 -- photo) — the no-repeat record for enclosed photos. letter_id is the
 -- reply the photo travelled with.
@@ -179,23 +351,7 @@ CREATE TABLE IF NOT EXISTS enclosed_photos (
     created_at TEXT NOT NULL,
     PRIMARY KEY (device_id, character_id, photo_id)
 );
-CREATE TABLE IF NOT EXISTS memories (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    device_id TEXT NOT NULL,
-    character_id TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    text TEXT NOT NULL,
-    importance REAL NOT NULL DEFAULT 0.5,
-    emotion TEXT,
-    recall_count INTEGER NOT NULL DEFAULT 0,
-    last_recalled_at TEXT,
-    faded INTEGER NOT NULL DEFAULT 0,
-    -- User-disabled via the memory management API: never injected
-    -- into LLM context (distinct from faded, which is automatic).
-    disabled INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
+__MEMORIES_DDL__;
 CREATE TABLE IF NOT EXISTS persona (
     device_id TEXT NOT NULL,
     character_id TEXT NOT NULL,
@@ -458,6 +614,20 @@ CREATE INDEX IF NOT EXISTS idx_subscriptions_device
     ON subscriptions (device_id);
 """
 
+# Resolve Batch 2 DDL tokens (single source: the _*_table_sql
+# builders above, shared with the migration rebuild). The Batch 2
+# child tables are NOT in SCHEMA: on a pre-Batch-2 database they
+# would reference memories/letters shapes without the composite
+# uniques (foreign-key mismatch on any parent delete); the
+# migration creates them after rebuilding the parent tables.
+SCHEMA = (SCHEMA
+          .replace("__LETTERS_DDL__",
+                   _letters_table_sql().replace(
+                       "CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1))
+          .replace("__MEMORIES_DDL__",
+                   _memories_table_sql().replace(
+                       "CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1)))
+
 DEFAULT_SETTINGS: dict[str, str] = {
     "llm.default_provider": "qwen",
     "llm.qwen.model": "qwen-plus",
@@ -498,9 +668,15 @@ SETTING_MASK = "********"
 
 def connect() -> sqlite3.Connection:
     settings.DATA_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(settings.DB_PATH))
+    conn = sqlite3.connect(str(settings.DB_PATH), timeout=10)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
+    # Batch 2 (定稿 §2.1): composite foreign keys only protect
+    # tenant isolation when every connection enables them — the
+    # pragma is per-connection, so it is set here, the single
+    # connection factory, never relied on by default.
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=5000")
     return conn
 
 
@@ -515,11 +691,28 @@ def init_db() -> None:
     _migrate_columns()
     _migrate_character_age_nullable()
     _migrate_token_versions()
+    # Encryption before the revision migration so first revisions
+    # copy ciphertext, never legacy plaintext (定稿 §3.4).
+    _migrate_encryption()
+    _migrate_memory_revisions()
     _migrate_remove_domestic_characters()
     _seed_characters()
-    _migrate_encryption()
     _migrate_enclosed_photos()
     _seed_content()
+    # Deletion tombstones (定稿 §2.5): replay committed deletions
+    # and settle uncommitted intents BEFORE serving. A hard block
+    # (missing/HMAC-failed committed tombstone, mirror ahead of
+    # the independent checkpoint, ...) propagates and stops
+    # startup — serving with a possibly-resurrected deleted
+    # memory is worse than not serving.
+    _recover_tombstones()
+
+
+def _recover_tombstones() -> dict:
+    from . import tombstones as _tombstones
+    return _tombstones.recover(
+        erase=_erase_tombstone_target,
+        isolate=_isolate_tombstone_target)
 
 
 def _migrate_columns() -> None:
@@ -628,8 +821,10 @@ def _backup_db_before_migration() -> Path:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     dest = backup_dir / f"pre-domestic-removal-{stamp}.db"
     src = sqlite3.connect(str(settings.DB_PATH))
+    src.execute("PRAGMA foreign_keys=ON")
     try:
         dst = sqlite3.connect(str(dest))
+        dst.execute("PRAGMA foreign_keys=ON")
         try:
             src.backup(dst)
         finally:
@@ -657,6 +852,28 @@ def _migrate_remove_domestic_characters() -> None:
     if old:
         _backup_db_before_migration()
         with connect() as conn:
+            # Batch 2 child rows first (FK order), when present:
+            # sources -> control/anchor/usage -> revisions (after
+            # clearing the circular current pointer) -> subjects.
+            existing = {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            for table in ("memory_sources", "memory_control_events",
+                          "memory_anchor", "memory_usage"):
+                if table in existing:
+                    conn.execute(
+                        f"DELETE FROM {table} WHERE character_id "
+                        f"NOT IN ({marks})", keep)
+            if "memory_revisions" in existing:
+                conn.execute(
+                    f"UPDATE memories SET current_revision_id = NULL "
+                    f"WHERE character_id NOT IN ({marks})", keep)
+                conn.execute(
+                    f"DELETE FROM memory_revisions WHERE "
+                    f"character_id NOT IN ({marks})", keep)
+            if "memory_subjects" in existing:
+                conn.execute(
+                    f"DELETE FROM memory_subjects WHERE "
+                    f"character_id NOT IN ({marks})", keep)
             for table in ("letters", "memories", "persona",
                           "relationships", "unlocks"):
                 conn.execute(
@@ -770,6 +987,342 @@ def _migrate_encryption() -> None:
                     "UPDATE persona SET summary = ? WHERE device_id = ? AND character_id = ?",
                     (encrypt_text(r["summary"]), r["device_id"], r["character_id"]),
                 )
+
+
+# ---- Batch 2: immutable memory revisions (定稿 §2.1/§3.4) ----
+
+class MemoryCASConflict(RuntimeError):
+    """The current-revision pointer moved under a writer that based
+    its change on the old revision. The writer must retry against
+    the new current revision or mark the proposal disputed — never
+    silently overwrite (定稿 §2.1 并发防护)."""
+
+
+def _parse_ts(value) -> datetime | None:
+    if not value or not isinstance(value, str):
+        return None
+    text = value.strip().replace("Z", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        try:
+            parsed = datetime.fromisoformat(text + "T00:00:00+00:00")
+        except ValueError:
+            return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _format_ms(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).isoformat(
+        timespec="milliseconds")
+
+
+def _next_system_from(previous: str | None) -> str:
+    """system_from algorithm (定稿 §2.1): UTC, millisecond
+    precision, strictly increasing per memory —
+    max(now, previous + 1ms) absorbs clock rollback and
+    same-millisecond collisions."""
+    now = datetime.now(timezone.utc)
+    prev = _parse_ts(previous)
+    if prev is not None and prev + timedelta(milliseconds=1) > now:
+        now = prev + timedelta(milliseconds=1)
+    return _format_ms(now)
+
+
+_REVISION_FIELDS = (
+    "kind", "text", "entity", "fact_key", "subject_id", "valid_from",
+    "valid_to", "valid_until", "event_time", "time_precision",
+    "confidence", "importance", "emotion", "status", "superseded_by",
+    "update_reason",
+)
+
+
+def _insert_revision(conn, *, memory_id: int, device_id: str,
+                     character_id: str, fields: dict,
+                     expected_current_revision_id,
+                     change_reason: str,
+                     text_is_encrypted: bool = False,
+                     recorded_at: str | None = None,
+                     system_from: str | None = None,
+                     source_run_id: str | None = None,
+                     migration_batch_id: str | None = None) -> int:
+    """Append one immutable revision and CAS-move the current
+    pointer, inside the caller's transaction. There is deliberately
+    NO update path for memory_revisions anywhere in the codebase:
+    a committed revision's fields never change (定稿 §2.1).
+
+    ``fields`` carries fact fields; text is plaintext unless
+    text_is_encrypted (migration copying legacy ciphertext).
+    Raises MemoryCASConflict when the pointer is not the expected
+    one; the caller rolls back, so no orphan revision survives."""
+    prev = conn.execute(
+        "SELECT revision_no, system_from FROM memory_revisions"
+        " WHERE memory_id = ? ORDER BY revision_no DESC LIMIT 1",
+        (memory_id,)).fetchone()
+    revision_no = int(prev["revision_no"]) + 1 if prev else 1
+    now = _now_iso()
+    text_value = fields["text"] if text_is_encrypted \
+        else encrypt_text(fields["text"])
+    cur = conn.execute(
+        "INSERT INTO memory_revisions (memory_id, device_id,"
+        " character_id, revision_no, kind, text, entity, fact_key,"
+        " subject_id, valid_from, valid_to, valid_until, event_time,"
+        " time_precision, confidence, importance, emotion, status,"
+        " superseded_by, update_reason, recorded_at, system_from,"
+        " change_reason, source_run_id, migration_batch_id)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (memory_id, device_id, character_id, revision_no,
+         fields.get("kind") or "note", text_value,
+         fields.get("entity") or "user",
+         fields.get("fact_key") or "other",
+         fields.get("subject_id"), fields.get("valid_from"),
+         fields.get("valid_to"), fields.get("valid_until"),
+         fields.get("event_time"), fields.get("time_precision"),
+         fields.get("confidence") or "medium",
+         normalize_importance(fields.get("importance", 0.5)),
+         fields.get("emotion"), fields.get("status") or "active",
+         fields.get("superseded_by"), fields.get("update_reason"),
+         recorded_at or now,
+         system_from or _next_system_from(
+             prev["system_from"] if prev else None),
+         change_reason, source_run_id, migration_batch_id))
+    revision_id = cur.lastrowid
+    # CAS pointer move + legacy cache sync, same transaction.
+    if expected_current_revision_id is None:
+        cas = conn.execute(
+            "UPDATE memories SET current_revision_id = ?, kind = ?,"
+            " text = ?, emotion = ?, updated_at = ?"
+            " WHERE id = ? AND current_revision_id IS NULL",
+            (revision_id, fields.get("kind") or "note", text_value,
+             fields.get("emotion"), now, memory_id))
+    else:
+        cas = conn.execute(
+            "UPDATE memories SET current_revision_id = ?, kind = ?,"
+            " text = ?, emotion = ?, updated_at = ?"
+            " WHERE id = ? AND current_revision_id = ?",
+            (revision_id, fields.get("kind") or "note", text_value,
+             fields.get("emotion"), now, memory_id,
+             int(expected_current_revision_id)))
+    if cas.rowcount != 1:
+        raise MemoryCASConflict(
+            f"memory {memory_id} current revision moved "
+            f"(expected {expected_current_revision_id!r})")
+    if fields.get("importance") is not None:
+        conn.execute(
+            "UPDATE memories SET importance = ? WHERE id = ?",
+            (normalize_importance(fields["importance"]), memory_id))
+    conn.execute(
+        "INSERT OR IGNORE INTO memory_anchor (memory_id, device_id,"
+        " character_id, anchor, updated_at) VALUES (?, ?, ?, 0, ?)",
+        (memory_id, device_id, character_id, now))
+    return revision_id
+
+
+def _current_revision(conn, memory_id: int) -> dict | None:
+    row = conn.execute(
+        "SELECT r.* FROM memories m JOIN memory_revisions r"
+        " ON r.revision_id = m.current_revision_id"
+        " WHERE m.id = ?", (memory_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def _ensure_current_revision(conn, memory: dict) -> dict:
+    """Backfill a legacy raw-inserted memory (NULL pointer) with
+    its first revision, inside the caller's transaction. Returns
+    the current revision dict."""
+    current = _current_revision(conn, memory["id"])
+    if current is not None:
+        return current
+    created = memory.get("created_at") or _now_iso()
+    revision_id = _insert_revision(
+        conn, memory_id=memory["id"], device_id=memory["device_id"],
+        character_id=memory["character_id"],
+        fields={"kind": memory.get("kind") or "note",
+                "text": memory.get("text") or "",
+                "entity": "user", "fact_key": "other",
+                "confidence": "medium", "status": "active",
+                "importance": memory.get("importance", 0.5),
+                "emotion": memory.get("emotion")},
+        expected_current_revision_id=None,
+        change_reason="migration", text_is_encrypted=True,
+        recorded_at=created,
+        system_from=_format_ms(_parse_ts(created)
+                               or datetime.now(timezone.utc)),
+        migration_batch_id="batch2-legacy-v1")
+    return dict(conn.execute(
+        "SELECT * FROM memory_revisions WHERE revision_id = ?",
+        (revision_id,)).fetchone())
+
+
+def _get_or_create_subject(conn, device_id: str, character_id: str,
+                           label: str) -> int:
+    """Stable subject_id for a multi-value object (定稿 §2.1):
+    the same label under the same (device, character) reuses one
+    subject across memories; the label itself is encrypted, the
+    lookup key is a keyed digest."""
+    label = (label or "").strip()
+    digest = hmac_digest(f"{device_id}\x00{character_id}\x00{label}")
+    row = conn.execute(
+        "SELECT subject_id FROM memory_subjects WHERE device_id = ?"
+        " AND character_id = ? AND subject_label_hash = ?"
+        " AND deleted_at IS NULL",
+        (device_id, character_id, digest)).fetchone()
+    if row:
+        return int(row["subject_id"])
+    cur = conn.execute(
+        "INSERT INTO memory_subjects (device_id, character_id,"
+        " subject_label, subject_label_hash, created_at)"
+        " VALUES (?, ?, ?, ?, ?)",
+        (device_id, character_id, encrypt_text(label), digest,
+         _now_iso()))
+    return int(cur.lastrowid)
+
+
+def _add_memory_source(conn, *, memory_id: int, revision_id: int,
+                       device_id: str, character_id: str,
+                       letter_id: int, evidence_type: str = "direct",
+                       evidence_span: str | None = None) -> None:
+    conn.execute(
+        "INSERT OR IGNORE INTO memory_sources (memory_id,"
+        " revision_id, device_id, character_id, source_letter_id,"
+        " evidence_type, evidence_span, recorded_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (memory_id, revision_id, device_id, character_id,
+         int(letter_id), evidence_type,
+         encrypt_text(evidence_span) if evidence_span else None,
+         _now_iso()))
+
+
+def _table_columns(conn, table: str) -> list[str]:
+    return [r[1] for r in conn.execute(
+        f"PRAGMA table_info({table})").fetchall()]
+
+
+def _table_sql(conn, table: str) -> str:
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table'"
+        " AND name = ?", (table,)).fetchone()
+    return (row[0] or "") if row else ""
+
+
+def _exec_ddl(conn, ddl: str) -> None:
+    # executescript() would implicitly commit the caller's
+    # transaction; execute statement by statement instead.
+    for statement in ddl.split(";\n"):
+        statement = statement.strip()
+        if statement:
+            conn.execute(statement)
+
+
+def _backfill_legacy_memories(conn) -> int:
+    rows = conn.execute(
+        "SELECT * FROM memories WHERE current_revision_id IS NULL"
+        " ORDER BY id").fetchall()
+    for row in rows:
+        _ensure_current_revision(conn, dict(row))
+    conn.execute(
+        "INSERT OR IGNORE INTO memory_anchor (memory_id, device_id,"
+        " character_id, anchor, updated_at)"
+        " SELECT id, device_id, character_id, 0, created_at"
+        " FROM memories")
+    return len(rows)
+
+
+def _migrate_memory_revisions() -> None:
+    """Batch 2 migration (定稿 §3.4): rebuild letters/memories with
+    composite uniques + circular FK when coming from a pre-Batch-2
+    schema, create the revision/subject/source/control/anchor/
+    usage/correction tables, and migrate every existing memory to
+    its first revision (anchor=0, confidence=medium, status=active,
+    entity=user, ciphertext copied verbatim — zero loss).
+    Idempotent: an already-migrated DB only backfills NULL-pointer
+    legacy rows. The rebuild runs in one transaction with
+    foreign_keys OFF (SQLite table-rebuild procedure) and verifies
+    PRAGMA foreign_key_check before commit."""
+    conn = connect()
+    conn.isolation_level = None
+    try:
+        memory_cols = _table_columns(conn, "memories")
+        letters_sql = re.sub(r"\s+", " ", _table_sql(conn, "letters"))
+        memories_sql = re.sub(r"\s+", " ", _table_sql(conn, "memories"))
+        needs_rebuild = (
+            "current_revision_id" not in memory_cols
+            or "UNIQUE (id, device_id, character_id)" not in letters_sql
+            or "UNIQUE (id, device_id, character_id)" not in memories_sql)
+        if not needs_rebuild:
+            _exec_ddl(conn, MEMORY_BATCH2_DDL)
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                _backfill_legacy_memories(conn)
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            return
+        # A rebuild must never silently drop Batch 2 data: child
+        # tables may exist only as empty shells from an interrupted
+        # earlier attempt.
+        existing = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        for table in ("memory_revisions", "memory_sources",
+                      "memory_subjects", "memory_control_events",
+                      "memory_anchor", "memory_usage",
+                      "correction_log"):
+            if table in existing:
+                count = conn.execute(
+                    f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                if count:
+                    raise RuntimeError(
+                        f"Batch 2 migration: {table} already holds "
+                        f"{count} rows but parent tables are "
+                        "pre-Batch-2; refusing to rebuild")
+        letter_cols = _table_columns(conn, "letters")
+        conn.execute("PRAGMA foreign_keys=OFF")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            for table in ("memory_sources", "memory_control_events",
+                          "memory_anchor", "memory_usage",
+                          "memory_revisions", "memory_subjects",
+                          "correction_log"):
+                conn.execute(f"DROP TABLE IF EXISTS {table}")
+            conn.execute(_letters_table_sql("letters_new"))
+            new_letter_cols = [c for c in _table_columns(
+                conn, "letters_new") if c in letter_cols]
+            conn.execute(
+                f"INSERT INTO letters_new ({','.join(new_letter_cols)})"
+                f" SELECT {','.join(new_letter_cols)} FROM letters")
+            conn.execute(_memories_table_sql("memories_new"))
+            new_memory_cols = [c for c in _table_columns(
+                conn, "memories_new")
+                if c in memory_cols and c != "current_revision_id"]
+            conn.execute(
+                f"INSERT INTO memories_new ({','.join(new_memory_cols)})"
+                f" SELECT {','.join(new_memory_cols)} FROM memories")
+            conn.execute("DROP TABLE memories")
+            conn.execute("DROP TABLE letters")
+            conn.execute("ALTER TABLE letters_new RENAME TO letters")
+            conn.execute("ALTER TABLE memories_new RENAME TO memories")
+            _exec_ddl(conn, MEMORY_BATCH2_DDL)
+            _backfill_legacy_memories(conn)
+            violations = conn.execute(
+                "PRAGMA foreign_key_check").fetchall()
+            if violations:
+                raise RuntimeError(
+                    f"Batch 2 migration foreign_key_check failed: "
+                    f"{len(violations)} violation(s)")
+            conn.execute("COMMIT")
+        except BaseException:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.execute("PRAGMA foreign_keys=ON")
+    finally:
+        conn.close()
 
 
 def _decrypt_row(row: dict | None, field: str = "text") -> dict | None:
@@ -2485,6 +3038,32 @@ def count_unread_replies(device_id: str) -> int:
 # structured-output contract) and imported at the top of this module,
 # so the DB layer and the schema validator can never drift apart.
 
+# Current-state reads go through the current revision (定稿 §2.1);
+# legacy NULL-pointer rows fall back to the synced cache columns
+# until backfilled. Operational state (importance ranking,
+# recall_count, faded, disabled) lives on memories; fact fields
+# (kind/text/entity/fact_key/confidence/status/validity) come from
+# the revision.
+_MEMORY_SELECT = (
+    "SELECT m.id, m.device_id, m.character_id,"
+    " COALESCE(r.kind, m.kind) AS kind,"
+    " COALESCE(r.text, m.text) AS text,"
+    " m.importance AS importance,"
+    " COALESCE(r.emotion, m.emotion) AS emotion,"
+    " m.recall_count, m.last_recalled_at, m.faded, m.disabled,"
+    " m.current_revision_id, m.created_at, m.updated_at,"
+    " r.revision_no, COALESCE(r.entity, 'user') AS entity,"
+    " COALESCE(r.fact_key, 'other') AS fact_key, r.subject_id,"
+    " r.valid_from, r.valid_to, r.valid_until, r.event_time,"
+    " r.time_precision, COALESCE(r.confidence, 'medium') AS confidence,"
+    " COALESCE(r.status, 'active') AS status, r.superseded_by,"
+    " r.update_reason, r.system_from, r.change_reason,"
+    " COALESCE(a.anchor, 0) AS anchor"
+    " FROM memories m"
+    " LEFT JOIN memory_revisions r"
+    "   ON r.revision_id = m.current_revision_id"
+    " LEFT JOIN memory_anchor a ON a.memory_id = m.id"
+)
 MEMORY_COLUMNS = (
     "id, device_id, character_id, kind, text, importance, emotion, recall_count,"
     " last_recalled_at, faded, disabled, created_at, updated_at"
@@ -2494,6 +3073,8 @@ MEMORY_COLUMNS = (
 # evicts the weakest existing one (faded first, then lowest
 # importance, then oldest) so storage and context cost stay bounded.
 MAX_MEMORIES_PER_CHARACTER = 300
+
+_INACTIVE_STATUSES = ("superseded", "historical", "resolved")
 
 
 def normalize_importance(value) -> float:
@@ -2507,19 +3088,25 @@ def normalize_importance(value) -> float:
 
 
 def list_memories(device_id: str, character_id: str, include_faded: bool = False,
-                  include_disabled: bool = False, limit: int | None = 300) -> list[dict]:
-    """Memories for one (device, character), strongest first.
+                  include_disabled: bool = False, limit: int | None = 300,
+                  include_inactive: bool = False) -> list[dict]:
+    """Current memories for one (device, character), strongest first.
 
     User-disabled memories are excluded unless include_disabled
-    (management API / dedupe). Always LIMITed (default 300) so a
-    long-lived pair cannot make context assembly unbounded.
-    """
-    q = f"SELECT {MEMORY_COLUMNS} FROM memories WHERE device_id = ? AND character_id = ?"
+    (management API / dedupe). Superseded/historical/resolved
+    current revisions are excluded unless include_inactive — an
+    old fact must never be injected in the present tense (定稿
+    §2.3/§10); disputed memories stay visible and are annotated
+    at injection time. Always LIMITed (default 300)."""
+    q = _MEMORY_SELECT + " WHERE m.device_id = ? AND m.character_id = ?"
     if not include_faded:
-        q += " AND faded = 0"
+        q += " AND m.faded = 0"
     if not include_disabled:
-        q += " AND disabled = 0"
-    q += " ORDER BY importance DESC, created_at DESC"
+        q += " AND m.disabled = 0"
+    if not include_inactive:
+        q += (" AND COALESCE(r.status, 'active') NOT IN"
+              " ('superseded', 'historical', 'resolved')")
+    q += " ORDER BY m.importance DESC, m.created_at DESC"
     params: tuple = (device_id, character_id)
     if limit is not None:
         q += " LIMIT ?"
@@ -2537,25 +3124,157 @@ def count_memories(device_id: str, character_id: str) -> int:
     return row[0]
 
 
-def _evict_weakest_memory(conn, device_id: str, character_id: str) -> None:
+def _erase_memory_conn(conn, memory_id: int) -> bool:
+    """Hard-erase one memory and every derived row, FK order,
+    inside the caller's transaction. Used by the tombstone
+    protocol (user deletion), internal dedupe/eviction (not user
+    deletion commitments — a rollback resurrecting a deduped or
+    evicted duplicate is re-processed, never a privacy promise),
+    and recovery replay. Idempotent."""
+    row = conn.execute(
+        "SELECT device_id, character_id FROM memories WHERE id = ?",
+        (memory_id,)).fetchone()
+    if row is None:
+        return False
+    # Derived objects that used this memory as a lineage source
+    # lose their basis: invalidate descendants before cutting edges.
+    _invalidate_lineage_descendants_conn(
+        conn, str(memory_id), "memory")
     conn.execute(
-        "DELETE FROM memories WHERE id = ("
-        " SELECT id FROM memories WHERE device_id = ? AND character_id = ?"
+        "DELETE FROM content_lineage WHERE"
+        " (derived_id = ? AND derived_type = 'memory')"
+        " OR (source_id = ? AND source_type = 'memory')",
+        (str(memory_id), str(memory_id)))
+    conn.execute(
+        "DELETE FROM content_eligibility WHERE source_id = ?"
+        " AND source_type = 'memory'", (str(memory_id),))
+    conn.execute("DELETE FROM memory_usage WHERE memory_id = ?",
+                 (memory_id,))
+    conn.execute("DELETE FROM correction_log WHERE target_memory_id = ?",
+                 (memory_id,))
+    conn.execute("DELETE FROM memory_sources WHERE memory_id = ?",
+                 (memory_id,))
+    conn.execute(
+        "DELETE FROM memory_control_events WHERE memory_id = ?",
+        (memory_id,))
+    conn.execute("DELETE FROM memory_anchor WHERE memory_id = ?",
+                 (memory_id,))
+    conn.execute(
+        "UPDATE memories SET current_revision_id = NULL WHERE id = ?",
+        (memory_id,))
+    subject_ids = [r[0] for r in conn.execute(
+        "SELECT DISTINCT subject_id FROM memory_revisions"
+        " WHERE memory_id = ? AND subject_id IS NOT NULL",
+        (memory_id,)).fetchall()]
+    conn.execute("DELETE FROM memory_revisions WHERE memory_id = ?",
+                 (memory_id,))
+    conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+    for subject_id in subject_ids:
+        conn.execute(
+            "DELETE FROM memory_subjects WHERE subject_id = ?"
+            " AND NOT EXISTS (SELECT 1 FROM memory_revisions"
+            "  WHERE subject_id = ?)", (subject_id, subject_id))
+    return True
+
+
+def _invalidate_lineage_descendants_conn(conn, source_id: str,
+                                         source_type: str) -> None:
+    """Mark every transitive lineage descendant ineligible (same
+    semantics as eligibility.set_eligibility cascade, but inside
+    an existing transaction/connection)."""
+    seen = {(source_id, source_type)}
+    frontier = [(source_id, source_type)]
+    descendants = []
+    while frontier:
+        nxt = []
+        for sid, stype in frontier:
+            for r in conn.execute(
+                    "SELECT derived_id, derived_type"
+                    " FROM content_lineage WHERE source_id = ?"
+                    " AND source_type = ?", (sid, stype)).fetchall():
+                key = (r[0], r[1])
+                if key not in seen:
+                    seen.add(key)
+                    descendants.append(key)
+                    nxt.append(key)
+        frontier = nxt
+    now = _now_iso()
+    for did, dtype in descendants:
+        conn.execute(
+            "INSERT INTO content_eligibility (source_id, source_type,"
+            " risk_class, eligibility, reason_code, policy_version,"
+            " eligibility_version, evaluated_at)"
+            " VALUES (?, ?, 'unknown', 'ineligible',"
+            " 'source_deleted', 1, 1, ?)"
+            " ON CONFLICT(source_id, source_type) DO UPDATE SET"
+            " eligibility = 'ineligible',"
+            " reason_code = 'source_deleted',"
+            " eligibility_version ="
+            "  content_eligibility.eligibility_version + 1,"
+            " evaluated_at = excluded.evaluated_at",
+            (did, dtype, now))
+
+
+def _evict_weakest_memory(conn, device_id: str, character_id: str) -> None:
+    row = conn.execute(
+        "SELECT id FROM memories WHERE device_id = ? AND character_id = ?"
         " ORDER BY faded DESC, disabled DESC, importance ASC, created_at ASC"
-        " LIMIT 1)",
-        (device_id, character_id))
+        " LIMIT 1", (device_id, character_id)).fetchone()
+    if row:
+        _erase_memory_conn(conn, int(row[0]))
+
+
+def _validate_fact_fields(fields: dict) -> None:
+    if fields.get("entity") is not None \
+            and fields["entity"] not in ENTITIES:
+        raise ValueError(f"unknown entity: {fields['entity']}")
+    if fields.get("fact_key") is not None \
+            and fields["fact_key"] not in FACT_KEYS:
+        raise ValueError(f"unknown fact_key: {fields['fact_key']}")
+    if fields.get("confidence") is not None \
+            and fields["confidence"] not in CONFIDENCES:
+        raise ValueError(f"unknown confidence: {fields['confidence']}")
+    if fields.get("status") is not None \
+            and fields["status"] not in MEMORY_STATUSES:
+        raise ValueError(f"unknown status: {fields['status']}")
+    if fields.get("update_reason") is not None \
+            and fields["update_reason"] not in UPDATE_REASONS:
+        raise ValueError(
+            f"unknown update_reason: {fields['update_reason']}")
 
 
 def create_memory(
     device_id: str, character_id: str, kind: str, text: str, importance: float = 0.5,
     emotion: str | None = None, eligibility_pending: bool = False,
+    entity: str = "user", fact_key: str = "other",
+    subject_label: str | None = None, confidence: str | None = None,
+    status: str = "active", update_reason: str | None = None,
+    valid_from: str | None = None, valid_to: str | None = None,
+    valid_until: str | None = None, event_time: str | None = None,
+    time_precision: str | None = None,
+    source_letter_ids: list[int] | None = None,
+    evidence_type: str = "direct",
+    source_run_id: str | None = None,
+    change_reason: str = "create",
 ) -> dict:
-    """eligibility_pending=True writes the memory row AND its
-    content_eligibility pending record in ONE transaction (review
-    round 2): a crash can never leave a derived memory with no
-    eligibility record for lazy text evaluation to resurrect."""
+    """Create a memory as identity row + first immutable revision
+    in ONE transaction (circular FK insert order: memories with
+    NULL pointer -> revision -> CAS backfill).
+
+    eligibility_pending=True additionally writes the
+    content_eligibility pending record in the same transaction
+    (Batch 1 review round 2): a crash can never leave a derived
+    memory with no eligibility record for lazy text evaluation to
+    resurrect. source_letter_ids record memory_sources evidence
+    bound to the first revision."""
     if kind not in MEMORY_KINDS:
         raise ValueError(f"unknown memory kind: {kind}")
+    _validate_fact_fields({
+        "entity": entity, "fact_key": fact_key,
+        "confidence": confidence, "status": status,
+        "update_reason": update_reason})
+    if confidence is None:
+        confidence = "low" if kind == "insight" else "medium"
     now = _now_iso()
     with connect() as conn:
         count = conn.execute(
@@ -2569,11 +3288,37 @@ def create_memory(
             _eligibility.ensure_tables(conn)
         cur = conn.execute(
             "INSERT INTO memories (device_id, character_id, kind, text, importance,"
-            " emotion, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            " emotion, current_revision_id, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)",
             (device_id, character_id, kind, encrypt_text(text),
              normalize_importance(importance), emotion, now, now),
         )
         row_id = cur.lastrowid
+        subject_id = None
+        if subject_label:
+            subject_id = _get_or_create_subject(
+                conn, device_id, character_id, subject_label)
+        revision_id = _insert_revision(
+            conn, memory_id=row_id, device_id=device_id,
+            character_id=character_id,
+            fields={"kind": kind, "text": text, "entity": entity,
+                    "fact_key": fact_key, "subject_id": subject_id,
+                    "valid_from": valid_from, "valid_to": valid_to,
+                    "valid_until": valid_until,
+                    "event_time": event_time,
+                    "time_precision": time_precision,
+                    "confidence": confidence,
+                    "importance": normalize_importance(importance),
+                    "emotion": emotion, "status": status,
+                    "update_reason": update_reason},
+            expected_current_revision_id=None,
+            change_reason=change_reason, recorded_at=now,
+            source_run_id=source_run_id)
+        for letter_id in (source_letter_ids or []):
+            _add_memory_source(
+                conn, memory_id=row_id, revision_id=revision_id,
+                device_id=device_id, character_id=character_id,
+                letter_id=int(letter_id), evidence_type=evidence_type)
         if eligibility_pending:
             conn.execute(
                 "INSERT INTO content_eligibility (source_id, source_type,"
@@ -2588,32 +3333,169 @@ def create_memory(
 def get_memory(row_id: int) -> dict | None:
     with connect() as conn:
         row = conn.execute(
-            f"SELECT {MEMORY_COLUMNS} FROM memories WHERE id = ?", (row_id,)
-        ).fetchone()
+            _MEMORY_SELECT + " WHERE m.id = ?", (row_id,)).fetchone()
     return _decrypt_row(dict(row)) if row else None
 
 
+def list_memory_revisions(memory_id: int) -> list[dict]:
+    """Full immutable history, oldest first (text decrypted)."""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM memory_revisions WHERE memory_id = ?"
+            " ORDER BY revision_no", (memory_id,)).fetchall()
+    return _decrypt_rows([dict(r) for r in rows])
+
+
+def append_memory_revision(memory_id: int, fields: dict, *,
+                           expected_current_revision_id=None,
+                           change_reason: str = "update",
+                           source_letter_ids: list[int] | None = None,
+                           evidence_type: str = "direct",
+                           source_run_id: str | None = None) -> dict:
+    """Append a revision copying current fact fields overridden by
+    ``fields`` (plaintext text when supplied). CAS-guarded when
+    expected_current_revision_id is given; otherwise the current
+    pointer read inside the transaction is the expectation.
+    Returns the updated current memory dict."""
+    _validate_fact_fields(fields)
+    if fields.get("kind") is not None \
+            and fields["kind"] not in MEMORY_KINDS:
+        raise ValueError(f"unknown memory kind: {fields['kind']}")
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            memory = conn.execute(
+                "SELECT * FROM memories WHERE id = ?",
+                (memory_id,)).fetchone()
+            if memory is None:
+                raise KeyError(f"memory {memory_id} not found")
+            memory = dict(memory)
+            current = _ensure_current_revision(conn, memory)
+            merged = {f: current.get(f) for f in _REVISION_FIELDS}
+            merged["text"] = decrypt_or_keep(current["text"])
+            for key, value in fields.items():
+                if key == "subject_label":
+                    merged["subject_id"] = _get_or_create_subject(
+                        conn, memory["device_id"],
+                        memory["character_id"], value) if value else None
+                elif key in _REVISION_FIELDS:
+                    merged[key] = value
+            expected = expected_current_revision_id
+            if expected is None:
+                expected = current["revision_id"]
+            revision_id = _insert_revision(
+                conn, memory_id=memory_id,
+                device_id=memory["device_id"],
+                character_id=memory["character_id"], fields=merged,
+                expected_current_revision_id=expected,
+                change_reason=change_reason,
+                source_run_id=source_run_id)
+            for letter_id in (source_letter_ids or []):
+                _add_memory_source(
+                    conn, memory_id=memory_id,
+                    revision_id=revision_id,
+                    device_id=memory["device_id"],
+                    character_id=memory["character_id"],
+                    letter_id=int(letter_id),
+                    evidence_type=evidence_type)
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+    return get_memory(memory_id)
+
+
+def _set_memory_disabled_conn(conn, memory: dict, disabled: int,
+                              actor: str = "user",
+                              reason: str | None = None) -> None:
+    """Disable/enable is control state, not a fact revision
+    (定稿 §2.1): append a memory_control_events row and update the
+    memories.disabled cache in the caller's transaction.
+    Re-enabling restores the original revision untouched."""
+    previous = int(memory.get("disabled") or 0)
+    if previous == disabled:
+        return
+    now = _now_iso()
+    conn.execute(
+        "INSERT INTO memory_control_events (memory_id, device_id,"
+        " character_id, action, recorded_at, actor, reason,"
+        " previous_state, new_state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (memory["id"], memory["device_id"], memory["character_id"],
+         "disable" if disabled else "enable", now, actor, reason,
+         previous, disabled))
+    conn.execute(
+        "UPDATE memories SET disabled = ?, updated_at = ? WHERE id = ?",
+        (disabled, now, memory["id"]))
+
+
 def update_memory(row_id: int, fields: dict) -> dict | None:
+    """Legacy update entry point, revision-backed: fact changes
+    (kind/text/emotion/importance via the API) append a revision;
+    disabled toggles write control events; operational fields
+    (recall_count/last_recalled_at/faded, and importance when
+    flagged _operational by fading) update the cache only."""
     allowed = {"kind", "text", "importance", "emotion", "recall_count",
                "last_recalled_at", "faded", "disabled"}
+    operational = bool(fields.get("_operational"))
     sets = {k: v for k, v in fields.items() if k in allowed}
     if "kind" in sets and sets["kind"] not in MEMORY_KINDS:
         raise ValueError(f"unknown memory kind: {sets['kind']}")
     if not sets:
         return get_memory(row_id)
-    if "text" in sets:
-        sets["text"] = encrypt_text(sets["text"])
-    if "importance" in sets:
-        sets["importance"] = normalize_importance(sets["importance"])
-    sets["updated_at"] = _now_iso()
-    sql = "UPDATE memories SET " + ", ".join(f"{k} = ?" for k in sets) + " WHERE id = ?"
+    fact_fields = {}
+    for key in ("kind", "text", "emotion"):
+        if key in sets:
+            fact_fields[key] = sets.pop(key)
+    if "importance" in sets and not operational:
+        fact_fields["importance"] = normalize_importance(
+            sets.pop("importance"))
+    disabled = sets.pop("disabled", None)
     with connect() as conn:
-        conn.execute(sql, (*sets.values(), row_id))
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            memory = conn.execute(
+                "SELECT * FROM memories WHERE id = ?",
+                (row_id,)).fetchone()
+            if memory is None:
+                conn.execute("ROLLBACK")
+                return None
+            memory = dict(memory)
+            if fact_fields:
+                current = _ensure_current_revision(conn, memory)
+                merged = {f: current.get(f) for f in _REVISION_FIELDS}
+                merged["text"] = decrypt_or_keep(current["text"])
+                merged.update(fact_fields)
+                _insert_revision(
+                    conn, memory_id=row_id,
+                    device_id=memory["device_id"],
+                    character_id=memory["character_id"], fields=merged,
+                    expected_current_revision_id=current["revision_id"],
+                    change_reason="user_edit")
+            if sets:
+                if "importance" in sets:
+                    sets["importance"] = normalize_importance(
+                        sets["importance"])
+                sets["updated_at"] = _now_iso()
+                sql = ("UPDATE memories SET "
+                       + ", ".join(f"{k} = ?" for k in sets)
+                       + " WHERE id = ?")
+                conn.execute(sql, (*sets.values(), row_id))
+            if disabled is not None:
+                memory = dict(conn.execute(
+                    "SELECT * FROM memories WHERE id = ?",
+                    (row_id,)).fetchone())
+                _set_memory_disabled_conn(
+                    conn, memory, 1 if disabled else 0)
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
     return get_memory(row_id)
 
 
 def touch_memories(device_id: str, character_id: str, memory_ids: list[int],
-                   cited_ids: list[int] | None = None) -> None:
+                   cited_ids: list[int] | None = None,
+                   letter_id: int | None = None) -> None:
     """Register that memories were injected into a reply context.
 
     Injection alone does NOT raise importance (that saturated every
@@ -2621,26 +3503,73 @@ def touch_memories(device_id: str, character_id: str, memory_ids: list[int],
     knows which memories the generated reply actually cited
     (cited_ids), cited ones gain a small bump capped at 0.95 and
     injected-but-uncited ones decay slightly, so ranking keeps
-    rotating instead of freezing on the oldest top set.
-    """
+    rotating instead of freezing on the oldest top set. Each
+    injection also lands a memory_usage audit row (定稿 §2.4:
+    claimed != validated; injection never auto-raises importance
+    beyond the cited-only bump above)."""
     if not memory_ids:
         return
     now = _now_iso()
     cited = set(cited_ids or [])
     with connect() as conn:
-        for mid in memory_ids:
+        for rank, mid in enumerate(memory_ids):
             if cited_ids is None:
                 bump = ""
             elif mid in cited:
                 bump = ", importance = MIN(0.95, importance + 0.02)"
             else:
                 bump = ", importance = MAX(0.1, importance - 0.005)"
-            conn.execute(
+            cur = conn.execute(
                 "UPDATE memories SET recall_count = recall_count + 1,"
                 f" last_recalled_at = ?{bump},"
                 " updated_at = ? WHERE id = ? AND device_id = ? AND character_id = ?",
                 (now, now, mid, device_id, character_id),
             )
+            if cur.rowcount:
+                rev = conn.execute(
+                    "SELECT m.current_revision_id, r.confidence,"
+                    " r.status FROM memories m LEFT JOIN"
+                    " memory_revisions r"
+                    " ON r.revision_id = m.current_revision_id"
+                    " WHERE m.id = ?", (mid,)).fetchone()
+                conn.execute(
+                    "INSERT INTO memory_usage (letter_id, memory_id,"
+                    " device_id, character_id, revision_id,"
+                    " injected_at, injection_rank, confidence_at_use,"
+                    " status_at_use, claimed_usage)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (letter_id, mid, device_id, character_id,
+                     rev[0] if rev else None, now, rank,
+                     rev[1] if rev else None,
+                     rev[2] if rev else None,
+                     None if cited_ids is None
+                     else (1 if mid in cited else 0)))
+
+
+def set_memory_anchor(device_id: str, character_id: str,
+                      memory_id: int, anchor: bool,
+                      reason: str | None = None) -> bool:
+    """Anchor is independent injection-control state (定稿 §2.1):
+    it never rides revisions. Lifecycle rules land in Batch 4;
+    migration defaults every memory to anchor=0."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT id FROM memories WHERE id = ? AND device_id = ?"
+            " AND character_id = ?",
+            (memory_id, device_id, character_id)).fetchone()
+        if row is None:
+            return False
+        conn.execute(
+            "INSERT INTO memory_anchor (memory_id, device_id,"
+            " character_id, anchor, updated_at, reason)"
+            " VALUES (?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT(memory_id) DO UPDATE SET"
+            " anchor = excluded.anchor,"
+            " updated_at = excluded.updated_at,"
+            " reason = excluded.reason",
+            (memory_id, device_id, character_id,
+             1 if anchor else 0, _now_iso(), reason))
+    return True
 
 
 # ---- user memory management (scoped to the owning device) ----
@@ -2650,7 +3579,7 @@ def get_memory_for_device(device_id: str, memory_id: int) -> dict | None:
     the API answers 404 without leaking other users' memory ids)."""
     with connect() as conn:
         row = conn.execute(
-            f"SELECT {MEMORY_COLUMNS} FROM memories WHERE id = ? AND device_id = ?",
+            _MEMORY_SELECT + " WHERE m.id = ? AND m.device_id = ?",
             (memory_id, device_id)).fetchone()
     return _decrypt_row(dict(row)) if row else None
 
@@ -2662,12 +3591,68 @@ def update_memory_for_device(device_id: str, memory_id: int,
     return update_memory(memory_id, fields)
 
 
-def delete_memory_for_device(device_id: str, memory_id: int) -> bool:
+def _erase_tombstone_target(record: dict) -> None:
+    """Tombstone erase callback: idempotent main-DB erasure for a
+    committed deletion (memory or letter)."""
+    target_type = record.get("target_type")
+    target_id = record.get("target_id") or record.get("memory_id")
+    if target_id is None:
+        return
+    if target_type == "letter":
+        _erase_letter_and_reevaluate(int(target_id))
+    else:
+        with connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                _erase_memory_conn(conn, int(target_id))
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+
+
+def _isolate_tombstone_target(record: dict) -> None:
+    """Pending (uncommitted) deletion: quarantine the target —
+    disabled, never injected/recalled — without claiming success."""
+    if record.get("target_type") != "memory":
+        return
+    target_id = record.get("target_id") or record.get("memory_id")
+    if target_id is None:
+        return
     with connect() as conn:
-        cur = conn.execute(
-            "DELETE FROM memories WHERE id = ? AND device_id = ?",
-            (memory_id, device_id))
-        return cur.rowcount > 0
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            memory = conn.execute(
+                "SELECT * FROM memories WHERE id = ?",
+                (int(target_id),)).fetchone()
+            if memory is not None:
+                _set_memory_disabled_conn(
+                    conn, dict(memory), 1, actor="system",
+                    reason="deletion_pending")
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+
+
+def delete_memory_for_device(device_id: str, memory_id: int) -> bool:
+    """User deletion via the tombstone protocol (定稿 §2.5):
+    high-water dual confirmation -> local intent -> independent
+    tombstone + commit-manifest publish -> mirror -> erase.
+    Returns False only when the memory is not this device's.
+    Raises tombstones.DeletionNotCommitted when the independent
+    domain cannot confirm (memory isolated, NOT deleted, success
+    must not be reported)."""
+    memory = get_memory_for_device(device_id, memory_id)
+    if memory is None:
+        return False
+    from . import tombstones as _tombstones
+    _tombstones.delete_target(
+        target_type="memory", target_id=memory_id,
+        device_id=device_id, character_id=memory["character_id"],
+        erase=_erase_tombstone_target,
+        isolate=_isolate_tombstone_target)
+    return True
 
 
 def memory_disabled_all(device_id: str, character_id: str) -> bool:
@@ -2693,11 +3678,17 @@ def set_memory_disabled_all(device_id: str, character_id: str,
 
 def delete_memory(row_id: int) -> bool:
     """Used only by consolidation dedupe (exact duplicates). This is
-    dedupe of a duplicate memory row, NOT deletion of user data on
-    relationship end — letters/memories are never deleted there."""
+    dedupe of a duplicate memory row, NOT a user deletion: no
+    tombstone commitment is made (see _erase_memory_conn)."""
     with connect() as conn:
-        cur = conn.execute("DELETE FROM memories WHERE id = ?", (row_id,))
-        return cur.rowcount > 0
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            erased = _erase_memory_conn(conn, row_id)
+            conn.execute("COMMIT")
+            return erased
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
 
 
 def _memory_exists(device_id: str, character_id: str, kind: str, text: str) -> bool:
@@ -2707,6 +3698,331 @@ def _memory_exists(device_id: str, character_id: str, kind: str, text: str) -> b
             (device_id, character_id, kind, text),
         ).fetchone()
     return row is not None
+
+
+# ---- conflict arbitration + correction proposals (定稿 §2.3/§3.3) ----
+
+def find_slot_memories(device_id: str, character_id: str,
+                       entity: str, fact_key: str) -> list[dict]:
+    """Active current memories occupying one (entity, fact_key)
+    slot for this tenant."""
+    with connect() as conn:
+        rows = conn.execute(
+            _MEMORY_SELECT
+            + " WHERE m.device_id = ? AND m.character_id = ?"
+              " AND COALESCE(r.entity, 'user') = ?"
+              " AND COALESCE(r.fact_key, 'other') = ?"
+              " AND COALESCE(r.status, 'active') = 'active'"
+              " AND m.disabled = 0",
+            (device_id, character_id, entity, fact_key)).fetchall()
+    return _decrypt_rows([dict(r) for r in rows])
+
+
+def supersede_memory(memory_id: int, *, superseded_by: int | None,
+                     expected_current_revision_id=None,
+                     change_reason: str = "superseded") -> dict:
+    """Append a superseded-status revision to the old fact. The
+    old revision itself is never rewritten."""
+    return append_memory_revision(
+        memory_id,
+        {"status": "superseded", "superseded_by": superseded_by},
+        expected_current_revision_id=expected_current_revision_id,
+        change_reason=change_reason)
+
+
+def apply_correction_proposals(
+        device_id: str, character_id: str, proposals: list[dict],
+        *, trigger_letter_ids: list[int] | None = None,
+        expected_revisions: dict[int, int] | None = None,
+        source_run_id: str | None = None) -> dict:
+    """Correction-proposal transaction (定稿 §3.3): the model only
+    proposes; the backend verifies each target belongs to this
+    (device, character), then appends a correction revision
+    (confidence=high, evidence_type=correction) and moves the
+    pointer with CAS — all proposals in ONE transaction. A target
+    that is missing/foreign, or whose pointer moved since the
+    prompt was built (CAS), is logged correction_pending/disputed
+    and NOT superseded; the rest still commit. Every outcome lands
+    in correction_log."""
+    counts = {"applied": 0, "pending": 0}
+    now = _now_iso()
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for proposal in proposals:
+                target_id = proposal.get("target_memory_id")
+                memory = None
+                if isinstance(target_id, int) and target_id > 0:
+                    row = conn.execute(
+                        "SELECT * FROM memories WHERE id = ?"
+                        " AND device_id = ? AND character_id = ?",
+                        (target_id, device_id, character_id)).fetchone()
+                    memory = dict(row) if row else None
+                if memory is None or not str(
+                        proposal.get("text") or "").strip():
+                    conn.execute(
+                        "INSERT INTO correction_log (device_id,"
+                        " character_id, target_memory_id,"
+                        " trigger_letter_ids, correction_type, result,"
+                        " user_confirmed, created_at)"
+                        " VALUES (?, ?, ?, ?, ?, 'correction_pending',"
+                        " 0, ?)",
+                        (device_id, character_id,
+                         target_id if isinstance(target_id, int)
+                         and target_id > 0 else None,
+                         json.dumps(trigger_letter_ids or []),
+                         proposal.get("correction_type"), now))
+                    counts["pending"] += 1
+                    continue
+                current = _ensure_current_revision(conn, memory)
+                expected = (expected_revisions or {}).get(
+                    target_id, current["revision_id"])
+                merged = {f: current.get(f) for f in _REVISION_FIELDS}
+                merged["text"] = str(proposal["text"]).strip()
+                if proposal.get("kind"):
+                    merged["kind"] = proposal["kind"]
+                for key in ("entity", "fact_key", "valid_from",
+                            "valid_to", "valid_until", "event_time",
+                            "time_precision"):
+                    if proposal.get(key) is not None:
+                        merged[key] = proposal[key]
+                if proposal.get("subject_label"):
+                    merged["subject_id"] = _get_or_create_subject(
+                        conn, device_id, character_id,
+                        proposal["subject_label"])
+                merged["confidence"] = "high"
+                merged["status"] = "active"
+                merged["superseded_by"] = None
+                merged["update_reason"] = (
+                    proposal.get("correction_type") or "correction")
+                try:
+                    # Savepoint so a CAS failure disputes only this
+                    # proposal, not the whole transaction.
+                    conn.execute("SAVEPOINT correction_proposal")
+                    revision_id = _insert_revision(
+                        conn, memory_id=target_id,
+                        device_id=device_id,
+                        character_id=character_id, fields=merged,
+                        expected_current_revision_id=expected,
+                        change_reason="correction",
+                        source_run_id=source_run_id)
+                    conn.execute("RELEASE correction_proposal")
+                except MemoryCASConflict:
+                    conn.execute(
+                        "ROLLBACK TO correction_proposal")
+                    conn.execute("RELEASE correction_proposal")
+                    conn.execute(
+                        "INSERT INTO correction_log (device_id,"
+                        " character_id, target_memory_id,"
+                        " trigger_letter_ids, correction_type, result,"
+                        " user_confirmed, created_at)"
+                        " VALUES (?, ?, ?, ?, ?, 'disputed', 0, ?)",
+                        (device_id, character_id, target_id,
+                         json.dumps(trigger_letter_ids or []),
+                         proposal.get("correction_type"), now))
+                    counts["pending"] += 1
+                    continue
+                for letter_id in (trigger_letter_ids or []):
+                    _add_memory_source(
+                        conn, memory_id=target_id,
+                        revision_id=revision_id, device_id=device_id,
+                        character_id=character_id,
+                        letter_id=int(letter_id),
+                        evidence_type="correction")
+                conn.execute(
+                    "INSERT INTO correction_log (device_id,"
+                    " character_id, target_memory_id, new_revision_id,"
+                    " trigger_letter_ids, correction_type, result,"
+                    " user_confirmed, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, 'applied', 1, ?)",
+                    (device_id, character_id, target_id, revision_id,
+                     json.dumps(trigger_letter_ids or []),
+                     proposal.get("correction_type"), now))
+                conn.execute(
+                    "UPDATE memory_usage SET user_corrected = 1"
+                    " WHERE memory_id = ?", (target_id,))
+                counts["applied"] += 1
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+    return counts
+
+
+# ---- deleting a source letter: evidence re-evaluation (§2.1b) ----
+
+def _reevaluate_confidence(current: dict,
+                           remaining: list[dict]) -> tuple[str, str]:
+    """Deterministic re-evaluation from remaining independent
+    evidence (distinct source letters). Correction evidence keeps
+    high; >=2 distinct letters keep the current confidence; one
+    letter caps at medium; none left cannot be reliably
+    re-evaluated -> low + disputed (conservative, 定稿 §2.1b)."""
+    confidence = current.get("confidence") or "medium"
+    status = current.get("status") or "active"
+    if any(r["evidence_type"] == "correction" for r in remaining):
+        return "high", ("active" if status == "disputed" else status)
+    distinct = {r["source_letter_id"] for r in remaining}
+    if len(distinct) >= 2:
+        return confidence, status
+    if len(distinct) == 1:
+        if confidence == "high":
+            confidence = "medium"
+        return confidence, status
+    return "low", "disputed"
+
+
+def _erase_letter_and_reevaluate(letter_id: int) -> dict:
+    """Erase one letter and re-evaluate affected current memories
+    in ONE application-layer transaction (定稿 §2.1b, reviewer
+    assertion: never rely on ON DELETE CASCADE alone):
+
+    1. explicitly find affected current memories (memory_sources
+       evidence from this letter, plus lineage-derived memories
+       with no evidence rows);
+    2. delete the evidence rows for this letter;
+    3. re-evaluate each affected current memory from its remaining
+       evidence; a change appends an evidence_removed revision
+       (copying fact fields, carrying the remaining evidence
+       forward) and CAS-moves the pointer — same transaction;
+    4. cut lineage edges from the letter; a persona summary
+       derived from it is marked pending (not injected) until the
+       next consolidation republishes;
+    5. delete the letter row. Historical revisions are untouched.
+    Idempotent: a missing letter is a no-op."""
+    result = {"letter_deleted": False, "affected": 0,
+              "revised": 0, "unchanged": 0}
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            letter = conn.execute(
+                "SELECT * FROM letters WHERE id = ?",
+                (letter_id,)).fetchone()
+            if letter is None:
+                conn.execute("COMMIT")
+                return result
+            letter = dict(letter)
+            affected_ids = [int(r[0]) for r in conn.execute(
+                "SELECT DISTINCT memory_id FROM memory_sources"
+                " WHERE source_letter_id = ?", (letter_id,)).fetchall()]
+            for r in conn.execute(
+                    "SELECT derived_id FROM content_lineage"
+                    " WHERE source_id = ? AND source_type = 'letter'"
+                    " AND derived_type = 'memory'",
+                    (str(letter_id),)).fetchall():
+                try:
+                    mid = int(r[0])
+                except (TypeError, ValueError):
+                    continue
+                if mid not in affected_ids:
+                    affected_ids.append(mid)
+            summary_derived = conn.execute(
+                "SELECT derived_id FROM content_lineage"
+                " WHERE source_id = ? AND source_type = 'letter'"
+                " AND derived_type = 'persona_summary'",
+                (str(letter_id),)).fetchall()
+            # Evidence deletion first (explicit, same transaction).
+            conn.execute(
+                "DELETE FROM memory_sources"
+                " WHERE source_letter_id = ?", (letter_id,))
+            for memory_id in affected_ids:
+                memory = conn.execute(
+                    "SELECT * FROM memories WHERE id = ?",
+                    (memory_id,)).fetchone()
+                if memory is None:
+                    continue
+                memory = dict(memory)
+                if memory["device_id"] != letter["device_id"] \
+                        or memory["character_id"] \
+                        != letter["character_id"]:
+                    continue
+                result["affected"] += 1
+                current = _ensure_current_revision(conn, memory)
+                remaining = [dict(r) for r in conn.execute(
+                    "SELECT * FROM memory_sources"
+                    " WHERE revision_id = ?",
+                    (current["revision_id"],)).fetchall()]
+                new_confidence, new_status = _reevaluate_confidence(
+                    current, remaining)
+                if new_confidence == current["confidence"] \
+                        and new_status == current["status"]:
+                    result["unchanged"] += 1
+                    continue
+                merged = {f: current.get(f)
+                          for f in _REVISION_FIELDS}
+                merged["text"] = decrypt_or_keep(current["text"])
+                merged["confidence"] = new_confidence
+                merged["status"] = new_status
+                revision_id = _insert_revision(
+                    conn, memory_id=memory_id,
+                    device_id=memory["device_id"],
+                    character_id=memory["character_id"],
+                    fields=merged,
+                    expected_current_revision_id=current["revision_id"],
+                    change_reason="evidence_removed")
+                for evidence in remaining:
+                    _add_memory_source(
+                        conn, memory_id=memory_id,
+                        revision_id=revision_id,
+                        device_id=memory["device_id"],
+                        character_id=memory["character_id"],
+                        letter_id=evidence["source_letter_id"],
+                        evidence_type=evidence["evidence_type"])
+                result["revised"] += 1
+            now = _now_iso()
+            for (summary_id,) in summary_derived:
+                conn.execute(
+                    "INSERT INTO content_eligibility (source_id,"
+                    " source_type, risk_class, eligibility,"
+                    " reason_code, policy_version,"
+                    " eligibility_version, evaluated_at)"
+                    " VALUES (?, 'persona_summary', 'unknown',"
+                    " 'pending', 'source_deleted', 1, 1, ?)"
+                    " ON CONFLICT(source_id, source_type) DO UPDATE"
+                    " SET eligibility = 'pending',"
+                    " reason_code = 'source_deleted',"
+                    " eligibility_version ="
+                    "  content_eligibility.eligibility_version + 1,"
+                    " evaluated_at = excluded.evaluated_at",
+                    (summary_id, now))
+            conn.execute(
+                "DELETE FROM content_lineage WHERE source_id = ?"
+                " AND source_type = 'letter'", (str(letter_id),))
+            conn.execute(
+                "DELETE FROM content_eligibility WHERE source_id = ?"
+                " AND source_type = 'letter'", (str(letter_id),))
+            conn.execute(
+                "UPDATE enclosed_photos SET letter_id = NULL"
+                " WHERE letter_id = ?", (letter_id,))
+            conn.execute("DELETE FROM letters WHERE id = ?",
+                         (letter_id,))
+            result["letter_deleted"] = True
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+    return result
+
+
+def delete_letter_for_device(device_id: str, letter_id: int) -> bool:
+    """User deletes one of their letters: tombstone protocol
+    first (a restored backup must not resurrect it), then the
+    evidence re-evaluation transaction. False when the letter is
+    not this device's; DeletionNotCommitted when the independent
+    domain cannot confirm."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT character_id FROM letters WHERE id = ?"
+            " AND device_id = ?", (letter_id, device_id)).fetchone()
+    if row is None:
+        return False
+    from . import tombstones as _tombstones
+    _tombstones.delete_target(
+        target_type="letter", target_id=letter_id,
+        device_id=device_id, character_id=row[0],
+        erase=_erase_tombstone_target,
+        isolate=_isolate_tombstone_target)
+    return True
 
 
 # ---- persona (per device x character) ----
@@ -2975,8 +4291,16 @@ def record_consolidation_applied(
 
 
 def events_since(device_id: str, character_id: str, since: str | None) -> dict:
-    """Recent letters for consolidation (decrypted in memory only,
-    excerpted per language). Never returned by any API."""
+    """Recent letters for consolidation (decrypted in memory only).
+    Never returned by any API.
+
+    Batch 2 / §3.1 去截断: whole letters enter distillation — the
+    old 300-Hanzi / 600-English-character excerpt permanently lost
+    the turn that slow letters put in paragraph 3-4. A single user
+    letter is capped at 2000 chars by the API, so whole-letter
+    input is bounded; multi-letter backlogs are segmented per
+    letter in the consolidation prompt / job grouping
+    (evolution._structured_consolidation), never truncated."""
     since = since or "0000-00-00 00:00:00"
     with connect() as conn:
         letters = [
@@ -2987,11 +4311,6 @@ def events_since(device_id: str, character_id: str, since: str | None) -> dict:
             ).fetchall()
         ]
     letters = _decrypt_rows(letters)
-    for r in letters:
-        # Excerpt long enough to carry facts: English needs ~3x the
-        # characters of Chinese for the same content.
-        cap = 600 if detect_language(r["text"]) == LANG_EN else 300
-        r["text"] = (r["text"] or "")[:cap]
     return {"letters": letters}
 
 
@@ -3477,6 +4796,13 @@ def merge_device_data(source_device_id: str, target_device_id: str,
     counts = dict(ZERO_MERGE)
     counts["merged"] = True
     with connect() as conn:
+        # Batch 2 composite FKs key children by (id, device_id,
+        # character_id): reassigning the tenant of letters/memories
+        # and all child rows in one transaction needs FK checks
+        # deferred to commit (PRAGMA defer_foreign_keys is
+        # transaction-scoped and still checks everything at
+        # COMMIT; the schema itself stays immediate-FK per 定稿).
+        conn.execute("PRAGMA defer_foreign_keys=ON")
         # Letters: ids are globally unique, so a plain reassign is safe.
         cur = conn.execute(
             "UPDATE letters SET device_id = ? WHERE device_id = ?",
@@ -3548,12 +4874,71 @@ def merge_device_data(source_device_id: str, target_device_id: str,
                     (source_device_id, r["character_id"]),
                 )
 
-        # Memories: no per-device unique key, plain reassign.
+        # Memories + Batch 2 child rows: plain tenant reassign
+        # under deferred FK checks (above). Subject label hashes
+        # are keyed by device, so recompute them for the target.
         cur = conn.execute(
             "UPDATE memories SET device_id = ? WHERE device_id = ?",
             (target_device_id, source_device_id),
         )
         counts["memories_moved"] = cur.rowcount
+        for table in ("memory_revisions", "memory_sources",
+                      "memory_control_events", "memory_anchor",
+                      "memory_usage", "correction_log"):
+            conn.execute(
+                f"UPDATE {table} SET device_id = ? WHERE device_id = ?",
+                (target_device_id, source_device_id))
+        for subject in conn.execute(
+                "SELECT subject_id, character_id, subject_label"
+                " FROM memory_subjects WHERE device_id = ?",
+                (source_device_id,)).fetchall():
+            label = decrypt_or_keep(subject["subject_label"])
+            new_hash = hmac_digest(
+                f"{target_device_id}\x00"
+                f"{subject['character_id']}\x00{label}")
+            clash = conn.execute(
+                "SELECT subject_id FROM memory_subjects"
+                " WHERE device_id = ? AND character_id = ?"
+                " AND subject_label_hash = ? AND deleted_at IS NULL",
+                (target_device_id, subject["character_id"],
+                 new_hash)).fetchone()
+            if clash:
+                # Same label already registered under the target.
+                # Committed revisions are NEVER updated, so the
+                # merged subject registry row is kept as a second
+                # subject_id for the same label (hash salted with
+                # its own id to satisfy the unique index); future
+                # label lookups find the target's original subject.
+                conn.execute(
+                    "UPDATE memory_subjects SET device_id = ?,"
+                    " subject_label_hash = ? WHERE subject_id = ?",
+                    (target_device_id,
+                     hmac_digest(f"{target_device_id}\x00"
+                                 f"{subject['character_id']}\x00"
+                                 f"{label}\x00merged:"
+                                 f"{subject['subject_id']}"),
+                     subject["subject_id"]))
+            else:
+                conn.execute(
+                    "UPDATE memory_subjects SET device_id = ?,"
+                    " subject_label_hash = ? WHERE subject_id = ?",
+                    (target_device_id, new_hash,
+                     subject["subject_id"]))
+        # Memory stop-all switch + consolidation queue/ledger
+        # follow the account too.
+        conn.execute(
+            "INSERT OR IGNORE INTO memory_settings"
+            " (device_id, character_id, disabled_all, updated_at)"
+            " SELECT ?, character_id, disabled_all, updated_at"
+            " FROM memory_settings WHERE device_id = ?",
+            (target_device_id, source_device_id))
+        conn.execute(
+            "DELETE FROM memory_settings WHERE device_id = ?",
+            (source_device_id,))
+        for table in ("consolidation_pending", "consolidation_applied"):
+            conn.execute(
+                f"UPDATE {table} SET device_id = ? WHERE device_id = ?",
+                (target_device_id, source_device_id))
 
         # Persona: one row per (device, character). A target row that is
         # still a never-touched default (0 interactions, empty summary)

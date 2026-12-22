@@ -17,3 +17,15 @@ services:
       # (CRISIS_REGION=CN / BILLING_ENVIRONMENT=sandbox).
       CRISIS_REGION: "${CRISIS_REGION:-US}"
       BILLING_ENVIRONMENT: "${BILLING_ENVIRONMENT:-production}"
+      # Batch 2 deletion tombstones (docs/memory-batch2.md): set
+      # the object-store vars in .env for a real independent fault
+      # domain. Unset = local independent directory under
+      # /app/data (same volume: protects against DB rollback
+      # resurrecting deletions, NOT against whole-volume loss —
+      # deletion promises are worded to that limit).
+      PENPAL_TOMBSTONE_OBJECT_ENDPOINT: "${PENPAL_TOMBSTONE_OBJECT_ENDPOINT:-}"
+      PENPAL_TOMBSTONE_OBJECT_BUCKET: "${PENPAL_TOMBSTONE_OBJECT_BUCKET:-}"
+      PENPAL_TOMBSTONE_OBJECT_PREFIX: "${PENPAL_TOMBSTONE_OBJECT_PREFIX:-slowfriend-tombstones}"
+      PENPAL_TOMBSTONE_OBJECT_ACCESS_KEY: "${PENPAL_TOMBSTONE_OBJECT_ACCESS_KEY:-}"
+      PENPAL_TOMBSTONE_OBJECT_SECRET_KEY: "${PENPAL_TOMBSTONE_OBJECT_SECRET_KEY:-}"
+      PENPAL_TOMBSTONE_OBJECT_REGION: "${PENPAL_TOMBSTONE_OBJECT_REGION:-us-east-1}"

@@ -255,7 +255,8 @@ def process_due_replies(device_id: str, day: str | None = None) -> dict:
                 evolution.register_recall(
                     device_id, letter["character_id"],
                     [m["id"] for m in injected],
-                    cited_ids=cited_memory_ids(injected, text))
+                    cited_ids=cited_memory_ids(injected, text),
+                    letter_id=letter["id"])
             except Exception:
                 pass
         if reply is None:
