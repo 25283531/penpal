@@ -417,14 +417,19 @@ def test_privacy_endpoints():
     assert "AI 生成" in text
     assert "2000" in text
     assert "加密" in text
-    assert "服务端仍加密留存，仅依法留存，不会再向你展示" in text
-    assert "彻底删除" not in text
+    assert "从现行系统删除" in text and "delete-account" in text
+    assert "support@slowfriend.app" in text
     assert "未成年人" in text and "2 小时" in text
     assert body["updated_at"]
 
     r = client.get("/privacy")
     assert r.status_code == 200, r.text
     assert "text/html" in r.headers["content-type"]
-    assert "隐私说明" in r.text
-    assert "服务端仍加密留存，仅依法留存，不会再向你展示" in r.text
-    assert "彻底删除" not in r.text
+    # Full public policy (Play batch B): English primary, developer +
+    # contact, data types, LLM sharing, deletion that really deletes
+    assert "Slowfriend Privacy Policy" in r.text
+    assert "support@slowfriend.app" in r.text
+    assert "Date of birth" in r.text and "Device identifier" in r.text
+    assert "SiliconFlow" in r.text
+    assert "/delete-account" in r.text
+    assert "deleted from our" in r.text

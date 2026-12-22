@@ -59,8 +59,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 
-from . import (admin, billing, crisis, database, email_auth,
-               evolution, scheduler, tombstones)
+from . import (account_deletion, admin, billing, crisis, database,
+               email_auth, evolution, public_pages, scheduler, tombstones)
 from .auth import (
     get_current_device, get_optional_device, issue_token, verify_token,
 )
@@ -343,7 +343,24 @@ class ForgotPasswordIn(BaseModel):
 class ResetPasswordIn(BaseModel):
     email: str
     code: str
-    new_password: str = Field(..., min_length=1, max_length=128)
+    new_password: str
+
+
+class DeleteAccountIn(BaseModel):
+    """In-app deletion: bearer token + password re-auth + typed
+    confirmation. The app sends confirm="DELETE" after its own
+    warning dialog; the server checks it independently."""
+    password: str
+    confirm: str
+
+
+class WebDeleteAccountIn(BaseModel):
+    """Web deletion (/delete-account page): email + password OR an
+    emailed deletion code, plus typed confirmation."""
+    email: str
+    password: str | None = None
+    code: str | None = None
+    confirm: str = Field(..., min_length=1, max_length=128)
 
 
 # ---------- helpers ----------
@@ -972,7 +989,8 @@ def _request_code(email_raw: str, purpose: str, ip: str,
     """Shared send-code / forgot-password flow. Responses are generic
     and never reveal whether an email is registered."""
     email = email_auth.normalize_email(email_raw)
-    if not email_auth.valid_email(email) or purpose not in ("verify", "reset"):
+    if not email_auth.valid_email(email) or purpose not in (
+            "verify", "reset", "delete"):
         database.record_send_failure(email, ip)
         raise ApiError(400, "invalid_request", "请求无效")
     if captcha_gate and _captcha_required(email, ip):
@@ -1096,7 +1114,12 @@ def auth_reset_password(body: ResetPasswordIn):
     return {"ok": True}
 
 
-# ---------- privacy ----------
+# ---------- privacy + account deletion (Play batch B) ----------
+#
+# Public pages are served by the backend itself (app/public_pages.py),
+# reachable at api.slowfriend.app/privacy and /delete-account through
+# the existing tunnel — no DNS change. Deletion really hard-deletes
+# (app/account_deletion.py); the privacy wording matches that.
 
 @app.get("/api/v1/privacy")
 def privacy_json():
@@ -1105,21 +1128,96 @@ def privacy_json():
 
 @app.get("/privacy", include_in_schema=False)
 def privacy_page():
-    paras = "".join(
-        f"<p>{line}</p>" for line in email_auth.PRIVACY_TEXT.split("\n") if line.strip()
-    )
-    html = (
-        "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
-        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-        "<title>笔友 · 隐私说明</title>"
-        "<style>body{font-family:-apple-system,\"PingFang SC\",\"Microsoft YaHei\",sans-serif;"
-        "max-width:640px;margin:40px auto;padding:0 20px;line-height:1.8;color:#333;"
-        "background:#F2F0EB}h1{font-size:20px;color:#2F5D50}</style></head>"
-        f"<body><h1>笔友 · 隐私说明</h1>{paras}"
-        f"<p style=\"color:#999;font-size:13px\">更新于 {email_auth.PRIVACY_UPDATED_AT}</p>"
-        "</body></html>"
-    )
-    return HTMLResponse(content=html)
+    return HTMLResponse(content=public_pages.privacy_page_html())
+
+
+@app.get("/delete-account", include_in_schema=False)
+def delete_account_page():
+    return HTMLResponse(content=public_pages.delete_account_page_html())
+
+
+def _require_delete_confirmation(confirm: str) -> None:
+    if (confirm or "").strip() != "DELETE":
+        raise ApiError(
+            400, "deletion_not_confirmed",
+            "type DELETE to confirm account deletion",
+        )
+
+
+def _delete_account_or_404(device_id: str, email: str) -> dict:
+    try:
+        counts = account_deletion.delete_account(device_id, email)
+    except LookupError:
+        raise ApiError(404, "account_not_found", "account not found")
+    # Counts only — never the email or device id — so the log proves
+    # a deletion happened without retaining who it was.
+    logger.info("account deleted: %s", counts)
+    return {"ok": True, "deleted": True}
+
+
+@app.post("/api/v1/auth/delete-account")
+def auth_delete_account(body: DeleteAccountIn,
+                        device_id: str = Depends(get_current_device)):
+    """In-app account deletion (Play requirement): authenticated,
+    password re-auth, typed confirmation, then hard delete. The
+    bearer token dies with the device row."""
+    _require_delete_confirmation(body.confirm)
+    user = database.get_user_by_device(device_id)
+    if not user:
+        raise ApiError(
+            400, "account_email_not_bound",
+            "该账号未绑定邮箱，请先注册邮箱账号")
+    if not email_auth.verify_password(body.password, user["password_hash"]):
+        raise ApiError(401, "current_password_wrong", "当前密码错误")
+    return _delete_account_or_404(device_id, user["email"])
+
+
+@app.post("/api/v1/account-deletion/request-code")
+def web_delete_request_code(body: ForgotPasswordIn, request: Request):
+    """Email a deletion code for the web flow. Generic response and
+    the same rate limits as forgot-password (which likewise carries
+    no captcha — the page has none to offer); a code is only
+    actually sent when the account exists."""
+    return _request_code(body.email, "delete", _client_ip(request),
+                         None, None, captcha_gate=False)
+
+
+@app.post("/api/v1/account-deletion")
+def web_delete_account(body: WebDeleteAccountIn, request: Request):
+    """Web account deletion (Play requirement: usable after
+    uninstalling). Identity is proven by the account password or
+    by an emailed deletion code (purpose="delete" only — a
+    verify/reset code cannot delete). Password attempts share the
+    email-login lockout. Failures are generic and delete nothing."""
+    _require_delete_confirmation(body.confirm)
+    email = email_auth.normalize_email(body.email)
+    ip = _client_ip(request)
+    if not email_auth.valid_email(email) or not (body.password or body.code):
+        raise ApiError(400, "invalid_request", "请求无效")
+    user = database.get_user_by_email(email)
+    if body.code:
+        ok, _reason = email_auth.check_code(email, body.code,
+                                            purpose="delete")
+        if not ok or user is None:
+            raise ApiError(
+                401, "verification_code_invalid", "验证码错误或已过期")
+        email_auth.consume_code(email, purpose="delete")
+    else:
+        retry_after = database.login_lock_retry_after(
+            "email", ip, email, EMAIL_LOCK_MAX_FAILURES,
+            EMAIL_LOCK_SECONDS,
+        )
+        if retry_after:
+            raise ApiError(
+                429, "rate_limited", "尝试次数过多，请稍后再试",
+                headers={"Retry-After": str(retry_after)},
+            )
+        if user is None or not email_auth.verify_password(
+                body.password or "", user["password_hash"]):
+            database.record_login_failure("email", ip, email)
+            raise ApiError(401, "invalid_credentials", "邮箱或密码错误")
+        database.clear_login_failures("email", ip, email)
+    return _delete_account_or_404(user["device_id"], email)
 
 
 # ---------- characters ----------
@@ -1490,7 +1588,7 @@ def end_relationship(character_id: str, device_id: str = Depends(get_current_dev
     return {
         **rel,
         "note": "30 天内可以再次联系到原来的人物；超过 30 天后 App 里不再显示这段关系，"
-                "服务端仍加密留存（依法留存），用户侧不可恢复。",
+                "服务端加密留存至删除账号，用户侧不可恢复。",
     }
 
 

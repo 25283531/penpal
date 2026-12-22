@@ -42,18 +42,20 @@ CAPTCHA_CHARS = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # no 0/O/1/I/L
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
-PRIVACY_UPDATED_AT = "2026-12-20"
+PRIVACY_UPDATED_AT = "2026-12-22"
+# Short in-app summary of the full public policy at /privacy
+# (app/public_pages.py). The two must agree — especially on deletion:
+# deleting the account really deletes letters/memories from the
+# active systems (app/account_deletion.py), it is not retained.
 PRIVACY_TEXT = (
-    "笔友隐私说明（2026-12-20更新）\n"
-    "笔友里的人物都是 AI 生成的虚拟人物，不是真人；你们的关系是知己，不是恋人或伴侣。\n"
-    "信件只支持文字，最长 2000 字；收集信件内容是为提供慢信服务（回信、存信）。信件在服务端加密保存；公检法机关依法检查或调取时，我们按法律要求提供记录。\n"
-    "管理员日常看不到任何信件内容，只能看到汇总数字。查看信件内容必须用数据目录里的解密密钥文件解密，且每次都被强制记进审计日志（时间、操作人、信件编号、原因），无法跳过；审计日志本身不记录信件内容。\n"
-    "收集的信息：邮箱、信件内容、设备编号；邮箱仅用于验证身份、发验证码、找回密码。\n"
-    "收集您的出生日期仅为核对是否年满 18 周岁；我们无法实名认证和年龄审核，请确保年龄真实，未成年人以虚假年龄使用的，由其自身承担法律责任。出生日期加密保存，不会在任何界面原样展示。\n"
-    "未成年人不能建立虚拟亲密关系；连续使用 2 小时会有休息提醒。\n"
-    "危机处理：来信含明确自杀/自伤表达时，我们会加快回信并提供心理援助热线（12356），鼓励联系真人帮助；只统计次数，不额外记录内容。人物不能替代专业帮助，立即危险请拨 110/120。\n"
-    "结束关系后 30 天内可重连；超 30 天 App 不再显示，服务端仍加密留存，仅依法留存，不会再向你展示。\n"
-    "退出或注销账号请在 App 内操作或联系管理员；注销后账号不可再用，服务端仍加密留存，仅依法留存。"
+    "Slowfriend（笔友）隐私说明（2026-12-22，开发者Slowfriend，support@slowfriend.app，完整版api.slowfriend.app/privacy）\n"
+    "人物均为 AI 生成虚拟人物，不是真人；关系是知己，不是恋人。信件仅文字、最长 2000 字，为慢信服务收集邮箱、信件、设备编号及提炼的记忆。\n"
+    "出生日期仅核对是否年满 18 周岁，加密保存、不原样展示；无法实名认证，请确保年龄真实，虚假年龄责任自负。未成年人不得使用；连续使用 2 小时提醒休息。\n"
+    "信件与记忆传输加密、服务端加密保存。管理员日常看不到内容，只能看到汇总数字；解密查看须用解密密钥并强制记审计日志（不记内容），无法跳过。公检法依法调取时按法律提供。\n"
+    "生成回信时信件、相关记忆与昵称会发送给第三方大模型服务商（硅基流动等已配置服务商之一）；邮箱用于验证、验证码、找回密码。不出售数据、不投放广告。\n"
+    "危机来信（含明确自杀/自伤表达）加快回信并提供热线12356，只统计次数；不能替代专业帮助，立即危险拨110/120。\n"
+    "结束关系30天内可重连；超期不再显示，数据加密留存至注销。\n"
+    "删除账号：App内「我的」删除，或api.slowfriend.app/delete-account。删除后账号、信件与记忆从现行系统删除、不可恢复，备份30天内覆盖；订阅另在Google Play取消。"
 )
 
 
@@ -120,11 +122,14 @@ def code_expired(code_row: dict) -> bool:
     return _now() >= expires
 
 
-def check_code(email: str, code: str) -> tuple[bool, str]:
+def check_code(email: str, code: str,
+               purpose: str | None = None) -> tuple[bool, str]:
     """Validate a code. Returns (ok, reason): reason is one of
     'ok', 'missing', 'expired', 'too_many_attempts', 'wrong'.
-    A wrong code increments the attempt counter."""
-    row = database.get_latest_unused_code(email)
+    A wrong code increments the attempt counter. `purpose` restricts
+    to codes issued for that purpose (account deletion requires
+    purpose="delete"; verify/reset keep the shared channel)."""
+    row = database.get_latest_unused_code(email, purpose=purpose)
     if row is None:
         return False, "missing"
     if code_expired(row):
@@ -137,8 +142,8 @@ def check_code(email: str, code: str) -> tuple[bool, str]:
     return True, "ok"
 
 
-def consume_code(email: str) -> None:
-    row = database.get_latest_unused_code(email)
+def consume_code(email: str, purpose: str | None = None) -> None:
+    row = database.get_latest_unused_code(email, purpose=purpose)
     if row:
         database.mark_code_used(row["id"])
 
@@ -327,6 +332,22 @@ def send_email(to_email: str, subject: str, body: str) -> None:
 
 
 def send_verification_email(email: str, code: str, purpose: str) -> None:
+    if purpose == "delete":
+        subject = "Slowfriend: account deletion code / 删除账号验证码"
+        body = (
+            f"Hello,\n\n"
+            f"Your Slowfriend account deletion code is: {code}\n"
+            f"It is valid for 15 minutes. Entering it on the deletion "
+            f"page permanently deletes your account, letters and "
+            f"memories. If you did not request this, ignore this "
+            f"email — nothing will be deleted.\n\n"
+            f"你正在删除 Slowfriend 账号，验证码是：{code}，15 分钟内有效。"
+            f"在删除页输入后账号、信件与记忆将被永久删除；"
+            f"如非本人操作请忽略本邮件，不会删除任何数据。\n\n"
+            f"—— Slowfriend"
+        )
+        send_email(email, subject, body)
+        return
     action = "重置密码" if purpose == "reset" else "验证邮箱"
     subject = "笔友：你的验证码"
     body = (

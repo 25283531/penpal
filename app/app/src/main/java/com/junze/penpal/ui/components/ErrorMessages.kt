@@ -171,7 +171,7 @@ private fun keyForCode(code: String): ErrorKey? = when (code) {
     "invalid_email" -> ErrorKey.INVALID_EMAIL
     "password_too_short" -> ErrorKey.PASSWORD_TOO_SHORT
     "invalid_credentials" -> ErrorKey.INVALID_CREDENTIALS
-    "invalid_request" -> ErrorKey.INVALID_REQUEST
+    "invalid_request", "deletion_not_confirmed" -> ErrorKey.INVALID_REQUEST
     "verification_code_invalid", "verification_code_wrong" -> ErrorKey.CODE_INVALID
     "verification_code_expired" -> ErrorKey.CODE_EXPIRED
     "verification_code_too_many_attempts" -> ErrorKey.CODE_TOO_MANY_ATTEMPTS
@@ -192,6 +192,7 @@ private fun keyForCode(code: String): ErrorKey? = when (code) {
     "content_filter_failed" -> ErrorKey.CONTENT_FILTER_FAILED
     "character_not_found", "letter_not_found", "photo_not_found",
     "relationship_not_found", "message_not_found", "activity_not_found",
+    "account_not_found",
     "not_found" -> ErrorKey.NOT_FOUND
     "relationship_expired", "gone" -> ErrorKey.RELATIONSHIP_GONE
     "not_ai_reply" -> ErrorKey.NOT_AI_REPLY

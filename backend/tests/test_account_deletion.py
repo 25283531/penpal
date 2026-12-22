@@ -1,0 +1,334 @@
+"""Play batch B tests — public privacy/delete pages + real deletion.
+
+Deletion must hard-delete the account and every row keyed by its
+device_id/email (letters, memories, persona, eligibility/lineage,
+subscriptions, codes, logs) in one transaction, leave other users
+untouched, and keep only the disclosed non-content records
+(admin_audit_log, aggregates).
+"""
+import os
+import re
+import tempfile
+
+os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="penpal-delete-test-")
+os.environ["JWT_SECRET"] = "test-secret"
+for k in ("DASHSCOPE_API_KEY", "HUNYUAN_API_KEY", "SILICONFLOW_API_KEY",
+          "ZHIPU_API_KEY", "GENERIC_LLM_API_KEY"):
+    os.environ.pop(k, None)
+
+import pytest  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+from app import account_deletion, database, eligibility, email_auth  # noqa: E402
+from app.main import app  # noqa: E402
+
+database.init_db()
+client = TestClient(app)
+CHAR = database.list_characters()[0]["id"]
+CODE_RE = re.compile(r"(\d{6})")
+
+
+def _register(email: str, password: str = "password123"):
+    token, code, _png = email_auth.create_captcha()
+    r = client.post("/api/v1/auth/register", json={
+        "email": email, "password": password,
+        "birth_date": "1996-06-15", "display_name": "阿辉",
+        "captcha_token": token, "captcha_text": code,
+    })
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _auth(token: str) -> dict:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _seed_account_data(device_id: str, email: str) -> dict:
+    """One row in (almost) every user-keyed table."""
+    database.start_relationship(device_id, CHAR, 3)
+    letter = database.create_user_letter(
+        device_id, CHAR, "这是一封要被删除的信", "2026-12-23T00:00:00+00:00", True)
+    reply = database.create_reply_letter(device_id, CHAR, "回信也要删")
+    memory = database.create_memory(device_id, CHAR, "note", "阳台种薄荷")
+    database.get_persona(device_id, CHAR)
+    database.update_persona(device_id, CHAR, {"summary": "喜欢薄荷的人"})
+    eligibility.evaluate_letter(letter)
+    eligibility.add_lineage_edge(memory["id"], "memory", letter["id"], "letter")
+    database.award_point(device_id, "write", ref_id=str(letter["id"]))
+    database.grant_unlock(device_id, CHAR, "points")
+    now = "2026-12-22T00:00:00+00:00"
+    with database.connect() as conn:
+        conn.execute(
+            "INSERT INTO enclosed_photos (device_id, character_id, photo_id,"
+            " letter_id, created_at) VALUES (?, ?, 'life1', ?, ?)",
+            (device_id, CHAR, reply["id"], now))
+        conn.execute(
+            "INSERT INTO memory_settings (device_id, character_id,"
+            " disabled_all, updated_at) VALUES (?, ?, 0, ?)",
+            (device_id, CHAR, now))
+        conn.execute(
+            "INSERT INTO consolidation_runs (device_id, character_id,"
+            " last_run_at) VALUES (?, ?, ?)", (device_id, CHAR, now))
+        conn.execute(
+            "INSERT INTO consolidation_pending (job_id, idempotency_key,"
+            " device_id, character_id, source_letter_ids, extractor_version,"
+            " prompt_version, schema_version, result_hash, error_reason,"
+            " created_at, updated_at) VALUES ('j1', ?, ?, ?, ?, 'e', 'p',"
+            " 's', 'h', 'bad', ?, ?)",
+            (f"pending-{device_id}", device_id, CHAR,
+             f"[{letter['id']}]", now, now))
+        conn.execute(
+            "INSERT INTO consolidation_applied (idempotency_key, job_id,"
+            " device_id, character_id, source_letter_ids,"
+            " extractor_version, prompt_version, schema_version,"
+            " result_hash, memories_added, created_at)"
+            " VALUES (?, 'j2', ?, ?, ?, 'e', 'p', 's', 'h', 1, ?)",
+            (f"applied-{device_id}", device_id, CHAR,
+             f"[{letter['id']}]", now))
+        conn.execute(
+            "INSERT INTO subscriptions (device_id, platform, product_id,"
+            " tier, purchase_token_hash, status, created_at, updated_at)"
+            " VALUES (?, 'google', 'member_monthly', 'member', ?,"
+            " 'active', ?, ?)", (device_id, f"hash-{device_id}", now, now))
+        conn.execute(
+            "INSERT INTO referrals (inviter_device_id, referred_device_id,"
+            " successful, created_at) VALUES (?, ?, 1, ?)",
+            (device_id, f"referred-{device_id}", now))
+        conn.execute(
+            "INSERT INTO device_merges (source_device_id, target_device_id,"
+            " created_at) VALUES ('anon-old', ?, ?)", (device_id, now))
+        conn.execute(
+            "INSERT INTO admin_audit_log (created_at, operator, action,"
+            " letter_id, reason, result) VALUES (?, 'admin', 'view', ?,"
+            " '执法检查', 'ok')", (now, letter["id"]))
+    database.create_verification_code(email, "verify", "0" * 64,
+                                      "2999-01-01T00:00:00+00:00")
+    return {"letter_id": letter["id"], "reply_id": reply["id"],
+            "memory_id": memory["id"]}
+
+
+def _rows(table: str, where: str, params: tuple) -> int:
+    with database.connect() as conn:
+        return conn.execute(
+            f"SELECT COUNT(*) FROM {table} WHERE {where}", params
+        ).fetchone()[0]
+
+
+def _assert_account_gone(device_id: str, email: str, seeded: dict):
+    assert database.get_user_by_email(email) is None
+    assert database.get_device(device_id) is None
+    for table in account_deletion._DEVICE_TABLES:
+        assert _rows(table, "device_id = ?", (device_id,)) == 0, table
+    for table in account_deletion._EMAIL_TABLES:
+        assert _rows(table, "email = ?", (email,)) == 0, table
+    assert _rows("login_attempts", "account = ?", (email,)) == 0
+    assert _rows("referrals",
+                 "inviter_device_id = ? OR referred_device_id = ?",
+                 (device_id, device_id)) == 0
+    assert _rows("device_merges",
+                 "source_device_id = ? OR target_device_id = ?",
+                 (device_id, device_id)) == 0
+    assert _rows("content_eligibility",
+                 "source_id = ? AND source_type = 'letter'",
+                 (str(seeded["letter_id"]),)) == 0
+    assert _rows("content_lineage",
+                 "source_id = ? OR derived_id = ?",
+                 (str(seeded["letter_id"]), str(seeded["memory_id"]))) == 0
+    assert _rows("consolidation_applied", "idempotency_key = ?",
+                 (f"applied-{device_id}",)) == 0
+    # Disclosed retention: audit log keeps letter id + reason only.
+    assert _rows("admin_audit_log", "letter_id = ?",
+                 (seeded["letter_id"],)) == 1
+
+
+# ---------- public pages ----------
+
+def test_privacy_page_is_full_public_policy():
+    r = client.get("/privacy")
+    assert r.status_code == 200
+    assert "text/html" in r.headers["content-type"]
+    for needle in ("Slowfriend Privacy Policy", "Developer: Slowfriend",
+                   "support@slowfriend.app", "Date of birth",
+                   "Device identifier", "SiliconFlow", "Resend",
+                   "/delete-account", "deleted from our",
+                   "does <strong>not</strong>"):
+        assert needle in r.text, needle
+
+
+def test_delete_account_page_names_app_and_developer():
+    r = client.get("/delete-account")
+    assert r.status_code == 200
+    for needle in ("Delete your Slowfriend account", "Developer: Slowfriend",
+                   "support@slowfriend.app", "DELETE",
+                   "/api/v1/account-deletion"):
+        assert needle in r.text, needle
+
+
+# ---------- in-app deletion ----------
+
+def test_in_app_delete_requires_confirm_and_password():
+    reg = _register("inapp-guard@example.com")
+    seeded = _seed_account_data(reg["device_id"], "inapp-guard@example.com")
+    r = client.post("/api/v1/auth/delete-account",
+                    json={"password": "password123", "confirm": "yes"},
+                    headers=_auth(reg["token"]))
+    assert r.status_code == 400
+    r = client.post("/api/v1/auth/delete-account",
+                    json={"password": "wrong-password", "confirm": "DELETE"},
+                    headers=_auth(reg["token"]))
+    assert r.status_code == 401
+    assert r.json()["code"] == "current_password_wrong"
+    # Nothing deleted, still signed in.
+    assert database.get_user_by_email("inapp-guard@example.com") is not None
+    assert _rows("letters", "device_id = ?", (reg["device_id"],)) == 2
+    assert seeded["letter_id"]
+
+
+def test_in_app_delete_hard_deletes_everything():
+    other = _register("bystander@example.com")
+    other_seeded = _seed_account_data(other["device_id"],
+                                      "bystander@example.com")
+    reg = _register("inapp-delete@example.com")
+    seeded = _seed_account_data(reg["device_id"], "inapp-delete@example.com")
+    r = client.post("/api/v1/auth/delete-account",
+                    json={"password": "password123", "confirm": "DELETE"},
+                    headers=_auth(reg["token"]))
+    assert r.status_code == 200, r.text
+    assert r.json() == {"ok": True, "deleted": True}
+    _assert_account_gone(reg["device_id"], "inapp-delete@example.com", seeded)
+    # Token is dead, login is dead.
+    r = client.get("/api/v1/auth/me", headers=_auth(reg["token"]))
+    assert r.status_code == 401
+    r = client.post("/api/v1/auth/login-email", json={
+        "email": "inapp-delete@example.com", "password": "password123"})
+    assert r.status_code == 401
+    # Bystander untouched.
+    assert database.get_user_by_email("bystander@example.com") is not None
+    assert _rows("letters", "device_id = ?", (other["device_id"],)) == 2
+    assert other_seeded["letter_id"]
+
+
+def test_in_app_delete_anonymous_device_rejected():
+    r = client.post("/api/v1/auth/device", json={"device_id": "anon-del-1"})
+    assert r.status_code == 200, r.text
+    token = r.json()["token"]
+    r = client.post("/api/v1/auth/delete-account",
+                    json={"password": "whatever123", "confirm": "DELETE"},
+                    headers=_auth(token))
+    assert r.status_code == 400
+    assert r.json()["code"] == "account_email_not_bound"
+
+
+# ---------- web deletion ----------
+
+def test_web_delete_with_password():
+    reg = _register("web-pw@example.com")
+    seeded = _seed_account_data(reg["device_id"], "web-pw@example.com")
+    r = client.post("/api/v1/account-deletion", json={
+        "email": "web-pw@example.com", "password": "wrong-password",
+        "confirm": "DELETE"})
+    assert r.status_code == 401
+    assert database.get_user_by_email("web-pw@example.com") is not None
+    r = client.post("/api/v1/account-deletion", json={
+        "email": "web-pw@example.com", "password": "password123",
+        "confirm": "DELETE"})
+    assert r.status_code == 200, r.text
+    _assert_account_gone(reg["device_id"], "web-pw@example.com", seeded)
+    # Second attempt: generic failure, no oracle.
+    r = client.post("/api/v1/account-deletion", json={
+        "email": "web-pw@example.com", "password": "password123",
+        "confirm": "DELETE"})
+    assert r.status_code == 401
+
+
+@pytest.fixture
+def fake_smtp(monkeypatch):
+    sent = []
+    monkeypatch.setattr(email_auth, "send_email",
+                        lambda to, subject, body: sent.append(
+                            {"to": to, "subject": subject, "body": body}))
+    monkeypatch.setattr(email_auth, "smtp_configured", lambda: True)
+    return sent
+
+
+def test_web_delete_with_emailed_code(fake_smtp):
+    reg = _register("web-code@example.com")
+    seeded = _seed_account_data(reg["device_id"], "web-code@example.com")
+    # Generic response for unknown email too, and no mail sent.
+    r = client.post("/api/v1/account-deletion/request-code",
+                    json={"email": "ghost-del@example.com"})
+    assert r.status_code == 200
+    assert fake_smtp == []
+    r = client.post("/api/v1/account-deletion/request-code",
+                    json={"email": "web-code@example.com"})
+    assert r.status_code == 200, r.text
+    assert len(fake_smtp) == 1
+    assert "deletion" in fake_smtp[0]["subject"]
+    code = CODE_RE.search(fake_smtp[0]["body"]).group(1)
+    # Wrong code deletes nothing.
+    r = client.post("/api/v1/account-deletion", json={
+        "email": "web-code@example.com", "code": "000000",
+        "confirm": "DELETE"})
+    if code != "000000":
+        assert r.status_code == 401
+        assert database.get_user_by_email("web-code@example.com") is not None
+    r = client.post("/api/v1/account-deletion", json={
+        "email": "web-code@example.com", "code": code, "confirm": "DELETE"})
+    assert r.status_code == 200, r.text
+    _assert_account_gone(reg["device_id"], "web-code@example.com", seeded)
+
+
+def test_reset_code_cannot_delete_account(fake_smtp):
+    reg = _register("web-reset-code@example.com")
+    _seed_account_data(reg["device_id"], "web-reset-code@example.com")
+    r = client.post("/api/v1/auth/forgot-password",
+                    json={"email": "web-reset-code@example.com"})
+    assert r.status_code == 200, r.text
+    code = CODE_RE.search(fake_smtp[-1]["body"]).group(1)
+    r = client.post("/api/v1/account-deletion", json={
+        "email": "web-reset-code@example.com", "code": code,
+        "confirm": "DELETE"})
+    assert r.status_code == 401
+    assert database.get_user_by_email("web-reset-code@example.com") is not None
+
+
+def test_web_delete_requires_confirmation():
+    _register("web-noconfirm@example.com")
+    r = client.post("/api/v1/account-deletion", json={
+        "email": "web-noconfirm@example.com", "password": "password123",
+        "confirm": "delete"})
+    assert r.status_code == 400
+    assert database.get_user_by_email("web-noconfirm@example.com") is not None
+
+
+# ---------- transaction safety ----------
+
+def test_deletion_rolls_back_on_failure():
+    reg = _register("rollback@example.com")
+    seeded = _seed_account_data(reg["device_id"], "rollback@example.com")
+    with database.connect() as conn:
+        conn.execute(
+            "CREATE TRIGGER fail_user_delete BEFORE DELETE ON users"
+            " BEGIN SELECT RAISE(ABORT, 'boom'); END")
+    try:
+        with pytest.raises(Exception):
+            account_deletion.delete_account(
+                reg["device_id"], "rollback@example.com")
+    finally:
+        with database.connect() as conn:
+            conn.execute("DROP TRIGGER fail_user_delete")
+    # All-or-nothing: account and content fully intact.
+    assert database.get_user_by_email("rollback@example.com") is not None
+    assert _rows("letters", "device_id = ?", (reg["device_id"],)) == 2
+    assert _rows("memories", "device_id = ?", (reg["device_id"],)) == 1
+    assert seeded["letter_id"]
+    # And a retry after the failure succeeds.
+    counts = account_deletion.delete_account(
+        reg["device_id"], "rollback@example.com")
+    assert counts["users"] == 1 and counts["letters"] == 2
+    _assert_account_gone(reg["device_id"], "rollback@example.com", seeded)
+
+
+def test_delete_unknown_account_raises_lookup():
+    with pytest.raises(LookupError):
+        account_deletion.delete_account("email-nope", "nope@example.com")
