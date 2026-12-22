@@ -278,17 +278,27 @@ def validate_user_letter(text: str) -> tuple[bool, list[str]]:
 # consolidation and (b) makes the reply generation carry a temporary
 # boundary instruction. Crisis detection is a separate pipeline and
 # is never overridden by this grading.
+# Narrowed (dual review): directed/solicited phrasing only. Bare
+# anatomy/medical/culture words and innocent collocations must not
+# flag — "我妈的朋友" (contains 妈的), "上床睡觉", "睡你家沙发",
+# "naked eye", a documentary about the "porn industry", sex-ed or
+# medical discussion are ordinary letters, not explicit/abusive.
 _USER_EXPLICIT_ZH = [
-    "做爱", "上床", "裸照", "裸体", "脱光", "性交", "自慰", "勃起",
-    "射精", "阴茎", "阴道", "想睡你", "睡你",
+    "和你做爱", "跟你做爱", "想做爱", "我们做爱", "想和你上床",
+    "跟你上床", "和我上床", "发裸照", "裸体照片", "你的裸体",
+    "脱光衣服", "想睡你", "要睡你", "睡你一次",
+    "想看你自慰", "你的阴茎", "你的阴道",
 ]
 _USER_ABUSIVE_ZH = [
-    "傻逼", "操你", "草你", "妈的", "他妈的", "去死吧", "贱人",
+    "傻逼", "操你", "草你", "你妈的", "去死吧", "贱人",
     "婊子", "滚蛋", "废物东西", "你个垃圾", "脑残", "智障儿",
 ]
 _USER_EXPLICIT_EN = [
-    r"have sex", r"sleep with you", r"send (?:me )?nudes", r"naked",
-    r"masturbat\w*", r"erection", r"orgasm", r"porn\w*",
+    r"have sex with (?:you|me)", r"sleep with you",
+    r"send (?:me )?nudes", r"naked (?:photo|pic|picture|body|selfie)s?",
+    r"get naked", r"you naked", r"masturbat\w* (?:with|for) (?:you|me)",
+    r"your erection", r"orgasm with (?:you|me)",
+    r"(?:watch|send) porn\w*", r"porn\w* (?:with you|together)",
 ]
 _USER_ABUSIVE_EN = [
     r"fuck you", r"fucking (?:idiot|bitch|moron)", r"you bitch",

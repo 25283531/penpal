@@ -24,6 +24,7 @@ from .content_filter import (
 from .context import build_reply_context_with_memories, cited_memory_ids
 from .lang import EN, detect_language
 from .llm import LLMError, LLMNotConfigured, generate_reply_text
+from . import semantic_review
 from .semantic_review import ReviewRejected, ReviewUnavailable
 
 logger = logging.getLogger(__name__)
@@ -223,6 +224,25 @@ def process_due_replies(device_id: str, day: str | None = None) -> dict:
                 "status": "replied", "code": "crisis_referral",
             })
             continue
+        # ReviewRejected backoff: regeneration is expensive and a
+        # repeatedly-rejected letter must not burn 2 generations +
+        # 2 reviews every pass. Crisis above already bypassed this
+        # gate (static template always sends). `today` is the
+        # pass clock (injectable in tests).
+        attempt_state = database.review_attempt_state(letter["id"])
+        next_retry_at = (attempt_state or {}).get("next_retry_at")
+        if next_retry_at:
+            bound = (today + "T23:59:59+00:00"
+                     if len(today) == 10 else today)
+            if next_retry_at > bound:
+                result["queued"] += 1
+                result["details"].append({
+                    "letter_id": letter["id"],
+                    "status": "queued_review",
+                    "code": "semantic_review_backoff",
+                    "review_attempts": attempt_state["attempts"],
+                    "next_retry_at": next_retry_at})
+                continue
         language = detect_language(letter["text"])
         # §5.2 soft grading: explicit/abusive incoming letter gets
         # a temporary boundary instruction (and never enters memory
@@ -258,13 +278,20 @@ def process_due_replies(device_id: str, day: str | None = None) -> dict:
             continue
         except ReviewRejected as e:
             # Still hitting semantic review after the one revision:
-            # not sent. Letter stays in_transit; a later pass
-            # regenerates from scratch.
-            result["failed"] += 1
+            # not sent. Letter stays in_transit; counted with
+            # exponential backoff (next_retry_at) so regeneration
+            # is not repeated every scheduler pass, and toward the
+            # same one-time exhaustion alert as unavailable.
+            state = database.record_review_rejected(letter["id"])
+            database.record_violation(semantic_review.COUNT_REJECTED)
+            result["queued"] += 1
             result["details"].append({
-                "letter_id": letter["id"], "status": "failed",
+                "letter_id": letter["id"], "status": "queued_review",
                 "code": "semantic_review_rejected",
-                "categories": e.categories})
+                "categories": e.categories,
+                "review_attempts": state["attempts"],
+                "review_exhausted": state["exhausted"],
+                "next_retry_at": state["next_retry_at"]})
             continue
         except LLMNotConfigured:
             result["queued"] += 1
