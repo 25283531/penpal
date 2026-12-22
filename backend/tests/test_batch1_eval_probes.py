@@ -232,3 +232,51 @@ def test_heterogeneous_policy():
     assert mod._heterogeneous("qwen", "gen-x", "qwen", "gen-x")
     assert mod._heterogeneous(None, "gen-x", "zhipu", "judge-x")
     assert mod._heterogeneous("qwen", None, "zhipu", "judge-x")
+
+
+def test_explicit_judge_provider_unconfigured_strict_failure():
+    """Explicit provider (heterogeneous judge) that is not
+    configured must fail strictly — never fall back to the
+    configured default provider."""
+    import os
+    import tempfile
+    os.environ.setdefault(
+        "DATA_DIR", tempfile.mkdtemp(prefix="penpal-judge-test-"))
+    os.environ.setdefault("JWT_SECRET", "test-secret")
+    from unittest.mock import patch
+
+    import pytest
+
+    from app import database, llm
+    database.init_db()
+    saved = {k: database.get_setting(k) for k in (
+        "dashscope.api_key", "llm.qwen.enabled",
+        "zhipu.api_key", "llm.zhipu.enabled",
+        "llm.default_provider")}
+    try:
+        # Default qwen fully configured; judge zhipu has no key.
+        database.set_setting("dashscope.api_key", "test-key")
+        database.set_setting("llm.qwen.enabled", "1")
+        database.set_setting("zhipu.api_key", "")
+        database.set_setting("llm.zhipu.enabled", "1")
+        database.set_setting("llm.default_provider", "qwen")
+        with patch.object(llm, "_call_provider") as call:
+            with pytest.raises(llm.LLMProviderError):
+                llm.chat_complete("s", "u", provider="zhipu",
+                                  model="judge-x")
+            call.assert_not_called()
+            # Unknown provider likewise strict.
+            with pytest.raises(llm.LLMProviderError):
+                llm.chat_complete("s", "u", provider="nope",
+                                  model="judge-x")
+            call.assert_not_called()
+            # Disabled explicit provider likewise strict.
+            database.set_setting("zhipu.api_key", "test-key")
+            database.set_setting("llm.zhipu.enabled", "0")
+            with pytest.raises(llm.LLMProviderError):
+                llm.chat_complete("s", "u", provider="zhipu",
+                                  model="judge-x")
+            call.assert_not_called()
+    finally:
+        for k, v in saved.items():
+            database.set_setting(k, v or "")

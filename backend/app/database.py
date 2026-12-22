@@ -52,7 +52,8 @@ from .characters import (
 from .consolidation_schema import MEMORY_KINDS
 from .lang import EN as LANG_EN, detect_language
 from .config import settings
-from .crypto import decrypt_or_keep, encrypt_text, is_encrypted
+from .crypto import (decrypt_or_keep, decrypt_text,
+                     encrypt_text, is_encrypted)
 
 CHARACTERS_TABLE_SQL = """CREATE TABLE characters (
     id TEXT PRIMARY KEY,
@@ -2821,11 +2822,22 @@ def _consolidation_job_row(row) -> dict | None:
         d["source_letter_ids"] = []
     enc = d.pop("validated_result_enc", None)
     d["validated_result"] = None
+    # Distinguish "no stored result" (schema-failed job: retry
+    # regenerates) from "stored result undecryptable" (retry
+    # must fail closed, never silently regenerate). Strict
+    # decrypt only: a plaintext/tampered payload is not a
+    # validated result.
+    d["validated_result_state"] = "none"
     if enc:
         try:
-            d["validated_result"] = json.loads(decrypt_or_keep(enc))
-        except (ValueError, TypeError):
+            parsed = json.loads(decrypt_text(enc))
+            if not isinstance(parsed, dict):
+                raise ValueError("validated result is not an object")
+            d["validated_result"] = parsed
+            d["validated_result_state"] = "ok"
+        except Exception:  # noqa: BLE001 — any failure is fail-closed
             d["validated_result"] = None
+            d["validated_result_state"] = "decrypt_failed"
     return d
 
 
@@ -2883,7 +2895,10 @@ def get_consolidation_pending(idempotency_key: str) -> dict | None:
 
 
 def list_consolidation_pending(device_id: str | None = None,
-                               character_id: str | None = None) -> list[dict]:
+                               character_id: str | None = None,
+                               limit: int | None = None,
+                               max_attempts: int | None = None,
+                               ) -> list[dict]:
     q = "SELECT * FROM consolidation_pending WHERE status = 'pending'"
     params: list = []
     if device_id is not None:
@@ -2892,10 +2907,29 @@ def list_consolidation_pending(device_id: str | None = None,
     if character_id is not None:
         q += " AND character_id = ?"
         params.append(character_id)
+    if max_attempts is not None:
+        # Filter capped dead-letter rows in SQL BEFORE the limit,
+        # so they cannot head-of-line block newer pending rows.
+        q += " AND attempts < ?"
+        params.append(int(max_attempts))
     q += " ORDER BY id"
+    if limit is not None:
+        q += " LIMIT ?"
+        params.append(max(0, int(limit)))
     with connect() as conn:
         rows = conn.execute(q, params).fetchall()
     return [_consolidation_job_row(r) for r in rows]
+
+
+def count_consolidation_pending_capped(max_attempts: int) -> int:
+    """Pending rows at/over the attempts cap (dead-letter,
+    visible but not retried) — for consumer skipped counts."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM consolidation_pending"
+            " WHERE status = 'pending' AND attempts >= ?",
+            (int(max_attempts),)).fetchone()
+    return int(row[0]) if row else 0
 
 
 def resolve_consolidation_pending(idempotency_key: str) -> bool:

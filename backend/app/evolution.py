@@ -27,6 +27,7 @@ character A can never recall character B's letters.
 No open-source memory project, no embeddings, no vector DB: plain
 SQLite + rule-based decay + at most one LLM call per pair per day.
 """
+import hashlib
 from datetime import date, datetime, timedelta, timezone
 
 from . import consolidation_schema, crisis, database, eligibility
@@ -843,6 +844,88 @@ def _consolidation_prompt(events: dict, memories: list[dict],
     return system, user
 
 
+def _input_fingerprint(events: dict, memories: list[dict],
+                       old_summary: str,
+                       source_summary_id: str | None,
+                       snapshot: dict | None) -> dict:
+    """Fingerprint of EVERY input that entered the generation
+    prompt, persisted (encrypted) alongside a publish-failed
+    validated result. Reuse on retry is allowed only against
+    this exact input set: a result distilled from [L1, L2] must
+    never be re-applied against the clean subset [L1] after L2
+    is invalidated — that would launder L2's content into
+    eligible memory with lineage only to L1 (review P0).
+    Content hashes pin the actual prompt text (letters are
+    excerpted identically on rebuild); snapshot versions are
+    recorded for audit. A pure eligibility-version bump with
+    identical content and restored eligibility (pending ->
+    eligible) does not by itself invalidate reuse — content
+    identity plus current eligibility is the guard."""
+    def _h(text: str) -> str:
+        return hashlib.sha256(
+            (text or "").encode("utf-8")).hexdigest()
+    return {
+        "source_letter_ids": [int(lt["id"])
+                              for lt in events["letters"]],
+        "letter_hashes": {str(lt["id"]): _h(lt.get("text") or "")
+                          for lt in events["letters"]},
+        "source_memory_ids": [int(m["id"]) for m in memories[:20]],
+        "memory_hashes": {str(m["id"]): _h(
+            f"{m.get('kind')}\x00{m.get('text') or ''}")
+            for m in memories[:20]},
+        "source_summary_id": source_summary_id,
+        "summary_hash": _h(old_summary or ""),
+        "snapshot_versions": {
+            f"{sid}\x00{stype}": version
+            for (sid, stype), version in (snapshot or {}).items()},
+    }
+
+
+def _validated_reuse_ok(fingerprint, events: dict,
+                        memories: list[dict], old_summary: str,
+                        source_summary_id: str | None) -> bool:
+    """Strict reuse gate for a stored validated result.
+
+    Letters: the current (eligibility-filtered) set must equal
+    the generation set exactly — any shrink/growth discards.
+    Memories: every generation input memory must still be in
+    the current eligible input list with identical content
+    (newly published memories from a partial publish may also
+    be present; they were not generation inputs and do not
+    taint the stored result). Summary: same presence/id and
+    identical content. Missing/malformed fingerprint (legacy
+    rows queued before fingerprinting) fails closed."""
+    if not isinstance(fingerprint, dict):
+        return False
+    try:
+        fp_letters = [int(i) for i in
+                      fingerprint["source_letter_ids"]]
+        cur_letters = [int(lt["id"]) for lt in events["letters"]]
+        if sorted(fp_letters) != sorted(cur_letters):
+            return False
+        cur_hashes = _input_fingerprint(
+            events, memories, old_summary, source_summary_id,
+            None)
+        if fingerprint.get("letter_hashes") != \
+                cur_hashes["letter_hashes"]:
+            return False
+        fp_memories = [int(i) for i in
+                       fingerprint["source_memory_ids"]]
+        fp_mem_hashes = fingerprint.get("memory_hashes") or {}
+        for mid in fp_memories:
+            if fp_mem_hashes.get(str(mid)) != \
+                    cur_hashes["memory_hashes"].get(str(mid)):
+                return False
+        if fingerprint.get("source_summary_id") != source_summary_id:
+            return False
+        if fingerprint.get("summary_hash") != \
+                cur_hashes["summary_hash"]:
+            return False
+    except (KeyError, TypeError, ValueError):
+        return False
+    return True
+
+
 def _structured_consolidation(device_id: str, character_id: str,
                               events: dict, memories: list[dict],
                               old_summary: str, language: str,
@@ -893,6 +976,16 @@ def _structured_consolidation(device_id: str, character_id: str,
 
     raw = ""
     stored_hash = ""
+    if validated_result is not None and not _validated_reuse_ok(
+            validated_result.get("input_fingerprint")
+            if isinstance(validated_result, dict) else None,
+            events, memories, old_summary, source_summary_id):
+        # Input set shrank/changed since generation (a source
+        # was invalidated, excluded, or replaced): the stored
+        # result may carry that source's content, so DISCARD it
+        # and regenerate from the current clean inputs only.
+        # Never re-apply it against a subset (review P0).
+        validated_result = None
     if validated_result is not None:
         # Retry of a publish-failed job: re-apply the EXACT
         # schema-validated result persisted (encrypted) at queue
@@ -964,7 +1057,10 @@ def _structured_consolidation(device_id: str, character_id: str,
             " ineligible during generation)",
             validated={"data": data,
                        "result_hash": stored_hash or
-                       consolidation_schema.result_hash(raw)})
+                       consolidation_schema.result_hash(raw),
+                       "input_fingerprint": _input_fingerprint(
+                           events, memories, old_summary,
+                           source_summary_id, snapshot)})
     database.record_consolidation_applied(
         job_id=job_id, idempotency_key=key, device_id=device_id,
         character_id=character_id, source_letter_ids=source_letter_ids,
@@ -1021,7 +1117,11 @@ def process_consolidation_pending(
               "skipped": 0, "memories_added": 0}
     if not _evolution_enabled():
         return counts
-    rows = database.list_consolidation_pending()[:max(0, int(limit))]
+    rows = database.list_consolidation_pending(
+        limit=max(0, int(limit)),
+        max_attempts=CONSOLIDATION_PENDING_MAX_ATTEMPTS)
+    counts["skipped"] += database.count_consolidation_pending_capped(
+        CONSOLIDATION_PENDING_MAX_ATTEMPTS)
     for row in rows:
         device_id = row["device_id"]
         character_id = row["character_id"]
@@ -1044,6 +1144,18 @@ def process_consolidation_pending(
                 database.resolve_consolidation_pending(
                     row["idempotency_key"])
                 counts["resolved"] += 1
+                continue
+            if row.get("validated_result_state") == "decrypt_failed":
+                # A stored validated result exists but cannot be
+                # decrypted/parsed. Fail closed: never silently
+                # regenerate (that would defeat deterministic
+                # retry and could duplicate), never apply.
+                # Bump attempts; row stays visible until cap.
+                _bump_consolidation_pending(
+                    row, "pending reprocessing: stored validated "
+                    "result decrypt_failed (fail-closed, "
+                    "no regeneration)")
+                counts["failed"] += 1
                 continue
             thread = database.list_thread(device_id, character_id)
             by_id = {lt["id"]: lt for lt in thread}

@@ -346,6 +346,30 @@ def _call_provider(provider_id: str, messages: list[dict],
             f"unexpected {provider_id} response: {resp.text[:300]}") from e
 
 
+def _require_explicit_provider(provider_id: str,
+                               model: str | None = None) -> None:
+    """An explicitly named provider must be usable as named.
+
+    Unknown, disabled, or unconfigured (missing key/base URL,
+    or missing model when no explicit model is given) raises
+    LLMProviderError — never silently fall back to the default
+    provider. The heterogeneous eval judge depends on this:
+    --judge-provider X must mean X or a hard failure."""
+    cfg = _provider_config(provider_id)  # raises if unknown
+    if not cfg["enabled"]:
+        raise LLMProviderError(
+            f"LLM provider '{provider_id}' is disabled; enable it "
+            "in the admin console (/admin)")
+    missing = [f for f in ("api_key", "base_url") if not cfg[f]]
+    if not model and not cfg["model"]:
+        missing.append("model")
+    if missing:
+        raise LLMProviderError(
+            f"LLM provider '{provider_id}' is not configured "
+            f"(missing: {', '.join(missing)}); set its key in the "
+            "admin console (/admin)")
+
+
 def _call_with_failover(messages: list[dict], max_tokens: int,
                         temperature: float, timeout: float = 90.0,
                         preferred: str | None = None,
@@ -357,9 +381,18 @@ def _call_with_failover(messages: list[dict], max_tokens: int,
     failover is counted in violation_stats as 供应商故障切换 and
     logged). Raises LLMNotConfigured when nothing is configured and
     LLMError when every configured provider failed."""
-    order = _provider_order(preferred)
-    if not allow_failover:
-        order = order[:1]
+    if preferred is not None:
+        # Explicit provider: strict, no fallback to default even
+        # when it is unconfigured (judge heterogeneity guard).
+        _require_explicit_provider(preferred, model)
+        order = [preferred]
+        if allow_failover:
+            order += [pid for pid in _configured_providers()
+                      if pid != preferred]
+    else:
+        order = _provider_order(preferred)
+        if not allow_failover:
+            order = order[:1]
     errors: list[str] = []
     for i, provider_id in enumerate(order):
         try:
@@ -510,7 +543,9 @@ def generate_reply_text(
         if not cfg["enabled"]:
             raise LLMProviderError(
                 f"LLM provider '{provider}' is disabled; enable it in the admin console (/admin)")
-        missing = [f for f in ("api_key", "base_url", "model") if not cfg[f]]
+        missing = [f for f in ("api_key", "base_url") if not cfg[f]]
+        if not model and not cfg["model"]:
+            missing.append("model")
         if missing:
             raise LLMProviderError(
                 f"LLM provider '{provider}' is not configured "

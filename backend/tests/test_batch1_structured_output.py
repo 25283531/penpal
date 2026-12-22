@@ -626,3 +626,137 @@ def test_pending_retry_reuses_validated_result_no_llm():
     assert "刚搬到新城市" in database.get_persona(
         device, "US01")["summary"]
     assert database.list_consolidation_pending(device, "US01") == []
+
+
+def test_validated_result_not_reused_after_source_invalidated():
+    """P0 laundering guard: result distilled from [L1, L2] whose
+    publish failed when L2 was invalidated mid-generation must
+    NOT be re-applied against clean subset [L1] on retry — it
+    is discarded and regenerated from [L1] only, so L2 content
+    never lands in eligible memory/summary."""
+    device = "batch1-validated-laundering"
+    l1 = database.create_user_letter(
+        device, "US01", "第一封信：我最近开始晨跑，状态不错。",
+        "2999-01-01", False)
+    l2 = database.create_user_letter(
+        device, "US01", "第二封信独有标记紫藤XYZ，这是敏感内容。",
+        "2999-01-01", False)
+    database.update_persona(device, "US01", {
+        "summary": "旧版摘要", "summary_source": "rule"})
+    poisoned = json.dumps({
+        "memories": [{"kind": "note",
+                      "text": "紫藤XYZ敏感记忆",
+                      "importance": 0.8}],
+        "persona_summary": "含紫藤XYZ的摘要。",
+    }, ensure_ascii=False)
+
+    def fake_chat(system, user, **kw):
+        eligibility.set_eligibility(
+            l2["id"], "letter", "ineligible",
+            reason_code="crisis_isolation")
+        return poisoned
+
+    with patch("app.evolution.chat_complete", side_effect=fake_chat):
+        out = evolution.run_consolidation(device, "US01", force=True)
+    assert out["status"] == "pending", out
+    row = database.list_consolidation_pending(device, "US01")[0]
+    assert row["validated_result_state"] == "ok"
+    fp = row["validated_result"]["input_fingerprint"]
+    assert sorted(fp["source_letter_ids"]) == sorted(
+        [l1["id"], l2["id"]])
+    assert "紫藤XYZ" not in database.get_persona(
+        device, "US01")["summary"]
+
+    clean = json.dumps({
+        "memories": [{"kind": "note",
+                      "text": "他开始晨跑，状态不错",
+                      "importance": 0.7}],
+        "persona_summary": "他开始晨跑了。",
+    }, ensure_ascii=False)
+    prompts = []
+
+    def clean_chat(system, user, **kw):
+        prompts.append(user)
+        return clean
+
+    with patch("app.evolution.chat_complete",
+               side_effect=clean_chat) as mock:
+        counts = evolution.process_consolidation_pending(limit=50)
+    assert counts["resolved"] >= 1
+    # Regenerated (LLM called) with L1 only: L2 text never in
+    # any prompt for this job, stored result not reused.
+    mine = [p for p in prompts if "第一封信" in p]
+    assert mine, "expected regeneration call for this device"
+    assert all("紫藤XYZ" not in p for p in mine)
+    eligible_texts = [m["text"] for m in
+                      eligibility.filter_eligible_memories(
+                          database.list_memories(device, "US01"))]
+    assert eligible_texts == ["他开始晨跑，状态不错"]
+    assert "紫藤XYZ" not in database.get_persona(
+        device, "US01")["summary"]
+    assert database.list_consolidation_pending(device, "US01") == []
+
+
+def test_pending_decrypt_failed_fails_closed_no_regeneration():
+    """Stored validated result that cannot be decrypted is
+    distinguished from 'no stored result': retry must NOT
+    silently regenerate via LLM; it bumps attempts and stays
+    visible (fail-closed)."""
+    device = "batch1-pending-decrypt-failed"
+    letter = _seed(device)
+
+    def fake_chat(system, user, **kw):
+        eligibility.set_eligibility(
+            letter["id"], "letter", "pending",
+            reason_code="under_review")
+        return VALID
+
+    with patch("app.evolution.chat_complete", side_effect=fake_chat):
+        out = evolution.run_consolidation(device, "US01", force=True)
+    assert out["status"] == "pending", out
+    row = database.list_consolidation_pending(device, "US01")[0]
+    assert row["validated_result_state"] == "ok"
+    # Tamper with the ciphertext.
+    conn = database.connect()
+    try:
+        conn.execute(
+            "UPDATE consolidation_pending"
+            " SET validated_result_enc = 'not-a-valid-token'"
+            " WHERE device_id = ?", (device,))
+        conn.commit()
+    finally:
+        conn.close()
+    row = database.list_consolidation_pending(device, "US01")[0]
+    assert row["validated_result"] is None
+    assert row["validated_result_state"] == "decrypt_failed"
+    before_attempts = row["attempts"]
+
+    eligibility.set_eligibility(letter["id"], "letter", "eligible")
+    prompts = []
+
+    def regen_chat(system, user, **kw):
+        prompts.append(user)
+        return VALID
+
+    with patch("app.evolution.chat_complete",
+               side_effect=regen_chat):
+        evolution.process_consolidation_pending(limit=50)
+    # This device's job never regenerated.
+    assert all(ZH_LETTER[:20] not in p for p in prompts)
+    rows = database.list_consolidation_pending(device, "US01")
+    assert len(rows) == 1
+    assert rows[0]["attempts"] == before_attempts + 1
+    assert "decrypt_failed" in rows[0]["error_reason"]
+    assert rows[0]["validated_result_state"] == "decrypt_failed"
+    assert all(not eligibility.is_eligible(m["id"], "memory")
+               for m in database.list_memories(device, "US01"))
+
+
+def test_pending_no_stored_result_state_none():
+    """Schema-failed job has no validated result: state 'none'
+    (retry may regenerate), distinct from decrypt_failed."""
+    device = "batch1-pending-state-none"
+    _queue_pending(device)
+    row = database.list_consolidation_pending(device, "US01")[0]
+    assert row["validated_result"] is None
+    assert row["validated_result_state"] == "none"
