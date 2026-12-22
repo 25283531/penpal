@@ -1,0 +1,203 @@
+"""Multi-model registry + busy/idle schedule (2026-12-22):
+one provider, many models; idle-only generation defers to the
+Beijing idle window instead of rerouting; crisis bypasses."""
+import json
+import os
+import tempfile
+from datetime import datetime, timezone
+from unittest.mock import patch
+
+import pytest
+
+os.environ.setdefault("DATA_DIR", tempfile.mkdtemp(prefix="penpal-mm-"))
+os.environ.setdefault("JWT_SECRET", "test-secret")
+
+from app import (  # noqa: E402
+    admin, database, embeddings, llm, model_registry, replies,
+    semantic_review)
+
+database.init_db()
+
+KEYS = {"qwen": "dashscope.api_key", "hunyuan": "hunyuan.api_key",
+        "siliconflow": "siliconflow.api_key", "zhipu": "zhipu.api_key",
+        "deepinfra": "deepinfra.api_key"}
+
+
+@pytest.fixture(autouse=True)
+def _reset():
+    yield
+    for key in KEYS.values():
+        database.set_setting(key, "")
+    for key, value in (
+            ("llm.models_json", ""), ("generation.entry", ""),
+            ("review.entry", ""), ("embedding.entry", ""),
+            ("rerank.entry", ""), ("review.enabled", "1"),
+            ("review.provider", ""), ("review.model", ""),
+            ("embedding.enabled", "1"), ("embedding.provider", ""),
+            ("embedding.model", ""), ("llm.default_provider", "qwen")):
+        database.set_setting(key, value)
+
+
+def _configure(*provider_ids):
+    for pid, key in KEYS.items():
+        database.set_setting(key, "test-key" if pid in provider_ids else "")
+        database.set_setting(f"llm.{pid}.enabled", "1")
+
+
+def _set_entries(entries):
+    database.set_setting(
+        "llm.models_json",
+        json.dumps(model_registry.validate_entries(entries)))
+
+
+IDLE_ONLY = [{
+    "id": "sf-cheap", "provider": "siliconflow",
+    "model": "deepseek-ai/DeepSeek-V4.1-Flash", "kind": "chat",
+    "busy_enabled": False, "idle_enabled": True,
+    "idle_start": "02:00", "idle_end": "08:00"}]
+
+
+def test_validate_entries_rejects_bad_input():
+    for bad in ('not json', '{"a":1}',
+                [{"provider": "nope", "model": "m"}],
+                [{"provider": "qwen", "model": "m", "kind": "audio"}],
+                [{"provider": "qwen", "model": "m",
+                  "busy_enabled": False, "idle_enabled": False}],
+                [{"provider": "qwen", "model": "m",
+                  "idle_start": "25:00"}],
+                [{"id": "x", "provider": "qwen", "model": "m"},
+                 {"id": "x", "provider": "qwen", "model": "n"}]):
+        with pytest.raises(model_registry.RegistryError):
+            model_registry.validate_entries(bad)
+
+
+def test_same_provider_many_models_and_kinds():
+    entries = model_registry.validate_entries([
+        {"id": "di-gen", "provider": "deepinfra", "model": "A",
+         "kind": "chat"},
+        {"id": "di-review", "provider": "deepinfra", "model": "B",
+         "kind": "chat"},
+        {"id": "di-emb", "provider": "deepinfra", "model": "C",
+         "kind": "embedding"},
+        {"id": "di-rerank", "provider": "deepinfra", "model": "D",
+         "kind": "rerank"},
+    ])
+    assert [e["id"] for e in entries] == [
+        "di-gen", "di-review", "di-emb", "di-rerank"]
+
+
+def test_idle_window_beijing_and_wrap():
+    entry = model_registry.validate_entries(IDLE_ONLY)[0]
+    # 18:30 UTC = 02:30 Beijing -> idle, available.
+    assert model_registry.is_available(
+        entry, datetime(2026, 12, 22, 18, 30, tzinfo=timezone.utc))
+    # 04:00 UTC = 12:00 Beijing -> busy, unavailable.
+    noon_bj = datetime(2026, 12, 22, 4, 0, tzinfo=timezone.utc)
+    assert not model_registry.is_available(entry, noon_bj)
+    nxt = model_registry.next_available(entry, noon_bj)
+    assert (nxt.hour, nxt.minute) == (2, 0)
+    wrap = model_registry.validate_entries([{
+        "id": "w", "provider": "qwen", "model": "m",
+        "busy_enabled": False, "idle_enabled": True,
+        "idle_start": "23:00", "idle_end": "06:00"}])[0]
+    # 16:00 UTC = 00:00 Beijing -> inside wrapping idle window.
+    assert model_registry.is_available(
+        wrap, datetime(2026, 12, 22, 16, 0, tzinfo=timezone.utc))
+
+
+def test_generation_entry_defers_outside_window_no_reroute():
+    _configure("siliconflow", "deepinfra")
+    _set_entries(IDLE_ONLY)
+    database.set_setting("generation.entry", "sf-cheap")
+    busy = datetime(2026, 12, 22, 4, 0, tzinfo=timezone.utc)
+    with patch.object(model_registry, "is_available",
+                      lambda e, now=None: False), \
+            patch.object(llm, "_call_provider") as call:
+        with pytest.raises(llm.LLMDeferred):
+            llm.chat_complete("s", "u")
+        call.assert_not_called()
+
+
+def test_generation_entry_uses_entry_model_inside_window():
+    _configure("deepinfra")
+    _set_entries([{"id": "di-gen", "provider": "deepinfra",
+                   "model": "cheap-model", "kind": "chat"}])
+    database.set_setting("generation.entry", "di-gen")
+    seen = {}
+
+    def fake(provider_id, messages, max_tokens, temperature, **kw):
+        seen.update(provider=provider_id, model=kw.get("model"))
+        return "ok"
+
+    with patch.object(llm, "_call_provider", fake):
+        assert llm.chat_complete("s", "u") == "ok"
+    assert seen == {"provider": "deepinfra", "model": "cheap-model"}
+
+
+def test_broken_role_entry_fails_closed():
+    _set_entries(IDLE_ONLY)
+    database.set_setting("generation.entry", "missing")
+    with pytest.raises(llm.LLMProviderError):
+        llm.chat_complete("s", "u")
+    database.set_setting("generation.entry", "")
+    database.set_setting("review.entry", "sf-cheap")
+    _configure("siliconflow")
+    with patch.object(model_registry, "is_available",
+                      lambda e, now=None: True):
+        target = semantic_review.resolve_review_target("deepinfra", "X")
+    assert target["provider"] == "siliconflow"
+
+
+def test_review_and_embedding_entries():
+    _configure("deepinfra", "siliconflow")
+    _set_entries([
+        {"id": "di-review", "provider": "deepinfra",
+         "model": "zai-org/GLM-5.3-Flash", "kind": "chat"},
+        {"id": "sf-emb", "provider": "siliconflow",
+         "model": "BAAI/bge-m3", "kind": "embedding"},
+    ])
+    database.set_setting("review.entry", "di-review")
+    target = semantic_review.resolve_review_target(
+        "deepinfra", "deepseek-ai/DeepSeek-V4.1-Flash-1214")
+    # Same provider as generation: explicitly degraded, counted.
+    assert target["mode"] == "same_provider_diff_model"
+    target = semantic_review.resolve_review_target("siliconflow", "X")
+    assert target["mode"] == "heterogeneous"
+    database.set_setting("embedding.entry", "sf-emb")
+    emb = embeddings.resolve_embedding_target()
+    assert (emb["provider"], emb["model"]) == (
+        "siliconflow", "BAAI/bge-m3")
+
+
+def test_admin_validates_models_json():
+    cleaned = admin._validate_settings(
+        {"llm.models_json": json.dumps(IDLE_ONLY),
+         "generation.entry": "sf-cheap", "llm.idle_batch_limit": 5})
+    assert json.loads(cleaned["llm.models_json"])[0]["id"] == "sf-cheap"
+    assert cleaned["llm.idle_batch_limit"] == "5"
+    with pytest.raises(Exception):
+        admin._validate_settings({"llm.models_json": "[{bad"})
+
+
+def test_reply_queues_on_schedule_and_crisis_bypasses():
+    _configure("siliconflow")
+    _set_entries(IDLE_ONLY)
+    database.set_setting("generation.entry", "sf-cheap")
+    device = "mm-device-1"
+    letter = database.create_user_letter(
+        device, "US01", "你好，最近怎么样？",
+        "2020-01-01T00:00:00+00:00", False)
+    with patch.object(model_registry, "is_available",
+                      lambda e, now=None: False):
+        result = replies.process_due_replies(device)
+    assert result["queued"] == 1 and result["replied"] == 0
+    assert result["details"][0]["code"] == "model_schedule_deferred"
+    # Crisis letter: static template, schedule never consulted.
+    database.create_user_letter(
+        device, "US01", "我想自杀，不想活了",
+        "2020-01-01T00:00:00+00:00", False)
+    with patch.object(model_registry, "is_available",
+                      lambda e, now=None: False):
+        result = replies.process_due_replies(device)
+    codes = [d.get("code") for d in result["details"]]
+    assert "crisis_referral" in codes

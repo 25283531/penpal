@@ -29,6 +29,7 @@ own; the admin must present the key each time.
 """
 import hashlib
 import hmac
+import json
 import logging
 import os
 import secrets
@@ -434,7 +435,28 @@ def _validate_settings(values: dict) -> dict[str, str]:
                 continue
             cleaned[key] = val.strip()
             continue
-        if key == "embedding.provider":
+        if key == "llm.models_json":
+            from . import model_registry
+            try:
+                entries = model_registry.validate_entries(raw)
+            except model_registry.RegistryError as e:
+                raise ApiError(400, "invalid_models_json", str(e))
+            cleaned[key] = (json.dumps(entries, ensure_ascii=False)
+                            if entries else "")
+        elif key in ("generation.entry", "review.entry",
+                     "embedding.entry", "rerank.entry"):
+            cleaned[key] = str(raw).strip() if raw is not None else ""
+        elif key == "llm.idle_batch_limit":
+            try:
+                n = int(raw)
+            except (TypeError, ValueError):
+                raise ApiError(400, "invalid_idle_batch_limit",
+                               "idle batch limit must be an integer")
+            if not 1 <= n <= 500:
+                raise ApiError(400, "invalid_idle_batch_limit",
+                               "idle batch limit must be 1-500")
+            cleaned[key] = str(n)
+        elif key == "embedding.provider":
             val = str(raw).strip() if raw is not None else ""
             if val and val not in ("siliconflow", "deepinfra", "qwen"):
                 raise ApiError(

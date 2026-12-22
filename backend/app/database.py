@@ -753,6 +753,17 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "embedding.provider": "",
     "embedding.model": "",
     "embedding.timeout_seconds": "5",
+    # Multi-model registry (app/model_registry.py): one provider,
+    # many models (chat/embedding/rerank), each with busy/idle
+    # (Beijing) enable checkboxes. Empty = legacy per-provider
+    # single-model fields above. Role entries empty = legacy
+    # resolution for that role.
+    "llm.models_json": "",
+    "llm.idle_batch_limit": "20",
+    "generation.entry": "",
+    "review.entry": "",
+    "embedding.entry": "",
+    "rerank.entry": "",
     "admin.password_hash": "",
 }
 

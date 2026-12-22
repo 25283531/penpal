@@ -23,7 +23,7 @@ from .content_filter import (
     boundary_instruction, classify_user_letter, validate_reply)
 from .context import build_reply_context_with_memories, cited_memory_ids
 from .lang import EN, detect_language
-from .llm import LLMError, LLMNotConfigured, generate_reply_text
+from .llm import LLMDeferred, LLMError, LLMNotConfigured, generate_reply_text
 from . import semantic_review
 from .semantic_review import ReviewRejected, ReviewUnavailable
 
@@ -164,7 +164,7 @@ def process_all_due_replies(day: str | None = None, process_fn=None) -> dict:
         for detail in per_device.get("details", []):
             code = detail.get("code")
             if code and detail.get("status") in (
-                    "failed", "queued_no_llm", "queued_review"):
+                    "failed", "queued_no_llm", "queued_review", "queued_schedule"):
                 result["error_counts"][code] = result["error_counts"].get(code, 0) + 1
         result["details"].append({
             "device_id": device_id,
@@ -194,6 +194,19 @@ def process_due_replies(device_id: str, day: str | None = None) -> dict:
         "llm_unavailable": False,
         "details": [],
     }
+    # Idle-only generation spreads its backlog: at most
+    # llm.idle_batch_limit letters per scheduler pass, the rest
+    # stay queued for later passes inside the idle window.
+    idle_only_limit = None
+    try:
+        from . import model_registry
+        _entry = model_registry.role_entry("generation")
+        if _entry is not None and _entry["idle_enabled"] \
+                and not _entry["busy_enabled"]:
+            idle_only_limit = model_registry.idle_batch_limit()
+    except Exception:
+        idle_only_limit = None  # broken registry fails in generation
+    generated_this_pass = 0
     for letter in due:
         result["processed"] += 1
         char = database.character_for_llm(letter["character_id"], device_id)
@@ -223,6 +236,14 @@ def process_due_replies(device_id: str, day: str | None = None) -> dict:
                 "letter_id": letter["id"], "reply_id": reply["id"],
                 "status": "replied", "code": "crisis_referral",
             })
+            continue
+        if idle_only_limit is not None \
+                and generated_this_pass >= idle_only_limit:
+            result["queued"] += 1
+            result["details"].append({
+                "letter_id": letter["id"],
+                "status": "queued_schedule",
+                "code": "idle_batch_limit"})
             continue
         # ReviewRejected backoff: regeneration is expensive and a
         # repeatedly-rejected letter must not burn 2 generations +
@@ -258,6 +279,7 @@ def process_due_replies(device_id: str, day: str | None = None) -> dict:
             text = generate_reply_text(char, letter["text"], context=context,
                                        language=language,
                                        boundary_note=boundary_note)
+            generated_this_pass += 1
         except ReviewUnavailable as e:
             # Fail-closed (定稿 §5.1.4): classifier timeout/failure
             # pauses sending. The letter stays in_transit and is
@@ -292,6 +314,19 @@ def process_due_replies(device_id: str, day: str | None = None) -> dict:
                 "review_attempts": state["attempts"],
                 "review_exhausted": state["exhausted"],
                 "next_retry_at": state["next_retry_at"]})
+            continue
+        except LLMDeferred as e:
+            # Busy/idle schedule: queue until the model's window
+            # opens. Not a failure, no attempt counting, and no
+            # reroute to a busy-time model (cost intent).
+            result["queued"] += 1
+            result["details"].append({
+                "letter_id": letter["id"],
+                "status": "queued_schedule",
+                "code": "model_schedule_deferred",
+                "entry": e.entry_id,
+                "next_available": (e.next_available.isoformat()
+                                   if e.next_available else None)})
             continue
         except LLMNotConfigured:
             result["queued"] += 1

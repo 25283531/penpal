@@ -223,6 +223,22 @@ class LLMError(Exception):
     """Provider call failed or the output never passed the filter (HTTP 502)."""
 
 
+class LLMDeferred(LLMError):
+    """The assigned generation model is outside its busy/idle
+    window (model_registry). Work is queued until the window
+    opens — never failed, never rerouted to a busy-time model.
+    Subclasses LLMError so consolidation treats it as a soft
+    provider failure and re-queues."""
+
+    def __init__(self, entry_id: str, next_available=None):
+        self.entry_id = entry_id
+        self.next_available = next_available
+        when = next_available.isoformat() if next_available else "unknown"
+        super().__init__(
+            f"generation model {entry_id} is outside its enabled "
+            f"busy/idle window; deferred until {when} (Beijing)")
+
+
 class LLMProviderError(ValueError):
     """Requested provider id is unknown or not configured (maps to HTTP 400)."""
 
@@ -470,6 +486,24 @@ def _call_with_failover(messages: list[dict], max_tokens: int,
     raise LLMError("; ".join(errors))
 
 
+def _generation_entry_or_defer():
+    """Assigned generation registry entry, or None (legacy).
+    Raises LLMDeferred outside its busy/idle window and
+    LLMProviderError for a broken assignment — an explicit
+    schedule is never silently bypassed via failover."""
+    from . import model_registry
+    try:
+        entry = model_registry.role_entry("generation")
+    except model_registry.RegistryError as e:
+        raise LLMProviderError(str(e)) from e
+    if entry is None:
+        return None
+    if not model_registry.is_available(entry):
+        raise LLMDeferred(
+            entry["id"], model_registry.next_available(entry))
+    return entry
+
+
 def chat_complete(
     system: str, user: str, max_tokens: int = 500, temperature: float = 0.7,
     json_mode: bool = False, provider: str | None = None,
@@ -484,6 +518,10 @@ def chat_complete(
     LLMNotConfigured / LLMError like the other helpers."""
     # An explicit provider/model (e.g. heterogeneous eval judge)
     # is honoured strictly: no failover back to the default model.
+    if provider is None and model is None:
+        entry = _generation_entry_or_defer()
+        if entry is not None:
+            provider, model = entry["provider"], entry["model"]
     return _call_with_failover(
         [{"role": "system", "content": system},
          {"role": "user", "content": user}],
@@ -605,6 +643,10 @@ def generate_reply_text(
     from .content_filter import validate_reply
     from .semantic_review import ReviewRejected, review_reply
 
+    if provider is None and model is None:
+        entry = _generation_entry_or_defer()
+        if entry is not None:
+            provider, model = entry["provider"], entry["model"]
     lang = language or detect_language(user_letter)
     english = lang == EN
     if provider is not None:
