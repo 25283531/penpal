@@ -391,3 +391,40 @@ def test_admin_html_single_model_listeners():
     html = (admin.__file__.replace("admin.py", "admin.html"))
     text = open(html, encoding="utf-8").read()
     assert text.count('$("add-model-btn").addEventListener') == 1
+
+
+def test_consolidation_counts_against_shared_budget():
+    # PR23 round-2 P1: memory consolidation generation calls share
+    # the idle budget; exhaustion queues durably, never calls.
+    from app import evolution
+    with _budget_setup(1):
+        device = "mm-consol-budget"
+        database.create_user_letter(
+            device, "US01", "我最近搬到了新城市，工作也换了。",
+            "2020-01-01T00:00:00+00:00", False)
+        budget = {"limit": 1, "used": 1}  # spent by reply generation
+        with patch.object(llm, "_call_provider") as call:
+            out = evolution.run_consolidation(
+                device, "US01", force=True, call_budget=budget)
+        call.assert_not_called()
+        assert out["status"] == "pending" and out["pending"] is True
+        rows = [r for r in database.list_consolidation_pending(
+            limit=50, max_attempts=99)
+            if r["device_id"] == device]
+        assert len(rows) == 1 and rows[0]["attempts"] == 1
+        # Pending consumer with a still-spent budget: deferred,
+        # attempts do not burn toward the cap.
+        with patch.object(llm, "_call_provider") as call:
+            counts = evolution.process_consolidation_pending(
+                call_budget=budget)
+        call.assert_not_called()
+        assert counts["skipped"] >= 1  # this row deferred
+        rows = [r for r in database.list_consolidation_pending(
+            limit=50, max_attempts=99)
+            if r["device_id"] == device]
+        assert len(rows) == 1 and rows[0]["attempts"] == 1
+        with database.connect() as conn:
+            conn.execute(
+                "DELETE FROM consolidation_pending WHERE device_id=?",
+                (device,))
+            conn.commit()

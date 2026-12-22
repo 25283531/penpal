@@ -543,6 +543,7 @@ def chat_complete(
     system: str, user: str, max_tokens: int = 500, temperature: float = 0.7,
     json_mode: bool = False, provider: str | None = None,
     model: str | None = None, timeout: float = 60.0,
+    call_budget: dict | None = None,
 ) -> str:
     """One raw chat completion via the default provider, failing over
     to other configured providers on error. Used by the
@@ -562,7 +563,7 @@ def chat_complete(
          {"role": "user", "content": user}],
         max_tokens=max_tokens, temperature=temperature, timeout=timeout,
         preferred=provider, allow_failover=provider is None,
-        json_mode=json_mode, model=model)
+        json_mode=json_mode, model=model, call_budget=call_budget)
 
 
 def _language_instruction(language: str) -> str:

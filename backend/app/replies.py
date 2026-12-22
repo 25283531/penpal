@@ -147,7 +147,8 @@ def _idle_generation_budget() -> dict | None:
     return None
 
 
-def process_all_due_replies(day: str | None = None, process_fn=None) -> dict:
+def process_all_due_replies(day: str | None = None, process_fn=None,
+                            generation_budget: dict | None = None) -> dict:
     """Process every device's due letters for `day` (default today).
 
     `process_fn` is injectable (defaults to process_due_replies) so
@@ -159,7 +160,11 @@ def process_all_due_replies(day: str | None = None, process_fn=None) -> dict:
     """
     today = day or datetime.now(timezone.utc).isoformat()
     fn = process_fn or process_due_replies
-    budget = _idle_generation_budget() if process_fn is None else None
+    # Scheduler passes one budget shared with consolidation
+    # pending; standalone calls create their own per-pass budget.
+    budget = (generation_budget if generation_budget is not None
+              else _idle_generation_budget()) \
+        if process_fn is None else None
     result = _empty_all_result(today)
     for device_id in database.devices_with_due_letters(today):
         result["devices"] += 1
@@ -435,7 +440,8 @@ def process_due_replies(device_id: str, day: str | None = None,
         # twice as fast.
         try:
             if evolution.consolidation_due(device_id, letter["character_id"]):
-                evolution.run_consolidation(device_id, letter["character_id"])
+                evolution.run_consolidation(device_id, letter["character_id"],
+                                        call_budget=budget)
         except Exception:
             pass
         result["replied"] += 1
