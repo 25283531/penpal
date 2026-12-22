@@ -70,6 +70,7 @@ import fcntl
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import threading
@@ -99,6 +100,33 @@ _RECORD_FIELDS = (
 )
 
 _lock = threading.RLock()
+logger = logging.getLogger(__name__)
+
+# Fail-closed latch: set when a committed tombstone's erase
+# failed AND isolating its target also failed, so the target may
+# still be usable despite a committed deletion. While set, the
+# API layer refuses normal traffic (see main.py middleware);
+# only a later full replay in which every committed record is
+# erased (or isolated) clears it. Never silently swallowed.
+_fail_closed_reason: str | None = None
+
+
+def fail_closed_reason() -> str | None:
+    return _fail_closed_reason
+
+
+def _set_fail_closed(reason: str) -> None:
+    global _fail_closed_reason
+    _fail_closed_reason = reason
+    logger.error("tombstone fail-closed latched: %s", reason)
+
+
+def _clear_fail_closed() -> None:
+    global _fail_closed_reason
+    if _fail_closed_reason is not None:
+        logger.warning("tombstone fail-closed cleared: %s",
+                       _fail_closed_reason)
+    _fail_closed_reason = None
 
 
 class TombstoneError(RuntimeError):
@@ -109,6 +137,21 @@ class DeletionNotCommitted(TombstoneError):
     """The independent domain did not confirm; the deletion stays
     an uncommitted intent (pending, target isolated) and success
     must NOT be reported to the user."""
+
+
+class TombstoneEraseFailed(TombstoneError):
+    """Committed tombstone(s) could not be erased from the main
+    DB, but every failed target WAS isolated. Deletion is not
+    complete; retry/recovery settles it. Distinct from
+    DeletionNotCommitted (manifest not yet published)."""
+
+
+class TombstoneIsolationFailed(TombstoneError):
+    """A committed tombstone's erase failed AND isolating the
+    target failed too: the target may still be usable. The
+    fail-closed latch is set; the service must refuse normal
+    traffic until a replay confirms every committed record is
+    erased or isolated."""
 
 
 class TombstoneHardBlock(TombstoneError):
@@ -813,23 +856,59 @@ def _fill_waste_and_continue(state: dict, store, erase,
     domain cannot confirm (intents stay pending).
 
     Erase runs only for records the manifest already covers
-    (committed, irreversible). If erase itself fails (main-DB
-    lock, trigger, integrity error), the target is isolated via
-    ``isolate(record)`` BEFORE the exception propagates — a
+    (committed, irreversible). EVERY committed delete record is
+    attempted: one record's erase failure must not skip later
+    committed records (e.g. an account tombstone behind a failing
+    memory record). Each record whose erase fails is isolated via
+    ``isolate(record)`` before the failure propagates — a
     committed deletion must never leave its target usable until
     the next recovery — and the tombstone stays for retry /
-    startup replay. Isolation failure never masks the erase
-    error."""
-    def _erase_committed(record: dict) -> None:
-        try:
-            erase(record)
-        except Exception:
-            if isolate is not None:
-                try:
-                    isolate(record)
-                except Exception:
-                    pass
-            raise
+    startup replay. If isolation itself fails, that is NOT
+    swallowed: the fail-closed latch is set and
+    TombstoneIsolationFailed propagates, so the service refuses
+    normal traffic until a replay confirms every committed
+    record erased or isolated."""
+    def _erase_all_committed(records_in: list[dict]) -> None:
+        erase_failures: list[tuple[dict, Exception]] = []
+        for record in records_in:
+            try:
+                erase(record)
+            except Exception as exc:  # keep going: later
+                # committed records still need erase/isolation
+                erase_failures.append((record, exc))
+        if not erase_failures:
+            _clear_fail_closed()
+            return
+        isolation_failures: list[tuple[dict, Exception]] = []
+        for record, _exc in erase_failures:
+            if isolate is None:
+                isolation_failures.append(
+                    (record, TombstoneError("no isolate callback")))
+                continue
+            try:
+                isolate(record)
+            except Exception as exc:
+                isolation_failures.append((record, exc))
+        if isolation_failures:
+            detail = "; ".join(
+                f"seq={r.get('sequence_no')} "
+                f"type={r.get('target_type')}: {e!r}"
+                for r, e in isolation_failures)
+            _set_fail_closed(
+                "committed tombstone erase+isolate failed: "
+                + detail)
+            raise TombstoneIsolationFailed(
+                "committed deletion could not be erased or "
+                f"isolated ({detail}); fail-closed until "
+                "recovery confirms") from isolation_failures[0][1]
+        # All failed targets isolated; surface as a typed error
+        # so callers never report success (and a new deletion
+        # can still commit its own tombstone behind a stuck
+        # earlier record instead of being blocked forever).
+        raise TombstoneEraseFailed(
+            f"{len(erase_failures)} committed tombstone(s) "
+            "could not be erased; targets isolated, deletion "
+            "pending retry/recovery") from erase_failures[0][1]
     keys = state["keys"]
     records = dict(state["records"])
     checkpoint = state["checkpoint"]
@@ -873,10 +952,9 @@ def _fill_waste_and_continue(state: dict, store, erase,
                 _manifest_payload(checkpoint, high_water, records))
         # Nothing to commit; still replay committed erasures
         # (idempotent) and refresh the mirror.
-        for seq in range(1, checkpoint + 1):
-            record = records[seq]
-            if record.get("kind") == "delete":
-                _erase_committed(record)
+        _erase_all_committed([
+            records[seq] for seq in range(1, checkpoint + 1)
+            if records[seq].get("kind") == "delete"])
         if state["local_mirror"] < checkpoint:
             _write_local_checkpoint(checkpoint)
         return {"checkpoint": checkpoint, "high_water": high_water,
@@ -905,13 +983,12 @@ def _fill_waste_and_continue(state: dict, store, erase,
     _write_local_checkpoint(target)
     if fault_hook:
         fault_hook("after_local_checkpoint")
-    committed = []
-    for seq in range(1, target + 1):
-        record = records[seq]
-        if record.get("kind") == "delete":
-            _erase_committed(record)
-            if seq > checkpoint:
-                committed.append(record)
+    committed = [records[seq]
+                 for seq in range(checkpoint + 1, target + 1)
+                 if records[seq].get("kind") == "delete"]
+    _erase_all_committed([
+        records[seq] for seq in range(1, target + 1)
+        if records[seq].get("kind") == "delete"])
     return {"checkpoint": target, "high_water": high_water,
             "committed": committed,
             "aborted": [r["sequence_no"] for r in new_records]}
@@ -947,8 +1024,13 @@ def recover(erase, isolate=None, fault_hook=None) -> dict:
                         if record.get("kind") == "delete" and \
                                 int(record["sequence_no"]) > mirror:
                             isolate(record)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _set_fail_closed(
+                        "recovery could not isolate pending "
+                        f"tombstone targets: {exc!r}")
+                    raise TombstoneIsolationFailed(
+                        "recovery isolation failed; fail-closed "
+                        "until recovery confirms") from exc
             raise
 
 
@@ -971,8 +1053,19 @@ def _delete_target_inner(*, target_type: str, target_id: int,
         _handle_partials(state, store)
         if state["local_partial"] or state["independent_partial"]:
             state = _load_state(store)
-        _fill_waste_and_continue(state, store, erase,
-                                  isolate=isolate)
+        try:
+            _fill_waste_and_continue(state, store, erase,
+                                      isolate=isolate)
+        except TombstoneEraseFailed:
+            # An earlier committed record is stuck (target
+            # isolated). That must not block this deletion from
+            # committing its own tombstone; the final replay
+            # below re-attempts every committed record,
+            # including this one, and isolates on failure.
+            logger.warning(
+                "settling prior tombstones: erase failed, "
+                "targets isolated; continuing with %s deletion",
+                target_type)
         state = _load_state(store)
         keys = state["keys"]
         seq = max(state["independent_highwater"],

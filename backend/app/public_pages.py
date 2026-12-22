@@ -222,7 +222,7 @@ reflected in the app's privacy summary.</p>
 「我的 → 删除账号」操作，或访问
 <a href="/delete-account">/delete-account</a> 网页删除；删除后账号、
 信件与记忆从现行系统立即删除、不可恢复，备份副本 30 天内覆盖，
-仅保留不含内容与邮箱的审计日志和汇总计数；订阅须另行在
+另保留不含邮箱与内容的最小删除标记（不透明设备编号及删除时间），用于防止恢复旧备份后账号数据复活；其余仅保留不含内容与邮箱的审计日志和汇总计数；订阅须另行在
 Google Play / App Store 取消，删号不会自动取消或退款。</p>
 """
     return _page("Slowfriend Privacy Policy", body)
@@ -323,7 +323,9 @@ remain (see the
 Play / App Store subscription — cancel it in the store first.</p>
 <p><strong>删除不可恢复。</strong>账号、邮箱、出生日期、信件、
 AI 回信、记忆将从现行系统立即删除，备份副本 30 天内覆盖；
-订阅须另行在应用商店取消。</p>
+另保留不含邮箱与内容的最小删除标记（不透明设备编号及删除
+时间），用于防止恢复旧备份后账号数据复活；订阅须另行在
+应用商店取消。</p>
 </div>
 
 <div class="card">

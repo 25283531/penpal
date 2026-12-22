@@ -56,7 +56,7 @@ from pathlib import Path
 from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
+from fastapi.responses import JSONResponse, FileResponse, HTMLResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 
 from . import (account_deletion, admin, billing, crisis, database,
@@ -109,6 +109,32 @@ app.add_middleware(
 )
 app.include_router(admin.router)
 app.include_router(billing.router)
+
+
+@app.middleware("http")
+async def tombstone_fail_closed_gate(request: Request, call_next):
+    """Fail-closed latch (dual-review P1): a committed tombstone
+    whose erase AND isolation both failed may leave its target
+    usable, so normal API traffic is refused until a replay
+    confirms every committed record erased or isolated. Health
+    and the web account-deletion retry stay reachable — the
+    retry is what settles the committed tombstone."""
+    if tombstones.fail_closed_reason() is not None:
+        path = request.url.path
+        allowed = path in ("/api/v1/health",
+                           "/api/v1/account-deletion",
+                           "/api/v1/account-deletion/request-code",
+                           "/privacy", "/delete-account")
+        if path.startswith("/api/") and not allowed:
+            logger.error(
+                "fail-closed gate refusing %s %s: %s",
+                request.method, path,
+                tombstones.fail_closed_reason())
+            return JSONResponse(
+                status_code=503,
+                content={"code": "deletion_pending",
+                         "detail": "服务暂时不可用，请稍后再试"})
+    return await call_next(request)
 
 
 @app.get("/", include_in_schema=False)
@@ -1154,10 +1180,32 @@ def _delete_account_or_404(device_id: str, email: str) -> dict:
         # pending, NOT done — never report success.
         raise ApiError(503, "deletion_pending",
                        "删除暂未完成，请稍后再试")
+    except tombstones.TombstoneIsolationFailed:
+        # Erase AND isolation failed: fail-closed latch is set,
+        # normal traffic is refused until recovery confirms.
+        # Do NOT claim the account is isolated.
+        logger.exception(
+            "account deletion erase+isolation failed; "
+            "fail-closed latched, tombstone pending")
+        raise ApiError(503, "deletion_pending",
+                       "删除暂未完成，请稍后再试")
+    except tombstones.TombstoneEraseFailed:
+        # Some committed record could not be erased (isolated).
+        # If THIS account is in fact gone, deletion completed;
+        # otherwise it is pending retry — never fake success.
+        if database.get_user_by_device(device_id) is None:
+            logger.info("account deleted (prior tombstone "
+                        "still pending isolation)")
+            return {"ok": True, "deleted": True}
+        logger.exception("account deletion erase failed; "
+                         "account isolated, tombstone pending")
+        raise ApiError(503, "deletion_pending",
+                       "删除暂未完成，请稍后再试")
     except Exception:
-        # Marker committed but the main-DB erase failed: the
-        # account is already isolated (tokens revoked) and the
-        # committed tombstone settles on retry / startup
+        # Marker committed but the main-DB erase failed; the
+        # target was isolated (tokens revoked — isolation
+        # failure raises TombstoneIsolationFailed above) and
+        # the committed tombstone settles on retry / startup
         # recovery. Still NOT success.
         logger.exception("account deletion erase failed; "
                          "account isolated, tombstone pending")
@@ -1557,7 +1605,9 @@ def delete_memory(memory_id: int,
     try:
         deleted = database.delete_memory_for_device(
             device_id, memory_id)
-    except tombstones.DeletionNotCommitted:
+    except (tombstones.DeletionNotCommitted,
+            tombstones.TombstoneIsolationFailed,
+            tombstones.TombstoneEraseFailed):
         raise ApiError(
             503, "deletion_pending",
             "deletion could not be confirmed yet; the memory has "
@@ -1577,7 +1627,9 @@ def delete_letter(letter_id: int,
     try:
         deleted = database.delete_letter_for_device(
             device_id, letter_id)
-    except tombstones.DeletionNotCommitted:
+    except (tombstones.DeletionNotCommitted,
+            tombstones.TombstoneIsolationFailed,
+            tombstones.TombstoneEraseFailed):
         raise ApiError(
             503, "deletion_pending",
             "deletion could not be confirmed yet and will "

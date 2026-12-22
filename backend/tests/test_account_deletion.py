@@ -493,3 +493,111 @@ def test_short_privacy_texts_disclose_deletion_marker():
         assert "不透明设备编号" in text
         assert "不含邮箱与内容" in text
         assert "防旧备份恢复" in text
+
+
+def test_earlier_committed_erase_failure_still_isolates_account():
+    """Dual-review P1: an earlier committed memory tombstone
+    whose erase keeps failing must not skip the later committed
+    account tombstone — the account deletion still commits, its
+    erase is attempted, and on failure the account is isolated
+    (old token dead), never left usable."""
+    from app import tombstones
+    reg = _register("earlier-fail@example.com")
+    seeded = _seed_account_data(reg["device_id"],
+                                "earlier-fail@example.com")
+    memory_id = seeded["memory_id"]
+    with database.connect() as conn:
+        conn.execute(
+            "CREATE TRIGGER fail_memory_delete BEFORE DELETE ON"
+            " memories BEGIN SELECT RAISE(ABORT, 'boom'); END")
+    try:
+        # Earlier committed record: memory tombstone commits,
+        # erase fails, memory isolated.
+        with pytest.raises(tombstones.TombstoneEraseFailed):
+            database.delete_memory_for_device(
+                reg["device_id"], memory_id)
+        # Account deletion behind the stuck record: still
+        # commits its own tombstone; erase also blocked by the
+        # memories trigger, so the account must be isolated.
+        r = client.post("/api/v1/account-deletion", json={
+            "email": "earlier-fail@example.com",
+            "password": "password123", "confirm": "DELETE"})
+        assert r.status_code == 503, r.text
+        assert r.json()["code"] == "deletion_pending"
+        # Account data intact (erase rolled back) but token dead.
+        assert database.get_user_by_email(
+            "earlier-fail@example.com") is not None
+        r = client.get("/api/v1/auth/me",
+                       headers=_auth(reg["token"]))
+        assert r.status_code == 401, r.text
+    finally:
+        with database.connect() as conn:
+            conn.execute("DROP TRIGGER fail_memory_delete")
+    # Fault cleared: web retry settles both tombstones.
+    r = client.post("/api/v1/account-deletion", json={
+        "email": "earlier-fail@example.com",
+        "password": "password123", "confirm": "DELETE"})
+    assert r.status_code == 200, r.text
+    _assert_account_gone(reg["device_id"],
+                         "earlier-fail@example.com", seeded)
+
+
+def test_erase_and_isolate_failure_latches_fail_closed():
+    """Dual-review P1: erase fails AND isolation fails -> not
+    silently swallowed. The fail-closed latch refuses normal
+    API traffic (health + web deletion retry stay reachable)
+    until a replay confirms deletion; then it clears."""
+    from app import tombstones
+    reg = _register("fail-closed@example.com")
+    _seed_account_data(reg["device_id"], "fail-closed@example.com")
+    with database.connect() as conn:
+        conn.execute(
+            "CREATE TRIGGER fail_user_delete3 BEFORE DELETE ON"
+            " users BEGIN SELECT RAISE(ABORT, 'boom'); END")
+        conn.execute(
+            "CREATE TRIGGER fail_device_update BEFORE UPDATE ON"
+            " devices BEGIN SELECT RAISE(ABORT, 'boom'); END")
+    try:
+        r = client.post("/api/v1/auth/delete-account",
+                        json={"password": "password123",
+                              "confirm": "DELETE"},
+                        headers=_auth(reg["token"]))
+        assert r.status_code == 503, r.text
+        assert tombstones.fail_closed_reason() is not None
+        # Normal traffic refused, even with the (unrevoked)
+        # token; health stays up for operators.
+        r = client.get("/api/v1/auth/me",
+                       headers=_auth(reg["token"]))
+        assert r.status_code == 503, r.text
+        assert r.json()["code"] == "deletion_pending"
+        r = client.get("/api/v1/health")
+        assert r.status_code == 200, r.text
+    finally:
+        with database.connect() as conn:
+            conn.execute("DROP TRIGGER fail_user_delete3")
+            conn.execute("DROP TRIGGER fail_device_update")
+    # Web retry settles the committed tombstone and clears
+    # the latch; normal traffic works again.
+    r = client.post("/api/v1/account-deletion", json={
+        "email": "fail-closed@example.com",
+        "password": "password123", "confirm": "DELETE"})
+    assert r.status_code == 200, r.text
+    assert tombstones.fail_closed_reason() is None
+    assert database.get_user_by_email(
+        "fail-closed@example.com") is None
+    reg2 = _register("after-fail-closed@example.com")
+    r = client.get("/api/v1/auth/me", headers=_auth(reg2["token"]))
+    assert r.status_code == 200, r.text
+
+
+def test_public_pages_chinese_disclose_deletion_marker():
+    """Public /privacy Chinese summary and /delete-account
+    Chinese note must disclose the minimal deletion marker,
+    matching the English text (dual-review P1)."""
+    for path in ("/privacy", "/delete-account"):
+        r = client.get(path)
+        assert r.status_code == 200, r.text
+        assert "最小删除标记" in r.text
+        assert "不透明设备编号" in r.text
+        assert "不含邮箱与内容" in r.text
+        assert "防止恢复旧备份后账号数据复活" in r.text
