@@ -5,11 +5,14 @@ client, no vendor SDKs. Server-side only; the Android app never sees keys.
 Keys/models come from the settings table (admin console /admin), never
 from env vars.
 
-Providers (only these four — NO Doubao, no other provider):
+Providers (only these five — NO Doubao, no other provider):
   qwen         阿里云千问 (DashScope compatible mode)
   hunyuan      腾讯混元
   siliconflow  硅基流动
   zhipu        智谱 GLM
+  deepinfra    DeepInfra (OpenAI-compatible; base URL verified
+               2026-12-22 against docs.deepinfra.com/quickstart:
+               https://api.deepinfra.com/v1/openai, Bearer key)
 
 The system prompt encodes the product rules; the output filter in
 content_filter.py enforces them again before anything is stored.
@@ -198,6 +201,7 @@ PROVIDER_NAMES: dict[str, str] = {
     "hunyuan": "腾讯混元",
     "siliconflow": "硅基流动",
     "zhipu": "智谱 GLM",
+    "deepinfra": "DeepInfra",
 }
 
 PROVIDER_BASE_URLS: dict[str, str] = {
@@ -205,6 +209,9 @@ PROVIDER_BASE_URLS: dict[str, str] = {
     "hunyuan": "https://api.hunyuan.cloud.tencent.com/v1",
     "siliconflow": "https://api.siliconflow.cn/v1",
     "zhipu": "https://open.bigmodel.cn/api/paas/v4",
+    # DeepInfra OpenAI-compatible base (docs.deepinfra.com):
+    # /chat/completions and /embeddings hang off this prefix.
+    "deepinfra": "https://api.deepinfra.com/v1/openai",
 }
 
 
@@ -247,6 +254,13 @@ def _provider_config(provider_id: str) -> dict:
             "api_key": get("siliconflow.api_key"),
             "model": get("llm.siliconflow.model"),
             "enabled": get("llm.siliconflow.enabled") == "1",
+        }
+    if provider_id == "deepinfra":
+        return {
+            "base_url": PROVIDER_BASE_URLS["deepinfra"],
+            "api_key": get("deepinfra.api_key"),
+            "model": get("llm.deepinfra.model"),
+            "enabled": get("llm.deepinfra.enabled") == "1",
         }
     return {
         "base_url": PROVIDER_BASE_URLS["zhipu"],

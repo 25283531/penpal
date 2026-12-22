@@ -9,8 +9,11 @@ Design (architecture v7.3 §4 / §2.1):
   OpenAI-compatible ``/embeddings`` endpoint are usable —
   SiliconFlow ``BAAI/bge-m3`` (1024-dim, multilingual; listed free
   on SiliconFlow's model page when checked 2026-12-22, rate limits
-  apply) and Alibaba DashScope ``text-embedding-v4`` (1024-dim
-  default, ~CNY 0.5/1M tokens Beijing list price when checked).
+  apply), DeepInfra ``BAAI/bge-m3`` (same 1024-dim model via its
+  OpenAI-compatible /embeddings endpoint; $0.010/1M tokens on
+  deepinfra.com when checked 2026-12-22) and Alibaba DashScope
+  ``text-embedding-v4`` (1024-dim default, ~CNY 0.5/1M tokens
+  Beijing list price when checked).
   Chat availability never implies embedding availability; hunyuan
   and zhipu are NOT embedding targets here. Switching provider or
   model invalidates stored vectors by (provider, model, version,
@@ -48,6 +51,7 @@ logger = logging.getLogger(__name__)
 # not listed here must never receive embedding traffic.
 EMBEDDING_PROVIDERS: dict[str, str] = {
     "siliconflow": "BAAI/bge-m3",
+    "deepinfra": "BAAI/bge-m3",
     "qwen": "text-embedding-v4",
 }
 EMBEDDING_DIMENSION = 1024
@@ -95,7 +99,8 @@ def resolve_embedding_target() -> dict:
     provider must be embedding-capable AND configured (enabled +
     key); it never silently falls back to another provider (same
     strictness as the Batch 3 review target). Empty provider =
-    auto: SiliconFlow first (bge-m3, cross-language), then Qwen.
+    auto: SiliconFlow first (bge-m3, cross-language), then
+    DeepInfra (same bge-m3), then Qwen.
     """
     if database.get_setting("embedding.enabled", "1") != "1":
         raise EmbeddingUnavailable("cloud embedding disabled in admin")

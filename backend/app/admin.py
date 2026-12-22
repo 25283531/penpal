@@ -436,10 +436,11 @@ def _validate_settings(values: dict) -> dict[str, str]:
             continue
         if key == "embedding.provider":
             val = str(raw).strip() if raw is not None else ""
-            if val and val not in ("siliconflow", "qwen"):
+            if val and val not in ("siliconflow", "deepinfra", "qwen"):
                 raise ApiError(
                     400, "unknown_embedding_provider",
-                    "embedding provider must be siliconflow or qwen "
+                    "embedding provider must be siliconflow, "
+                    "deepinfra or qwen "
                     "(only verified embedding endpoints)")
             cleaned[key] = val
         elif key == "embedding.timeout_seconds":

@@ -37,9 +37,11 @@ Provider configuration (independent of generation):
                           Only static pre-reviewed templates (the
                           crisis template) still send.
   review.provider         "" (auto) or one of qwen / hunyuan /
-                          siliconflow / zhipu — the same four
-                          providers already disclosed in the privacy
-                          policy; no new third party is introduced.
+                          siliconflow / zhipu / deepinfra — the
+                          providers disclosed in the privacy
+                          policy. DeepInfra as reviewer while
+                          generation runs elsewhere is true
+                          provider heterogeneity (定稿 §5.1).
   review.model            "" or a model id. Applies when
                           review.provider is set explicitly, or to
                           the same-provider fallback (below).

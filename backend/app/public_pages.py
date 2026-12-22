@@ -126,11 +126,11 @@ letters, distilled memories/persona summary, the character setting
 and your virtual-world display name are sent to the LLM provider
 configured on our server. The providers our server can use are
 SiliconFlow (硅基流动), Alibaba Cloud Qwen / DashScope (阿里云千问),
-Tencent Hunyuan (腾讯混元) and Zhipu GLM (智谱). Your email address,
+Tencent Hunyuan (腾讯混元), Zhipu GLM (智谱) and DeepInfra. Your email address,
 password and date of birth are not sent to the LLM provider.</li>
 <li><strong>Safety review of AI replies.</strong> Before an AI reply
 is delivered, the reply draft and a summary of the character's
-fixed setting are sent to an LLM provider — one of the same four
+fixed setting are sent to an LLM provider — one of the same
 providers listed above, which may be a different provider or model
 than the one that generated the reply — for an automated safety
 review (identity/relationship boundaries, fabricated biography,
@@ -145,8 +145,8 @@ terms and retention policy.</li>
 recall the right memories, the short text of a distilled memory
 and the text of your incoming letter may be sent — without your
 email, device id, or character identifiers — to an embedding
-provider (SiliconFlow BAAI/bge-m3 or Alibaba Cloud Qwen
-text-embedding-v4) which returns a numeric vector. The vector is
+provider (SiliconFlow or DeepInfra BAAI/bge-m3, or Alibaba Cloud
+Qwen text-embedding-v4) which returns a numeric vector. The vector is
 stored encrypted on our server and used only to rank your own
 memories for that character. Highly sensitive memories (health
 facts, emotion notes, crisis-related content) are never sent for
@@ -243,8 +243,8 @@ reflected in the app's privacy summary.</p>
 昵称、国家/省份、信件与 AI 回信、由信件提炼的记忆、设备编号、
 订阅状态及安全日志（IP 与时间）。生成回信时，信件、相关记忆与
 昵称会发送给服务器配置的大模型服务商（硅基流动、阿里云千问、
-腾讯混元、智谱之一）；邮箱、密码、出生日期不会发给大模型服务商。
-回信交付前，回信草稿与人物定稿摘要会发送给上述四家大模型服务商之一（可能与生成回信的服务商或模型不同）做自动安全审核（身份/关系边界、编造经历、专业建议边界）；你的来信、记忆、邮箱与出生日期不会发给审核服务商，审核结果只保留聚合计数、不存草稿与审核理由，审核无法完成时回信暂停重试、绝不未经审核发送。为召回相关记忆，记忆短文本与来信文本可能不带邮箱、设备编号与人物标识，发送给向量服务商（硅基流动 BAAI/bge-m3 或阿里云千问 text-embedding-v4）生成数字向量；向量加密存于本服务器、仅用于为该人物排序你的记忆。高敏感记忆（健康、情绪、危机相关）不发送向量化。你可在 App 内按人物关闭云端向量：关闭后停止新请求、回退关键词召回，已存向量默认删除（你明确选择保留除外）。删除记忆或注销账号会删除本服务器的向量，但无法撤回服务商已处理的数据，其保留按服务商条款。
+腾讯混元、智谱、DeepInfra 之一）；邮箱、密码、出生日期不会发给大模型服务商。
+回信交付前，回信草稿与人物定稿摘要会发送给上述大模型服务商之一（可能与生成回信的服务商或模型不同）做自动安全审核（身份/关系边界、编造经历、专业建议边界）；你的来信、记忆、邮箱与出生日期不会发给审核服务商，审核结果只保留聚合计数、不存草稿与审核理由，审核无法完成时回信暂停重试、绝不未经审核发送。为召回相关记忆，记忆短文本与来信文本可能不带邮箱、设备编号与人物标识，发送给向量服务商（硅基流动 / DeepInfra BAAI/bge-m3 或阿里云千问 text-embedding-v4）生成数字向量；向量加密存于本服务器、仅用于为该人物排序你的记忆。高敏感记忆（健康、情绪、危机相关）不发送向量化。你可在 App 内按人物关闭云端向量：关闭后停止新请求、回退关键词召回，已存向量默认删除（你明确选择保留除外）。删除记忆或注销账号会删除本服务器的向量，但无法撤回服务商已处理的数据，其保留按服务商条款。
 验证码邮件经邮件服务商（目前为 Resend）发送。传输加密，信件与
 记忆在服务端加密保存，管理员日常只能看汇总数字，解密查看须用
 密钥文件并强制记审计日志。我们不出售数据、不投放广告。结束关系

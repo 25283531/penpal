@@ -715,10 +715,19 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "llm.siliconflow.enabled": "1",
     "llm.zhipu.model": "glm-4-flash",
     "llm.zhipu.enabled": "1",
+    # DeepInfra default: DeepSeek-V3 (non-thinking, strong zh/en;
+    # $0.32 in / $0.89 out per 1M tokens on deepinfra.com model
+    # catalog when checked 2026-12-22). No key = not configured,
+    # so this default never sends traffic until the admin fills
+    # deepinfra.api_key. Cheap review alternative:
+    # meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo ($0.02/$0.04).
+    "llm.deepinfra.model": "deepseek-ai/DeepSeek-V3",
+    "llm.deepinfra.enabled": "1",
     "dashscope.api_key": "",
     "hunyuan.api_key": "",
     "siliconflow.api_key": "",
     "zhipu.api_key": "",
+    "deepinfra.api_key": "",
     "smtp.host": "smtp.qiye.aliyun.com",
     "smtp.port": "465",
     "smtp.ssl": "1",
@@ -752,6 +761,7 @@ SECRET_SETTINGS = {
     "hunyuan.api_key",
     "siliconflow.api_key",
     "zhipu.api_key",
+    "deepinfra.api_key",
     "smtp.password",
 }
 
