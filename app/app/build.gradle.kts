@@ -123,6 +123,12 @@ android {
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
+    // Explicit Fragment >= 1.3: transitive deps otherwise resolve an
+    // older Fragment and lintVital (release bundle) fails with
+    // InvalidFragmentVersionForActivityResult on MainActivity's
+    // registerForActivityResult. Surfaced by the first CI
+    // bundlePlayRelease run (50974259330); debug builds never ran it.
+    implementation(libs.androidx.fragment.ktx)
 
     // Compose BOM
     implementation(platform(libs.androidx.compose.bom))
