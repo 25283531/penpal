@@ -9,8 +9,12 @@ interaction_personality live ONLY in the system prompt (llm.py) —
 they used to be duplicated here, wasting ~30% of input tokens and
 diluting the interaction constraint.
 
-Memory selection is keyword-overlap based (no embeddings / vector
-DB): English word tokens, Chinese character bigrams. Building the
+Memory selection is hybrid (Batch 4, 定稿 §4): encrypted-vector
+semantic similarity when available, keyword overlap (English word
+tokens, Chinese character bigrams) always, plus importance /
+recency / confidence. No embedding (provider down, user opted
+out, sensitive memory) falls back to keyword scoring and never
+fails the reply. Building the
 context registers nothing: replies.py registers the recall exactly
 once after the reply is generated, and only memories the reply
 actually cites gain importance (see database.touch_memories and
@@ -24,7 +28,7 @@ import math
 import re
 from datetime import date
 
-from . import database, eligibility
+from . import database, eligibility, embeddings
 from .lang import EN, detect_language
 
 MEMORY_INJECT_LIMIT = 12
@@ -68,48 +72,169 @@ def relevance(memory_text: str, query_text: str) -> float:
     return min(1.0, overlap / math.sqrt(len(m)))
 
 
+# Hybrid weights (定稿 §4 initial experiment values, config
+# constants to tune after Batch 4 probes): semantic + keyword +
+# importance + recency + confidence, each normalised to [0, 1].
+W_SEMANTIC = 0.35
+W_KEYWORD = 0.20
+W_IMPORTANCE = 0.15
+W_RECENCY = 0.15
+W_CONFIDENCE = 0.15
+CONFIDENCE_SCORE = {"high": 1.0, "medium": 0.6, "low": 0.3}
+ANCHOR_TOKEN_BUDGET = 800
+INSIGHT_LIMIT = 1
+
+
 def _recency_factor(memory: dict, today: date | None = None) -> float:
-    """1.0 for a memory created today, decaying to ~0.3 at 180 days."""
+    """Recency by kind (定稿 §4): profile/milestone facts do not
+    decay with age; plans and progress are time-sensitive; the
+    rest decay to ~0.3 at 180 days."""
+    kind = memory.get("kind")
+    if kind in ("profile", "milestone"):
+        return 1.0
     raw = str(memory.get("created_at") or "")[:10]
     try:
         created = date.fromisoformat(raw)
     except ValueError:
         return 0.5
     age = max(0, ((today or date.today()) - created).days)
+    if kind in ("progress", "note"):
+        return max(0.1, 1.0 / (1.0 + age / 30.0))
     return max(0.3, 1.0 / (1.0 + age / 60.0))
 
 
-def memory_score(memory: dict, query_text: str) -> float:
-    return (0.45 * float(memory.get("importance") or 0.5)
-            + 0.45 * relevance(memory.get("text") or "", query_text)
-            + 0.10 * _recency_factor(memory))
+def memory_score(memory: dict, query_text: str,
+                 semantic: float | None = None) -> float:
+    """Hybrid score in [0, 1]. ``semantic=None`` (no vector for
+    this memory or no query vector) redistributes the semantic
+    weight onto keyword overlap, so keyword-only memories are
+    scored on the same scale instead of being systematically
+    demoted below every vectorised one."""
+    keyword = relevance(memory.get("text") or "", query_text)
+    if semantic is None:
+        semantic_part = (W_SEMANTIC + W_KEYWORD) * keyword
+    else:
+        semantic_part = W_SEMANTIC * semantic + W_KEYWORD * keyword
+    score = (semantic_part
+             + W_IMPORTANCE * float(memory.get("importance") or 0.5)
+             + W_RECENCY * _recency_factor(memory)
+             + W_CONFIDENCE * CONFIDENCE_SCORE.get(
+                 memory.get("confidence") or "medium", 0.6))
+    # Qualification penalties (定稿 §4): a disputed fact is conflict
+    # background, never a settled fact; an expired plan is past.
+    # Neither may win current-fact rank on similarity alone.
+    if memory.get("status") == "disputed":
+        score *= 0.5
+    valid_until = memory.get("valid_until")
+    if valid_until and str(valid_until)[:10] < date.today().isoformat():
+        score *= 0.5
+    return score
+
+
+def _anchor_tokens(memory: dict) -> int:
+    # Rough token estimate: CJK ~1 token/char, Latin ~1/4.
+    text = memory.get("text") or ""
+    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+    return cjk + (len(text) - cjk) // 4 + 4
 
 
 def select_memories(memories: list[dict], query_text: str,
-                    limit: int = MEMORY_INJECT_LIMIT) -> list[dict]:
-    """Pick the memories to inject: relevance + importance + recency,
-    with exploration slots reserved for the newest never-recalled
-    memories so fresh memories can enter the set instead of the
-    oldest top set occupying it forever."""
-    if len(memories) <= limit:
-        return sorted(memories, key=lambda m: -memory_score(m, query_text))
-    ranked = sorted(memories, key=lambda m: -memory_score(m, query_text))
-    explore_pool = [m for m in memories if not m.get("recall_count")]
-    explore_pool.sort(key=lambda m: str(m.get("created_at") or ""),
-                      reverse=True)
+                    limit: int = MEMORY_INJECT_LIMIT,
+                    query_vector: list[float] | None = None,
+                    vectors: dict[int, list[float]] | None = None,
+                    ) -> list[dict]:
+    """Pick the memories to inject (定稿 §4 quotas): anchor
+    residence first (lifecycle-valid, hard cap 5, token budget),
+    then hybrid-ranked recall to ``limit`` including 2 exploration
+    slots for the newest never-recalled memories, insight at most
+    1. Disabled / inactive-status memories never inject, whatever
+    the caller passed in."""
+    pool = [m for m in memories
+            if not m.get("disabled")
+            and (m.get("status") or "active") not in (
+                "superseded", "historical", "resolved")]
+    vectors = vectors or {}
+
+    def score(m: dict) -> float:
+        semantic = None
+        if query_vector is not None:
+            vector = vectors.get(m.get("current_revision_id"))
+            if vector is not None:
+                semantic = embeddings.cosine(query_vector, vector)
+        return memory_score(m, query_text, semantic)
+
+    ranked = sorted(pool, key=lambda m: -score(m))
     selected: list[dict] = []
     seen: set[int] = set()
-    for m in explore_pool[:MEMORY_EXPLORE_SLOTS]:
+    insights = 0
+
+    def take(m: dict) -> bool:
+        nonlocal insights
+        if m["id"] in seen or len(selected) >= limit:
+            return False
+        if m.get("kind") == "insight" and insights >= INSIGHT_LIMIT:
+            return False
         selected.append(m)
         seen.add(m["id"])
+        if m.get("kind") == "insight":
+            insights += 1
+        return True
+
+    # Anchor residence: persisted flag AND lifecycle-valid now
+    # (a fact superseded/disputed/expired since the last refresh
+    # must not ride its stale flag into context).
+    anchors = [m for m in ranked
+               if m.get("anchor") and database.anchor_eligible(m)]
+    anchors.sort(key=lambda m: (
+        -float(m.get("importance") or 0),
+        ))
+    budget = ANCHOR_TOKEN_BUDGET
+    for m in anchors[:database.ANCHOR_MAX]:
+        cost = _anchor_tokens(m)
+        if cost > budget and selected:
+            continue
+        budget -= cost
+        take(m)
+    # Exploration slots: newest never-recalled, so fresh memories
+    # can enter instead of the oldest top set occupying it forever.
+    explore_pool = [m for m in pool if not m.get("recall_count")]
+    explore_pool.sort(key=lambda m: str(m.get("created_at") or ""),
+                      reverse=True)
+    for m in explore_pool[:MEMORY_EXPLORE_SLOTS]:
+        take(m)
     for m in ranked:
         if len(selected) >= limit:
             break
-        if m["id"] not in seen:
-            selected.append(m)
-            seen.add(m["id"])
-    selected.sort(key=lambda m: -memory_score(m, query_text))
+        take(m)
+    selected.sort(key=lambda m: -score(m))
     return selected
+
+
+def _hybrid_inputs(device_id: str, character_id: str,
+                   query_text: str):
+    """(query_vector, vectors) for recall, or (None, {}) for pure
+    keyword. Honours the per-user cloud-embedding switch; any
+    provider failure degrades to keyword and is counted, never
+    raised into reply generation."""
+    try:
+        if not database.memory_embedding_enabled(
+                device_id, character_id):
+            return None, {}
+        target = embeddings.resolve_embedding_target()
+        vectors = embeddings.load_vectors(
+            device_id, character_id, target)
+        if not vectors:
+            # Nothing vectorised yet: do not spend a query call.
+            embeddings._count(embeddings.COUNT_FALLBACK)
+            return None, {}
+        query_vector, _ = embeddings.embed_query(query_text, target)
+        if query_vector is None:
+            embeddings._count(embeddings.COUNT_FALLBACK)
+            return None, {}
+        return query_vector, vectors
+    except Exception:
+        embeddings._count(embeddings.COUNT_FALLBACK)
+        return None, {}
 
 
 def cited_memory_ids(memories: list[dict], reply_text: str) -> list[int]:
@@ -289,7 +414,11 @@ def build_reply_context_with_memories(
     else:
         pool = eligibility.filter_eligible_memories(
             database.list_memories(device_id, character_id))
-        memories = select_memories(pool, query_text)
+        query_vector, vectors = _hybrid_inputs(
+            device_id, character_id, query_text)
+        memories = select_memories(
+            pool, query_text, query_vector=query_vector,
+            vectors=vectors)
         if memories:
             lines = []
             for m in memories:
@@ -354,7 +483,11 @@ def build_reply_context_dict(device_id: str, character_id: str,
     else:
         pool = eligibility.filter_eligible_memories(
             database.list_memories(device_id, character_id))
-        memories = select_memories(pool, query_text)
+        query_vector, vectors = _hybrid_inputs(
+            device_id, character_id, query_text)
+        memories = select_memories(
+            pool, query_text, query_vector=query_vector,
+            vectors=vectors)
     summary = _eligible_summary(device_id, character_id, persona["summary"])
     char = database.get_character(character_id) or {}
     return {

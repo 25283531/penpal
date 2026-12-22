@@ -38,7 +38,7 @@ import os
 import threading
 from datetime import datetime, timezone
 
-from . import database, evolution
+from . import database, embeddings, evolution
 from .replies import process_all_due_replies
 
 logger = logging.getLogger("penpal.scheduler")
@@ -97,6 +97,20 @@ def run_scheduled_pass(day: str | None = None, process_fn=None) -> dict:
             "processed": 0, "resolved": 0, "failed": 0, "skipped": 0,
             "memories_added": 0, "error": str(e)[:500],
         }
+    # Batch 4: embedding backfill + anchor refresh every pass,
+    # bounded; failures counted, never kill the pass, and reply
+    # generation above never waits on embeddings.
+    try:
+        result["embedding_backfill"] = \
+            embeddings.process_embedding_backfill()
+    except Exception as e:  # noqa: BLE001
+        logger.exception("embedding backfill failed")
+        result["embedding_backfill"] = {"error": str(e)[:500]}
+    try:
+        result["anchors"] = database.refresh_all_anchors()
+    except Exception as e:  # noqa: BLE001
+        logger.exception("anchor refresh failed")
+        result["anchors"] = {"error": str(e)[:500]}
     # Safety net for deletion_pending memories whose blocking
     # source recovered through a path with no deletion event:
     # re-evaluate every pass (idempotent, one scan when empty).

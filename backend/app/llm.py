@@ -346,6 +346,50 @@ def _call_provider(provider_id: str, messages: list[dict],
             f"unexpected {provider_id} response: {resp.text[:300]}") from e
 
 
+def call_embeddings(provider_id: str, model: str, texts: list[str],
+                    timeout: float = 5.0,
+                    dimension: int | None = None) -> list[list[float]]:
+    """One OpenAI-compatible /embeddings call (Batch 4).
+
+    Only app/embeddings.py decides which providers may receive
+    embedding traffic; this is the transport. Raises
+    _ProviderCallFailed on HTTP error / timeout / bad body — the
+    caller owns bounded retries and keyword fallback. The payload
+    carries only the texts and model: no user/device identifiers.
+    """
+    cfg = _provider_config(provider_id)
+    url = f"{cfg['base_url'].rstrip('/')}/embeddings"
+    headers = {
+        "Authorization": f"Bearer {cfg['api_key']}",
+        "Content-Type": "application/json",
+    }
+    payload: dict = {"model": model, "input": texts,
+                     "encoding_format": "float"}
+    if dimension and provider_id == "qwen":
+        # DashScope text-embedding-v3/v4 accept an explicit
+        # dimension; bge-m3 is fixed at 1024 and rejects extras
+        # on some gateways, so it is only sent where documented.
+        payload["dimensions"] = dimension
+    try:
+        with httpx.Client(timeout=timeout, trust_env=False) as client:
+            resp = client.post(url, headers=headers, json=payload)
+    except httpx.HTTPError as e:
+        raise _ProviderCallFailed(
+            f"{provider_id} embeddings request failed: {e}") from e
+    if resp.status_code != 200:
+        raise _ProviderCallFailed(
+            f"{provider_id} embeddings API returned HTTP "
+            f"{resp.status_code}: {resp.text[:300]}")
+    try:
+        data = resp.json()["data"]
+        ordered = sorted(data, key=lambda d: d.get("index", 0))
+        return [list(d["embedding"]) for d in ordered]
+    except (KeyError, IndexError, TypeError, ValueError) as e:
+        raise _ProviderCallFailed(
+            f"unexpected {provider_id} embeddings response: "
+            f"{resp.text[:300]}") from e
+
+
 def _require_explicit_provider(provider_id: str,
                                model: str | None = None) -> None:
     """An explicitly named provider must be usable as named.

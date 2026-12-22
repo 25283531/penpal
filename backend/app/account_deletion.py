@@ -62,6 +62,8 @@ from . import database, tombstones
 # memories.current_revision_id references revisions (circular FK,
 # broken by NULLing the pointer before deleting revisions).
 _MEMORY_CHILD_TABLES = (
+    "memory_embeddings",
+    "memory_anchor_events",
     "memory_usage",
     "memory_sources",
     "correction_log",

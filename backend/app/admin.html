@@ -305,6 +305,21 @@
         <input type="number" id="set-review.timeout_seconds" min="2" max="30">
         <br><button class="btn" data-save="review">保存语义审核配置</button>
 
+        <h3>记忆向量（混合召回）</h3>
+        <p class="muted">记忆短文本与来信查询文本会发送给向量供应商（仅硅基流动 BAAI/bge-m3 或千问 text-embedding-v4，不带用户/设备标识；高敏感记忆不发送）。向量加密存本机，召回时内存解密评分。供应商留空=自动（先硅基流动后千问）；指定未配置供应商时回退关键词召回（不静默换家）；关闭后停止新请求、纯关键词召回。用户也可在 App 内按人物关闭云端向量，关闭默认删除已存向量。</p>
+        <label class="check"><input type="checkbox" id="set-embedding.enabled">开启云端记忆向量（默认开）</label>
+        <label>向量供应商（留空=自动）</label>
+        <select id="set-embedding.provider">
+          <option value="">自动（硅基流动 → 千问）</option>
+          <option value="siliconflow">硅基流动 BAAI/bge-m3</option>
+          <option value="qwen">千问 text-embedding-v4</option>
+        </select>
+        <label>向量模型（留空=供应商默认；换模型后旧向量自动重算、不混用）</label>
+        <input type="text" id="set-embedding.model" placeholder="BAAI/bge-m3 / text-embedding-v4">
+        <label>向量超时（秒，1–30）</label>
+        <input type="number" id="set-embedding.timeout_seconds" min="1" max="30">
+        <br><button class="btn" data-save="embedding">保存记忆向量配置</button>
+
         <h3><span class="no">二</span>商店收费配置状态</h3>
         <p class="muted">只显示环境变量 / 配置项是否已配置，绝不回显密钥值。未配置的商店无法校验收据，订阅不会生效。</p>
         <div id="store-config"><p class="muted">加载中…</p></div>
@@ -552,6 +567,10 @@ async function loadSettings() {
   setVal("set-review.provider", "review.provider");
   setVal("set-review.model", "review.model");
   setVal("set-review.timeout_seconds", "review.timeout_seconds");
+  setVal("set-embedding.enabled", "embedding.enabled", true);
+  setVal("set-embedding.provider", "embedding.provider");
+  setVal("set-embedding.model", "embedding.model");
+  setVal("set-embedding.timeout_seconds", "embedding.timeout_seconds");
   setVal("set-smtp.host", "smtp.host");
   setVal("set-smtp.port", "smtp.port");
   setVal("set-smtp.ssl", "smtp.ssl", true);
@@ -712,6 +731,8 @@ document.querySelectorAll("[data-save]").forEach(btn => btn.addEventListener("cl
       await saveSettings(keys);
     } else if (tab === "review") {
       await saveSettings([["set-review.enabled", "review.enabled", true], ["set-review.provider", "review.provider"], ["set-review.model", "review.model"], ["set-review.timeout_seconds", "review.timeout_seconds"]]);
+    } else if (tab === "embedding") {
+      await saveSettings([["set-embedding.enabled", "embedding.enabled", true], ["set-embedding.provider", "embedding.provider"], ["set-embedding.model", "embedding.model"], ["set-embedding.timeout_seconds", "embedding.timeout_seconds"]]);
     } else if (tab === "smtp") {
       await saveSettings([["set-smtp.host", "smtp.host"], ["set-smtp.port", "smtp.port"], ["set-smtp.ssl", "smtp.ssl", true], ["set-smtp.user", "smtp.user"], ["set-smtp.from", "smtp.from"], ["set-smtp.password", "smtp.password"]]);
     } else if (tab === "memory") {
