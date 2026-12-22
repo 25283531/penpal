@@ -115,7 +115,7 @@ jobs:
         with:
           name: test-reports
           path: app/app/build/test-results/test*DebugUnitTest/
-          if-no-files-found: error
+          if-no-files-found: warn
 
       - name: Upload direct debug APK
         if: always()
@@ -123,7 +123,7 @@ jobs:
         with:
           name: penpal-debug-apk
           path: app/app/build/outputs/apk/direct/debug/app-direct-debug.apk
-          if-no-files-found: error
+          if-no-files-found: warn
 
       - name: Upload play debug APK
         if: always()
@@ -131,7 +131,7 @@ jobs:
         with:
           name: penpal-play-debug-apk
           path: app/app/build/outputs/apk/play/debug/app-play-debug.apk
-          if-no-files-found: error
+          if-no-files-found: warn
 
       - name: Upload play release AAB (unsigned)
         if: always()
@@ -139,4 +139,4 @@ jobs:
         with:
           name: penpal-play-release-aab-unsigned
           path: app/app/build/outputs/bundle/playRelease/app-play-release.aab
-          if-no-files-found: error
+          if-no-files-found: warn

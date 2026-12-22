@@ -190,8 +190,13 @@ class BillingManager(
             return
         }
         if (existing != null) return // connection already in flight
-        // Play Billing Library 8.x (8.3.0; Play requires 8.0.0+ for
-        // new submissions). Migration from 7.1.1: the removed APIs
+        // Play Billing Library 8.x (8.0.0; Play requires 8.0.0+ for
+        // new submissions). 8.0.0 rather than a later 8.x on purpose:
+        // billing-ktx 8.3.0 is compiled with Kotlin 2.2 (metadata
+        // 2.2.0) and does not compile under this project's Kotlin
+        // 2.0.21 (CI run 50973558112); taking it would force a
+        // Kotlin/KSP/Compose cascade into this batch. Revisit when
+        // Kotlin is upgraded for its own sake. Migration from 7.1.1: the removed APIs
         // (parameterless enablePendingPurchases, querySkuDetailsAsync,
         // queryPurchaseHistoryAsync, the String-skuType
         // queryPurchasesAsync overload) were never used here — this
