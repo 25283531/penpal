@@ -20,7 +20,8 @@ never touch this module.
 
 Role assignment settings (empty = legacy provider/model fields):
   generation.entry / review.entry / embedding.entry /
-  rerank.entry  -> entry id from the registry.
+  rerank.entry / crisis_judge1.entry / crisis_judge2.entry
+  -> entry id from the registry.
 
 Legacy behaviour is preserved exactly when models_json is empty
 and no role entry is set: entries are synthesised from the
@@ -34,9 +35,11 @@ from . import database
 
 BEIJING = timezone(timedelta(hours=8))
 KINDS = ("chat", "embedding", "rerank")
-ROLES = ("generation", "review", "embedding", "rerank")
+ROLES = ("generation", "review", "embedding", "rerank",
+         "crisis_judge1", "crisis_judge2")
 ROLE_KIND = {"generation": "chat", "review": "chat",
-             "embedding": "embedding", "rerank": "rerank"}
+             "embedding": "embedding", "rerank": "rerank",
+             "crisis_judge1": "chat", "crisis_judge2": "chat"}
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 

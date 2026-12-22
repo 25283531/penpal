@@ -189,6 +189,42 @@ def crisis_resources(region: str | None = None,
     return CRISIS_RESOURCES.get(key, _GENERIC_RESOURCES)
 
 
+# Ambiguous bare words: may be news/fiction/third-party discussion.
+# Only these (with NO explicit first-person phrase) may go to dual
+# intent adjudication; everything else is explicit and direct.
+_AMBIGUOUS_CN = ["自杀", "自尽", "轻生", "自残", "割腕", "跳楼", "遗书"]
+_AMBIGUOUS_EN = ["suicide", "suicidal", "self-harm", "self harm",
+                 "self-harming", "self harming"]
+_EXPLICIT_PATTERNS = [
+    r"我[^。！？!?]{0,12}(想|要|打算|准备|决定|计划)[^。！？!?]{0,8}(自杀|自尽|轻生|自残|割腕|跳楼|结束)",
+    r"(我的|我写了|我留了|我准备了)[^。！？!?]{0,6}遗书",
+    r"\bi\b[^.!?]{0,30}\b(suicide|suicidal|self[- ]harm)\b",
+    r"\bmy suicide note\b",
+]
+
+def crisis_class(text: str) -> str:
+    """'none' | 'ambiguous' | 'explicit'. Explicit = direct template,
+    never model-adjudicated. Ambiguous = bare-word hit only."""
+    if not detect_crisis(text):
+        return "none"
+    clean = _normalize(text)
+    compact = clean.replace(" ", "")
+    for neg in _NEGATIONS:
+        clean = clean.replace(neg, " ")
+        compact = compact.replace(neg.replace(" ", ""), "")
+    explicit_cn = [p for p in _CRISIS_PHRASES_CN if p not in _AMBIGUOUS_CN]
+    explicit_en = [p for p in _CRISIS_PHRASES_EN if p not in _AMBIGUOUS_EN]
+    if any(p in compact for p in explicit_cn):
+        return "explicit"
+    noapos = clean.replace("'", "")
+    if any(p in clean or p.replace("'", "") in noapos for p in explicit_en):
+        return "explicit"
+    if any(re.search(pat, clean) or re.search(pat, compact)
+           for pat in _EXPLICIT_PATTERNS):
+        return "explicit"
+    return "ambiguous"
+
+
 def contains_crisis_content(text: str | None) -> bool:
     """True if stored text carries crisis expression or our template.
 

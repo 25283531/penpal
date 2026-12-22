@@ -444,7 +444,8 @@ def _validate_settings(values: dict) -> dict[str, str]:
             cleaned[key] = (json.dumps(entries, ensure_ascii=False)
                             if entries else "")
         elif key in ("generation.entry", "review.entry",
-                     "embedding.entry", "rerank.entry"):
+                     "embedding.entry", "rerank.entry",
+                     "crisis_judge1.entry", "crisis_judge2.entry"):
             cleaned[key] = str(raw).strip() if raw is not None else ""
         elif key == "llm.idle_batch_limit":
             try:
@@ -475,6 +476,23 @@ def _validate_settings(values: dict) -> dict[str, str]:
                 raise ApiError(400, "invalid_embedding_timeout",
                                "embedding timeout must be 1-30 seconds")
             cleaned[key] = str(n)
+        elif key in ("crisis.judge1.provider",
+                     "crisis.judge2.provider"):
+            val = str(raw).strip() if raw is not None else ""
+            if val and val not in PROVIDER_NAMES:
+                raise ApiError(400, "unknown_llm_provider",
+                               f"unknown crisis judge provider: {val}")
+            cleaned[key] = val
+        elif key == "crisis.intent_timeout_seconds":
+            try:
+                n = int(raw)
+            except (TypeError, ValueError):
+                raise ApiError(400, "invalid_crisis_intent_timeout",
+                               "crisis intent timeout must be an integer")
+            if not 1 <= n <= 5:
+                raise ApiError(400, "invalid_crisis_intent_timeout",
+                               "crisis intent timeout must be 1-5 seconds")
+            cleaned[key] = str(n)
         elif key == "review.provider":
             val = str(raw).strip() if raw is not None else ""
             if val and val not in PROVIDER_NAMES:
@@ -487,9 +505,9 @@ def _validate_settings(values: dict) -> dict[str, str]:
             except (TypeError, ValueError):
                 raise ApiError(400, "invalid_review_timeout",
                                "review timeout must be an integer")
-            if not 2 <= n <= 30:
+            if not 1 <= n <= 5:
                 raise ApiError(400, "invalid_review_timeout",
-                               "review timeout must be 2-30 seconds")
+                               "review timeout must be 1-5 seconds")
             cleaned[key] = str(n)
         elif key == "llm.default_provider":
             val = str(raw).strip()

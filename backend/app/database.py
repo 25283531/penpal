@@ -553,6 +553,19 @@ CREATE TABLE IF NOT EXISTS review_attempts (
     next_retry_at TEXT,
     updated_at TEXT NOT NULL
 );
+-- Crisis-intent dual adjudication verdict per user letter
+-- (app/crisis_intent.py). Verdict + judge provider/model ids +
+-- rounds only — never letter text, never judge reasons.
+CREATE TABLE IF NOT EXISTS crisis_intent_verdicts (
+    letter_id INTEGER PRIMARY KEY,
+    verdict TEXT NOT NULL CHECK (verdict IN ('crisis', 'harmless')),
+    provider1 TEXT NOT NULL DEFAULT '',
+    model1 TEXT NOT NULL DEFAULT '',
+    provider2 TEXT NOT NULL DEFAULT '',
+    model2 TEXT NOT NULL DEFAULT '',
+    rounds INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
 -- M1: email accounts (one device_id bound per user, created at registration)
 CREATE TABLE IF NOT EXISTS users (
     email TEXT PRIMARY KEY,
@@ -764,6 +777,20 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "review.entry": "",
     "embedding.entry": "",
     "rerank.entry": "",
+    # Crisis-intent dual adjudication (app/crisis_intent.py): a
+    # sensitive-phrase hit is judged in parallel by two judges on
+    # different providers/models; both must say harmless, else the
+    # crisis template (fail-closed). Empty judge provider/model =
+    # auto-pick two configured providers. Disabling restores
+    # keyword-only crisis behaviour, never disables the protocol.
+    "crisis.intent_enabled": "1",
+    "crisis.intent_timeout_seconds": "5",
+    "crisis.judge1.provider": "",
+    "crisis.judge1.model": "",
+    "crisis.judge2.provider": "",
+    "crisis.judge2.model": "",
+    "crisis_judge1.entry": "",
+    "crisis_judge2.entry": "",
     "admin.password_hash": "",
 }
 
@@ -5088,6 +5115,12 @@ def _erase_letter_and_reevaluate(letter_id: int) -> dict:
                 conn.execute(
                     "DELETE FROM review_attempts WHERE letter_id = ?",
                     (letter_id,))
+            if conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table'"
+                    " AND name='crisis_intent_verdicts'").fetchone():
+                conn.execute(
+                    "DELETE FROM crisis_intent_verdicts"
+                    " WHERE letter_id = ?", (letter_id,))
             conn.execute("DELETE FROM letters WHERE id = ?",
                          (letter_id,))
             result["letter_deleted"] = True
