@@ -1149,6 +1149,11 @@ def _delete_account_or_404(device_id: str, email: str) -> dict:
         counts = account_deletion.delete_account(device_id, email)
     except LookupError:
         raise ApiError(404, "account_not_found", "account not found")
+    except tombstones.DeletionNotCommitted:
+        # Independent deletion ledger unreachable: deletion is
+        # pending, NOT done — never report success.
+        raise ApiError(503, "deletion_not_committed",
+                       "删除暂未完成，请稍后再试")
     # Counts only — never the email or device id — so the log proves
     # a deletion happened without retaining who it was.
     logger.info("account deleted: %s", counts)
@@ -1156,19 +1161,33 @@ def _delete_account_or_404(device_id: str, email: str) -> dict:
 
 
 @app.post("/api/v1/auth/delete-account")
-def auth_delete_account(body: DeleteAccountIn,
+def auth_delete_account(body: DeleteAccountIn, request: Request,
                         device_id: str = Depends(get_current_device)):
     """In-app account deletion (Play requirement): authenticated,
     password re-auth, typed confirmation, then hard delete. The
-    bearer token dies with the device row."""
+    token dies with the device row. Password attempts share the
+    email-login lockout, so a leaked token cannot be used to
+    brute-force the password."""
     _require_delete_confirmation(body.confirm)
     user = database.get_user_by_device(device_id)
     if not user:
         raise ApiError(
             400, "account_email_not_bound",
             "该账号未绑定邮箱，请先注册邮箱账号")
+    ip = _client_ip(request)
+    retry_after = database.login_lock_retry_after(
+        "email", ip, user["email"], EMAIL_LOCK_MAX_FAILURES,
+        EMAIL_LOCK_SECONDS,
+    )
+    if retry_after:
+        raise ApiError(
+            429, "rate_limited", "尝试次数过多，请稍后再试",
+            headers={"Retry-After": str(retry_after)},
+        )
     if not email_auth.verify_password(body.password, user["password_hash"]):
+        database.record_login_failure("email", ip, user["email"])
         raise ApiError(401, "current_password_wrong", "当前密码错误")
+    database.clear_login_failures("email", ip, user["email"])
     return _delete_account_or_404(device_id, user["email"])
 
 

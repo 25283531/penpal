@@ -10,7 +10,22 @@ summaries, relationships, points, unlocks, enclosed-photo records,
 consolidation state and applied-ledger rows, subscriptions,
 verification codes, send/login logs, referrals and merge records —
 plus the crisis-eligibility / lineage records that reference the
-deleted letters, memories and persona summaries.
+deleted letters, memories and persona summaries, and the Batch 2
+memory child tables (memory_usage / memory_sources / correction_log
+/ memory_control_events / memory_anchor / memory_revisions /
+memory_subjects) in composite-FK order.
+
+Backup anti-resurrection: deletion goes through the Batch 2
+tombstone protocol (target_type="account") — the independent
+fault domain durably records a minimal marker (opaque device_id +
+timestamp, no email, no content) and publishes the commit manifest
+BEFORE the main-DB erase. If the main DB is later restored from a
+pre-deletion backup, startup recovery (database.init_db ->
+tombstones.recover) replays the account tombstone and erases the
+restored account before serving. Success is reported only after
+the manifest commit; if the independent domain cannot confirm,
+DeletionNotCommitted propagates and the caller must not report
+success (the account's tokens are revoked as isolation).
 
 Deliberately NOT deleted (disclosed in the privacy policy):
 - admin_audit_log rows: append-only, contain only time / operator /
@@ -35,15 +50,28 @@ and is unreachable because the device and user rows are gone.
 """
 import sqlite3
 
-from . import database
+from . import database, tombstones
 
-# Tables keyed directly by device_id. Order does not matter (no FKs),
-# but content tables go first so a failure mid-way leaves the account
-# row in place for a retry after rollback anyway.
+# Batch 2 memory child tables, in composite-FK dependency order:
+# usage/sources/correction/control/anchor reference memories,
+# revisions and letters; revisions reference memories and subjects;
+# memories.current_revision_id references revisions (circular FK,
+# broken by NULLing the pointer before deleting revisions).
+_MEMORY_CHILD_TABLES = (
+    "memory_usage",
+    "memory_sources",
+    "correction_log",
+    "memory_control_events",
+    "memory_anchor",
+)
+
+# Tables keyed directly by device_id, after the memory children and
+# revisions/subjects above: memories before letters is not required
+# (no FK between them once sources/usage are gone).
 _DEVICE_TABLES = (
+    "memories",
     "letters",
     "enclosed_photos",
-    "memories",
     "persona",
     "memory_settings",
     "consolidation_runs",
@@ -130,14 +158,12 @@ def _delete_eligibility_records(
 
 
 
-def delete_account(device_id: str, email: str) -> dict[str, int]:
-    """Hard-delete the account bound to (device_id, email).
+def _hard_delete_account(device_id: str, email: str) -> dict[str, int]:
+    """One-transaction hard delete (the tombstone erase step).
 
-    Returns per-table deleted-row counts. Raises LookupError when
-    the account row no longer matches (already deleted / mismatched
-    pair) — checked inside the write transaction so two concurrent
-    deletion requests cannot both report success. Any other failure
-    rolls the whole transaction back.
+    Raises LookupError when the account row no longer matches —
+    checked inside the write transaction. Any other failure rolls
+    the whole transaction back.
     """
     conn = database.connect()
     conn.isolation_level = None  # explicit BEGIN IMMEDIATE below
@@ -167,6 +193,27 @@ def delete_account(device_id: str, email: str) -> dict[str, int]:
             counts: dict[str, int] = {}
             counts.update(_delete_eligibility_records(
                 conn, device_id, letter_ids, memory_ids))
+            for table in _MEMORY_CHILD_TABLES:
+                if _table_exists(conn, table):
+                    cur = conn.execute(
+                        f"DELETE FROM {table} WHERE device_id = ?",
+                        (device_id,),
+                    )
+                    counts[table] = cur.rowcount
+            if _table_exists(conn, "memory_revisions"):
+                # Break the circular FK before deleting revisions.
+                conn.execute(
+                    "UPDATE memories SET current_revision_id = NULL"
+                    " WHERE device_id = ?", (device_id,))
+                cur = conn.execute(
+                    "DELETE FROM memory_revisions WHERE device_id = ?",
+                    (device_id,))
+                counts["memory_revisions"] = cur.rowcount
+            if _table_exists(conn, "memory_subjects"):
+                cur = conn.execute(
+                    "DELETE FROM memory_subjects WHERE device_id = ?",
+                    (device_id,))
+                counts["memory_subjects"] = cur.rowcount
             for table in _DEVICE_TABLES:
                 cur = conn.execute(
                     f"DELETE FROM {table} WHERE device_id = ?",
@@ -209,3 +256,81 @@ def delete_account(device_id: str, email: str) -> dict[str, int]:
         return counts
     finally:
         conn.close()
+
+
+def erase_account_record(record: dict) -> dict[str, int]:
+    """Tombstone erase callback for target_type="account":
+    idempotent — an already-erased account (normal replay) is a
+    no-op; a restored-from-backup account is erased again. The
+    email is read from the restored user row, never stored in the
+    tombstone marker."""
+    if record.get("target_type") != "account":
+        return {}
+    device_id = record.get("device_id")
+    if not device_id:
+        return {}
+    user = database.get_user_by_device(device_id)
+    if user is None:
+        return {}
+    # A device_id is freshly random per registration, but never
+    # let an old marker erase an account created after the
+    # deletion (only a restored pre-deletion account may match).
+    created = user.get("created_at") or ""
+    deleted_at = record.get("deleted_at") or ""
+    if created and deleted_at and created > deleted_at:
+        return {}
+    return _hard_delete_account(device_id, user["email"])
+
+
+def isolate_account_record(record: dict) -> None:
+    """Pending (uncommitted) account deletion: revoke all tokens
+    so the account cannot keep being used in-app while the
+    deletion intent is outstanding. Success is never reported."""
+    if record.get("target_type") != "account":
+        return
+    device_id = record.get("device_id")
+    if not device_id:
+        return
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE devices SET token_version = token_version + 1"
+            " WHERE device_id = ?", (device_id,))
+
+
+def delete_account(device_id: str, email: str) -> dict[str, int]:
+    """Delete the account bound to (device_id, email) through the
+    tombstone protocol: independent-domain marker + manifest
+    commit first, then the one-transaction hard delete, so a
+    later backup restore cannot resurrect the account (startup
+    recovery replays the marker before serving).
+
+    Raises LookupError when the account does not match,
+    tombstones.DeletionNotCommitted when the independent domain
+    cannot confirm (nothing reported deleted), and propagates
+    erase failures (marker committed; a retry settles it).
+    Returns per-table deleted-row counts."""
+    user = database.get_user_by_device(device_id)
+    if user is None or user["email"] != email:
+        raise LookupError("account not found")
+    captured: dict[str, int] = {}
+
+    def _erase(record: dict) -> None:
+        # delete_target settles ALL prior intents through this
+        # callback: memory/letter records go to their own erase.
+        if record.get("target_type") != "account":
+            database._erase_tombstone_target(record)
+            return
+        counts = erase_account_record(record)
+        if record.get("device_id") == device_id and counts:
+            captured.update(counts)
+
+    tombstones.delete_target(
+        target_type="account", target_id=0, device_id=device_id,
+        character_id=None, erase=_erase,
+        isolate=isolate_account_record)
+    if not captured:
+        # Erased while settling a prior pending intent for this
+        # same account, or already gone: verify, don't fake counts.
+        if database.get_user_by_device(device_id) is not None:
+            raise LookupError("account not found")
+    return captured

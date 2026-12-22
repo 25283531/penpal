@@ -24,12 +24,26 @@ URL 换成 apex 版本。路径不变，后端不用改。转移前不要动 DNS
   响应不泄露邮箱是否注册；限流同找回密码。
 - `POST /api/v1/account-deletion`（网页）：邮箱 + 密码或删除验证码
   + 输入 DELETE；密码尝试共用邮箱登录锁定（5 次/15 分钟）。
-- `backend/app/account_deletion.py`：单事务（BEGIN IMMEDIATE）
-  硬删 users、devices 及全部 device_id/email 键控行——信件、AI 回信、
-  记忆、persona、关系、积分、解锁、照片记录、consolidation
-  状态/待处理、引用被删信件的 consolidation_applied 台账、
+- `backend/app/account_deletion.py`：删号走 Batch 2 墓碑协议
+  （target_type="account"）：独立故障域先落最小删除标记（不透明
+  device_id + 删除时间，无邮箱无内容）并发布 commit manifest，
+  再单事务（BEGIN IMMEDIATE）硬删 users、devices 及全部
+  device_id/email 键控行——信件、AI 回信、记忆、persona、关系、
+  积分、解锁、照片记录、consolidation 状态/待处理、
   eligibility/lineage 记录、订阅记录、验证码、发送/登录日志、
-  referrals、device_merges。任一失败全回滚。
+  referrals、device_merges，以及 Batch 2 记忆子表七张
+  （memory_usage/memory_sources/correction_log/
+  memory_control_events/memory_anchor 先清、NULL
+  current_revision_id 断环、再 memory_revisions/
+  memory_subjects，复合外键顺序）。任一失败全回滚；独立域不可
+  确认时返回 503、不报成功并吊销 token。
+- 备份防复活：主库从删号前备份恢复后，启动 recovery
+  （init_db → tombstones.recover）在对外服务前重放账号墓碑、
+  再次擦除恢复出的账号；标记只擦删除前创建的账号。生产未配
+  对象存储时标记在本地独立目录（与主库同卷，只防主库回滚、
+  不防整卷丢失，口径同 Batch 2 墓碑）。隐私页已披露最小标记
+  留存。备份 30 天覆盖仍待运维核实实际轮换周期后才能填
+  Play Console。
 - 保留（隐私页已披露）：admin_audit_log（仅时间/操作人/信件编号/
   原因，无内容无邮箱）、violation_stats / scheduler_runs 聚合计数。
   备份副本 30 天内覆盖——**上线前请确认备份实际轮换周期与此一致**，

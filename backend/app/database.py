@@ -3827,6 +3827,13 @@ def _erase_tombstone_target(record: dict) -> None:
     """Tombstone erase callback: idempotent main-DB erasure for a
     committed deletion (memory or letter)."""
     target_type = record.get("target_type")
+    if target_type == "account":
+        # Backup anti-resurrection replay (Play batch B): erase
+        # the restored account before serving. Lazy import:
+        # account_deletion imports this module.
+        from . import account_deletion as _account_deletion
+        _account_deletion.erase_account_record(record)
+        return
     target_id = record.get("target_id") or record.get("memory_id")
     if target_id is None:
         return
@@ -3861,6 +3868,10 @@ def _isolate_tombstone_target(record: dict) -> None:
     pending/source_deleted until republished); a committed
     memory deletion invalidates its descendants outright."""
     target_type = record.get("target_type")
+    if target_type == "account":
+        from . import account_deletion as _account_deletion
+        _account_deletion.isolate_account_record(record)
+        return
     if target_type not in ("memory", "letter"):
         return
     target_id = record.get("target_id") or record.get("memory_id")

@@ -49,7 +49,9 @@ def _seed_account_data(device_id: str, email: str) -> dict:
     letter = database.create_user_letter(
         device_id, CHAR, "这是一封要被删除的信", "2026-12-23T00:00:00+00:00", True)
     reply = database.create_reply_letter(device_id, CHAR, "回信也要删")
-    memory = database.create_memory(device_id, CHAR, "note", "阳台种薄荷")
+    memory = database.create_memory(
+        device_id, CHAR, "note", "阳台种薄荷",
+        source_letter_ids=[letter["id"]], subject_label="薄荷")
     database.get_persona(device_id, CHAR)
     database.update_persona(device_id, CHAR, {"summary": "喜欢薄荷的人"})
     eligibility.evaluate_letter(letter)
@@ -97,6 +99,35 @@ def _seed_account_data(device_id: str, email: str) -> dict:
         conn.execute(
             "INSERT INTO device_merges (source_device_id, target_device_id,"
             " created_at) VALUES ('anon-old', ?, ?)", (device_id, now))
+        # Batch 2 memory child tables (composite FKs): usage,
+        # correction, control event, anchor — revisions, sources
+        # and subjects already exist via create_memory above.
+        rev = conn.execute(
+            "SELECT current_revision_id FROM memories WHERE id = ?",
+            (memory["id"],)).fetchone()[0]
+        cur = conn.execute(
+            "INSERT INTO correction_log (device_id, character_id,"
+            " target_memory_id, new_revision_id, trigger_letter_ids,"
+            " correction_type, result, created_at)"
+            " VALUES (?, ?, ?, ?, ?, 'fact', 'applied', ?)",
+            (device_id, CHAR, memory["id"], rev,
+             f"[{letter['id']}]", now))
+        conn.execute(
+            "INSERT INTO memory_usage (letter_id, memory_id,"
+            " device_id, character_id, revision_id, injected_at,"
+            " correction_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (letter["id"], memory["id"], device_id, CHAR, rev, now,
+             cur.lastrowid))
+        conn.execute(
+            "INSERT INTO memory_control_events (memory_id,"
+            " device_id, character_id, action, recorded_at)"
+            " VALUES (?, ?, ?, 'disable', ?)",
+            (memory["id"], device_id, CHAR, now))
+        conn.execute(
+            "INSERT OR REPLACE INTO memory_anchor (memory_id, device_id,"
+            " character_id, anchor, updated_at)"
+            " VALUES (?, ?, ?, 1, ?)",
+            (memory["id"], device_id, CHAR, now))
         conn.execute(
             "INSERT INTO admin_audit_log (created_at, operator, action,"
             " letter_id, reason, result) VALUES (?, 'admin', 'view', ?,"
@@ -119,6 +150,11 @@ def _assert_account_gone(device_id: str, email: str, seeded: dict):
     assert database.get_device(device_id) is None
     for table in account_deletion._DEVICE_TABLES:
         assert _rows(table, "device_id = ?", (device_id,)) == 0, table
+    for table in account_deletion._MEMORY_CHILD_TABLES + (
+            "memory_revisions", "memory_subjects"):
+        assert _rows(table, "device_id = ?", (device_id,)) == 0, table
+    with database.connect() as conn:
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
     for table in account_deletion._EMAIL_TABLES:
         assert _rows(table, "email = ?", (email,)) == 0, table
     assert _rows("login_attempts", "account = ?", (email,)) == 0
@@ -332,3 +368,50 @@ def test_deletion_rolls_back_on_failure():
 def test_delete_unknown_account_raises_lookup():
     with pytest.raises(LookupError):
         account_deletion.delete_account("email-nope", "nope@example.com")
+
+
+def test_in_app_delete_password_lockout():
+    reg = _register("inapp-lock@example.com")
+    for _ in range(5):
+        r = client.post("/api/v1/auth/delete-account",
+                        json={"password": "wrong-password",
+                              "confirm": "DELETE"},
+                        headers=_auth(reg["token"]))
+        assert r.status_code == 401, r.text
+    # Locked: even the correct password is refused for now.
+    r = client.post("/api/v1/auth/delete-account",
+                    json={"password": "password123", "confirm": "DELETE"},
+                    headers=_auth(reg["token"]))
+    assert r.status_code == 429, r.text
+    assert database.get_user_by_email("inapp-lock@example.com") is not None
+
+
+def test_backup_restore_cannot_resurrect_deleted_account():
+    """Delete, restore the pre-deletion DB file, restart
+    (init_db): the account tombstone replays before serving and
+    the restored account is erased again."""
+    import sqlite3 as _sqlite3
+    from app.config import settings
+    reg = _register("resurrect@example.com")
+    seeded = _seed_account_data(reg["device_id"], "resurrect@example.com")
+    backup = settings.DATA_DIR / "pre-delete-backup.db"
+    src = _sqlite3.connect(str(settings.DB_PATH))
+    dst = _sqlite3.connect(str(backup))
+    src.backup(dst)
+    dst.close()
+    src.close()
+    r = client.post("/api/v1/auth/delete-account",
+                    json={"password": "password123", "confirm": "DELETE"},
+                    headers=_auth(reg["token"]))
+    assert r.status_code == 200, r.text
+    assert database.get_user_by_email("resurrect@example.com") is None
+    # Restore the old backup over the live DB.
+    src = _sqlite3.connect(str(backup))
+    dst = _sqlite3.connect(str(settings.DB_PATH))
+    src.backup(dst)
+    dst.close()
+    src.close()
+    assert database.get_user_by_email("resurrect@example.com") is not None
+    # Startup recovery replays the account tombstone.
+    database.init_db()
+    _assert_account_gone(reg["device_id"], "resurrect@example.com", seeded)

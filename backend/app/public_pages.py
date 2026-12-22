@@ -182,8 +182,13 @@ server, verification codes and security logs are deleted from our
 active systems immediately;</li>
 <li>copies in routine backups are overwritten within 30 days;</li>
 <li>only non-content records remain: the append-only admin audit
-log (letter ids and reasons, no content, no email) and aggregate
-counters that contain no personal data;</li>
+log (letter ids and reasons, no content, no email), aggregate
+counters that contain no personal data, and a minimal deletion
+marker (an opaque device identifier and the deletion time, no
+email and no content) kept in a separate deletion ledger so that
+restoring an old backup cannot bring the deleted account back —
+the marker is replayed at startup to re-erase any restored copy
+before the service serves requests;</li>
 <li>deleting your Slowfriend account does <strong>not</strong>
 cancel a Google Play / App Store subscription or refund it —
 cancel the subscription in the store first if you have one.</li>
@@ -308,8 +313,11 @@ without reinstalling the app. You can also delete in the app:
 <p><strong>Deletion is permanent and cannot be undone.</strong>
 Your account, email address, date of birth, letters, AI replies,
 memories and persona summaries are deleted from our active systems
-immediately; backup copies are overwritten within 30 days. Only
-non-content audit/aggregate records remain (see the
+immediately; backup copies are overwritten within 30 days, and a
+minimal deletion marker (opaque device id + deletion time, no
+email/content) is kept so a backup restore cannot resurrect the
+account. Only non-content audit/aggregate records otherwise
+remain (see the
 <a href="/privacy">privacy policy</a>).</p>
 <p>Deleting your account does <strong>not</strong> cancel a Google
 Play / App Store subscription — cancel it in the store first.</p>
