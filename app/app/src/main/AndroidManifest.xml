@@ -9,11 +9,10 @@
     <!-- Local reminder notifications (Android 13+) -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
-    <!-- In-app update: install a downloaded APK (FileProvider + ACTION_VIEW).
-         The DownloadManager notification on Android 13+ is posted by the
-         system download provider; no extra permission is requested here —
-         the app already asks POST_NOTIFICATIONS at launch for reminders. -->
-    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- No REQUEST_INSTALL_PACKAGES here: self-update (and that
+         permission) exists only in the direct flavor
+         (src/direct/AndroidManifest.xml). The play flavor must not
+         declare it or update outside Play. -->
     <!-- Google Play Billing (subscriptions); also merged by the
          billing library, declared here so the requirement is visible. -->
     <uses-permission android:name="com.android.vending.BILLING" />
@@ -28,7 +27,7 @@
         android:label="@string/app_name"
         android:supportsRtl="true"
         android:theme="@style/Theme.Penpal"
-        tools:targetApi="34">
+        tools:targetApi="36">
 
         <activity
             android:name=".MainActivity"
@@ -41,18 +40,7 @@
         </activity>
 
         <!-- WorkManager reschedules itself after reboot; no receiver needed. -->
-
-        <!-- Serves downloaded update APKs to the system installer.
-             Only the app-private internal files dir is shared
-             (UpdateDownloader writes penpal-update.apk there). -->
-        <provider
-            android:name="androidx.core.content.FileProvider"
-            android:authorities="${applicationId}.fileprovider"
-            android:exported="false"
-            android:grantUriPermissions="true">
-            <meta-data
-                android:name="android.support.FILE_PROVIDER_PATHS"
-                android:resource="@xml/file_paths" />
-        </provider>
+        <!-- The update-APK FileProvider is direct-flavor only
+             (src/direct/AndroidManifest.xml). -->
     </application>
 </manifest>

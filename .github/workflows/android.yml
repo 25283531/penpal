@@ -9,6 +9,7 @@ on:
   pull_request:
     paths:
       - "app/**"
+      - ".github/workflows/android.yml"
   # Release builds: versionCode is YYYYMMDDNN (Asia/Shanghai date +
   # per-day build number, see app/app/build.gradle.kts). Pass the
   # build number explicitly so same-day rebuilds get a larger
@@ -36,38 +37,75 @@ jobs:
       # No setup-android step: ubuntu-latest runners already ship the Android
       # SDK (ANDROID_HOME pre-set). setup-android@v3 fails because it tries to
       # install the removed 'tools' package via sdkmanager (exit code 1).
+      # compileSdk/targetSdk 36 (Play requirement) needs the android-36
+      # platform; install just that package if the runner image lacks it.
       - name: Check preinstalled Android SDK
         run: |
           echo "ANDROID_HOME=$ANDROID_HOME"
           ls "$ANDROID_HOME/build-tools"
-          ls -d "$ANDROID_HOME/platforms/android-34"
+          if [ ! -d "$ANDROID_HOME/platforms/android-36" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" || \
+            yes | sdkmanager "platforms;android-36"
+          fi
+          ls -d "$ANDROID_HOME/platforms/android-36"
 
-      - name: Set up Gradle 8.7
+      # Gradle 8.11.1: minimum for AGP 8.9.1, which is the minimum
+      # AGP that knows compileSdk 36. Keep in step with
+      # app/gradle/wrapper/gradle-wrapper.properties.
+      - name: Set up Gradle 8.11.1
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: "8.7"
+          gradle-version: "8.11.1"
 
       # Unit tests run BEFORE the APK build: a failing test must fail the
-      # workflow before an APK is produced or uploaded. (This is the only
-      # test step: the post-build "Run unit tests" step that origin/main
-      # already had is folded into this one — running the same suite twice
-      # wastes a full build cycle.)
-      - name: Run unit tests
+      # workflow before an APK is produced or uploaded. Both flavors:
+      # play runs the shared suite, direct additionally runs the
+      # self-update tests (src/testDirect). (This is the only test
+      # step — running the same suite twice wastes a full build cycle.)
+      - name: Run unit tests (play + direct)
         working-directory: app
-        run: gradle testDebugUnitTest --stacktrace
+        run: gradle testPlayDebugUnitTest testDirectDebugUnitTest --stacktrace
 
-      - name: Build debug APK
+      # Both distribution flavors: direct keeps in-app self-update,
+      # play must ship without it (see app/app/build.gradle.kts).
+      - name: Build debug APKs (play + direct)
         working-directory: app
-        run: gradle assembleDebug -PbuildNo=${{ inputs.buildNo || '1' }} --stacktrace
+        run: gradle assemblePlayDebug assembleDirectDebug -PbuildNo=${{ inputs.buildNo || '1' }} --stacktrace
 
-      # The release's version identity, straight from the built APK:
-      # a wrong versionCode (e.g. a same-day rebuild without a larger
-      # -PbuildNo) must be visible here, before the APK is published.
-      - name: Verify APK version
+      # The Play deliverable is an AAB. Build it (unsigned — no upload
+      # key in CI) so a broken release/bundle path fails here, not at
+      # Play Console upload time.
+      - name: Build Play release AAB (unsigned)
+        working-directory: app
+        run: gradle bundlePlayRelease -PbuildNo=${{ inputs.buildNo || '1' }} --stacktrace
+
+      # Version identity + Play-compliance assertions, straight from
+      # the built APKs: a wrong versionCode (e.g. a same-day rebuild
+      # without a larger -PbuildNo), a targetSdk below 36, or
+      # REQUEST_INSTALL_PACKAGES leaking into the play flavor must be
+      # visible / fail here, before anything is published.
+      - name: Verify APKs (version, targetSdk 36, install permission split)
         run: |
-          AAPT2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | head -n 1)
+          AAPT2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -n 1)
           echo "aapt2: $AAPT2"
-          "$AAPT2" dump badging app/app/build/outputs/apk/debug/app-debug.apk | grep -E "^package: "
+          PLAY_APK=app/app/build/outputs/apk/play/debug/app-play-debug.apk
+          DIRECT_APK=app/app/build/outputs/apk/direct/debug/app-direct-debug.apk
+          for apk in "$PLAY_APK" "$DIRECT_APK"; do
+            echo "== $apk"
+            "$AAPT2" dump badging "$apk" | grep -E "^package: |^targetSdkVersion:"
+            "$AAPT2" dump badging "$apk" | grep -q "^targetSdkVersion:'36'" || {
+              echo "FAIL: $apk does not target SDK 36"; exit 1; }
+          done
+          echo "== play permissions (must NOT contain REQUEST_INSTALL_PACKAGES)"
+          "$AAPT2" dump permissions "$PLAY_APK"
+          if "$AAPT2" dump permissions "$PLAY_APK" | grep -q "REQUEST_INSTALL_PACKAGES"; then
+            echo "FAIL: play flavor declares REQUEST_INSTALL_PACKAGES"; exit 1
+          fi
+          echo "== direct permissions (must contain REQUEST_INSTALL_PACKAGES)"
+          "$AAPT2" dump permissions "$DIRECT_APK"
+          "$AAPT2" dump permissions "$DIRECT_APK" | grep -q "REQUEST_INSTALL_PACKAGES" || {
+            echo "FAIL: direct flavor lost REQUEST_INSTALL_PACKAGES"; exit 1; }
+          ls -l app/app/build/outputs/bundle/playRelease/app-play-release.aab
 
       # On failure, keep the JUnit XML (expected/actual per test) so a
       # failing navigation assertion can be read instead of guessed.
@@ -76,13 +114,29 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: test-reports
-          path: app/app/build/test-results/testDebugUnitTest/
-          if-no-files-found: error
+          path: app/app/build/test-results/test*DebugUnitTest/
+          if-no-files-found: warn
 
-      - name: Upload APK
+      - name: Upload direct debug APK
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: penpal-debug-apk
-          path: app/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
+          path: app/app/build/outputs/apk/direct/debug/app-direct-debug.apk
+          if-no-files-found: warn
+
+      - name: Upload play debug APK
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: penpal-play-debug-apk
+          path: app/app/build/outputs/apk/play/debug/app-play-debug.apk
+          if-no-files-found: warn
+
+      - name: Upload play release AAB (unsigned)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: penpal-play-release-aab-unsigned
+          path: app/app/build/outputs/bundle/playRelease/app-play-release.aab
+          if-no-files-found: warn

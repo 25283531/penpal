@@ -66,8 +66,7 @@ import com.junze.penpal.ui.theme.PenpalSpacing
 import com.junze.penpal.ui.components.Notice
 import com.junze.penpal.ui.components.isValidDisplayName
 import com.junze.penpal.ui.components.userNotice
-import com.junze.penpal.ui.update.AppUpdateViewModel
-import com.junze.penpal.ui.update.UpdateUiState
+import com.junze.penpal.ui.update.SelfUpdateHandle
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -219,7 +218,7 @@ class MeViewModel(
 @Composable
 fun MeScreen(
     viewModel: MeViewModel,
-    updateViewModel: AppUpdateViewModel,
+    selfUpdate: SelfUpdateHandle,
     onAccountClick: () -> Unit,
     onPrivacyClick: () -> Unit,
     onSubscriptionClick: () -> Unit = {},
@@ -250,15 +249,14 @@ fun MeScreen(
         }
     }
 
-    val updateState by updateViewModel.state.collectAsState()
-    val updateMessage by updateViewModel.manualMessage.collectAsState()
+    val updateMessage by selfUpdate.manualMessage.collectAsState()
     val updateMessageText = updateMessage?.let {
         stringResource(it.resId, *it.args.toTypedArray())
     }
     LaunchedEffect(updateMessageText) {
         updateMessageText?.let {
             snackbarHostState.showSnackbar(it)
-            updateViewModel.clearManualMessage()
+            selfUpdate.clearManualMessage()
         }
     }
 
@@ -525,7 +523,7 @@ fun MeScreen(
             }
 
             // ---- Entries as one list: memory / account / language /
-            // update / privacy. (The old 消息 section is gone: it
+            // update (direct flavor only) / privacy. (The old 消息 section is gone: it
             // duplicated the mailbox's unread + in-transit state.) ----
             item {
                 PaperCard(
@@ -705,19 +703,23 @@ fun MeScreen(
                                 }
                             }
                         }
-                        Divider(color = MaterialTheme.colorScheme.outlineVariant)
-                        val updateBusy = updateState is UpdateUiState.Checking ||
-                            updateState is UpdateUiState.Downloading
-                        EntryRow(
-                            title = if (updateBusy) {
-                                stringResource(R.string.update_checking)
-                            } else {
-                                stringResource(R.string.update_check)
-                            },
-                            subtitle = stringResource(R.string.version),
-                            enabled = !updateBusy,
-                            onClick = { updateViewModel.checkManual() }
-                        )
+                        // Self-update entry: direct flavor only. In
+                        // the play flavor there is no entry at all
+                        // (Play owns updates) — not a disabled one.
+                        if (selfUpdate.enabled) {
+                            Divider(color = MaterialTheme.colorScheme.outlineVariant)
+                            val updateBusy = selfUpdate.isBusy()
+                            EntryRow(
+                                title = if (updateBusy) {
+                                    stringResource(R.string.update_checking)
+                                } else {
+                                    stringResource(R.string.update_check)
+                                },
+                                subtitle = stringResource(R.string.version),
+                                enabled = !updateBusy,
+                                onClick = { selfUpdate.checkManual() }
+                            )
+                        }
                         Divider(color = MaterialTheme.colorScheme.outlineVariant)
                         EntryRow(
                             title = stringResource(R.string.privacy_policy),

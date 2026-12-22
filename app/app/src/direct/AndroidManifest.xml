@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Direct flavor ONLY (sideloaded APK): in-app self-update.
+     The play flavor must not declare REQUEST_INSTALL_PACKAGES or
+     update itself outside Play (Play policy), so this permission and
+     the FileProvider live here, merged only into direct variants.
+     The main manifest deliberately has neither. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- In-app update: install a downloaded APK (FileProvider + ACTION_VIEW).
+         The DownloadManager notification on Android 13+ is posted by the
+         system download provider; no extra permission is requested here —
+         the app already asks POST_NOTIFICATIONS at launch for reminders. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
+    <application>
+        <!-- Serves downloaded update APKs to the system installer.
+             Only the app-private internal files dir is shared
+             (UpdateDownloader writes penpal-update.apk there). -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+    </application>
+</manifest>

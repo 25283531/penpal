@@ -11,12 +11,21 @@ plugins {
 
 android {
     namespace = "com.junze.penpal"
-    compileSdk = 34
+    // Android 16 (API 36): Play requires new apps / updates to target
+    // API 36+ since 2026-08-31 (extension window ended 2026-11-01).
+    // compileSdk 36 needs AGP >= 8.9.1, which needs Gradle >= 8.11.1
+    // (see libs.versions.toml / gradle-wrapper.properties); Kotlin
+    // 2.0.21 and the Compose BOM are unchanged. Behaviour changes to
+    // re-verify on a real device: enforced edge-to-edge (opt-out
+    // ignored), predictive back on by default (no onBackPressed
+    // overrides in this codebase; BackHandler / Navigation handle
+    // it), orientation locks ignored on >=600dp screens (none set).
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.junze.penpal"
         minSdk = 26
-        targetSdk = 34
+        targetSdk = 36
         // ---- Versioning rule (2026-12-03, feature/update-versioning) ----
         // versionCode = YYYYMMDDNN (int), computed from the BUILD DATE plus a
         // per-day build number NN:
@@ -61,6 +70,28 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    // Distribution flavors (Play build compliance, audit batch A):
+    //  - play:   Google Play build (AAB). No self-update code, no
+    //            REQUEST_INSTALL_PACKAGES — Play policy forbids
+    //            updating outside Play and restricts that permission
+    //            to package-installer apps. src/play/ provides a
+    //            no-op SelfUpdateHandle; nothing update-related is
+    //            compiled or merged in.
+    //  - direct: sideloaded APK, keeps the in-app update flow
+    //            (src/direct/: data/update, ui/update, its own
+    //            manifest with the install permission + FileProvider).
+    // Both flavors keep the same applicationId and version rule, so
+    // a direct install and a Play install are the same app.
+    flavorDimensions += "distribution"
+    productFlavors {
+        create("play") {
+            dimension = "distribution"
+        }
+        create("direct") {
+            dimension = "distribution"
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
@@ -82,7 +113,8 @@ android {
 
     buildFeatures {
         compose = true
-        // AppUpdateViewModel reads BuildConfig.VERSION_CODE; AGP does not
+        // The direct flavor's AppUpdateViewModel reads
+        // BuildConfig.VERSION_CODE; AGP does not
         // generate BuildConfig unless this is set explicitly.
         buildConfig = true
     }
@@ -91,6 +123,12 @@ android {
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
+    // Explicit Fragment >= 1.3: transitive deps otherwise resolve an
+    // older Fragment and lintVital (release bundle) fails with
+    // InvalidFragmentVersionForActivityResult on MainActivity's
+    // registerForActivityResult. Surfaced by the first CI
+    // bundlePlayRelease run (50974259330); debug builds never ran it.
+    implementation(libs.androidx.fragment.ktx)
 
     // Compose BOM
     implementation(platform(libs.androidx.compose.bom))
