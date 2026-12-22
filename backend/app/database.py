@@ -4037,21 +4037,31 @@ def supersede_memory(memory_id: int, *, superseded_by: int | None,
 def recover_supersede_state() -> dict:
     """Startup recovery for a crash mid-supersede (dual-review):
     idempotently converge single-value slots to exactly one
-    active fact.
+    active fact — among ELIGIBLE facts only.
 
-    - Two or more enabled active facts in one (tenant, entity,
-      single-value fact_key) slot: the deterministic winner
-      (latest valid_from, then latest system_from, then highest
-      id) stays active; the rest are superseded by it in one
-      transaction. Re-running is a no-op.
-    - No active/disputed fact left, but a superseded fact points
-      at a successor that no longer exists: the latest such fact
-      is restored to active (appended revision), so the slot is
-      not left empty by a half-finished supersede whose new fact
-      never landed. A successor that exists (active, disputed or
-      itself superseded onwards) is left alone.
+    Two or more enabled, effectively-eligible active facts in
+    one (tenant, entity, single-value fact_key) slot: the
+    deterministic winner (latest valid_from, then latest
+    system_from, then highest id) stays active; the rest are
+    superseded by it in one transaction. Re-running is a no-op.
+    A pending / ineligible / deletion-pending / never-evaluated
+    fact neither wins nor is retired here: it has not passed the
+    publish gate, so it must not displace a live eligible fact,
+    and retiring it is the publish path's job once it becomes
+    eligible.
+
+    There is deliberately NO revive branch: a superseded fact
+    whose successor row is gone is NOT restored to active. A
+    missing successor is indistinguishable, from the row alone,
+    between "the new fact never landed" and "the user formally
+    deleted the new fact" (tombstone erasure) — reviving would
+    resurrect a stale fact against the user's deletion intent.
+    Publish + supersede commit atomically (content_writer), so
+    a half-finished supersede cannot strand the slot either.
     Multi-value slots are never touched."""
     result = {"superseded": 0, "restored": 0}
+    from . import eligibility as _eligibility
+    _eligibility.ensure_tables()
     with connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -4064,6 +4074,11 @@ def recover_supersede_state() -> dict:
             slots: dict[tuple, list[dict]] = {}
             for row in rows:
                 m = dict(row)
+                if (m.get("status") or "active") != "active":
+                    continue
+                if _eligibility.effective_eligibility_conn(
+                        conn, m["id"], "memory") != "eligible":
+                    continue
                 key = (m["device_id"], m["character_id"],
                        m.get("entity") or "user",
                        m.get("fact_key") or "other")
@@ -4074,59 +4089,20 @@ def recover_supersede_state() -> dict:
                         m.get("system_from") or m.get("created_at")
                         or "", m["id"])
 
-            for members in slots.values():
-                active = [m for m in members
-                          if (m.get("status") or "active") == "active"]
-                if len(active) > 1:
-                    winner = max(active, key=_rank)
-                    for old in active:
-                        if old["id"] == winner["id"]:
-                            continue
-                        supersede_memory_conn(
-                            conn, old["id"],
-                            superseded_by=winner["id"],
-                            expected_current_revision_id=old.get(
-                                "current_revision_id"),
-                            change_reason="supersede_recovery")
-                        result["superseded"] += 1
-                elif not active and not any(
-                        (m.get("status") or "") == "disputed"
-                        for m in members):
-                    orphans = []
-                    for m in members:
-                        if (m.get("status") or "") != "superseded":
-                            continue
-                        successor = m.get("superseded_by")
-                        if successor is None or conn.execute(
-                                "SELECT 1 FROM memories WHERE id = ?",
-                                (successor,)).fetchone() is None:
-                            orphans.append(m)
-                    if orphans:
-                        revive = max(orphans, key=_rank)
-                        memory = dict(conn.execute(
-                            "SELECT * FROM memories WHERE id = ?",
-                            (revive["id"],)).fetchone())
-                        current = _ensure_current_revision(
-                            conn, memory)
-                        merged = {f: current.get(f)
-                                  for f in _REVISION_FIELDS}
-                        merged["text"] = decrypt_or_keep(
-                            current["text"])
-                        merged["status"] = "active"
-                        merged["superseded_by"] = None
-                        revision_id = _insert_revision(
-                            conn, memory_id=revive["id"],
-                            device_id=memory["device_id"],
-                            character_id=memory["character_id"],
-                            fields=merged,
-                            expected_current_revision_id=current[
-                                "revision_id"],
-                            change_reason="supersede_recovery")
-                        _inherit_memory_sources_conn(
-                            conn, memory_id=revive["id"],
-                            from_revision_id=current["revision_id"],
-                            to_revision_id=revision_id)
-                        result["restored"] += 1
+            for active in slots.values():
+                if len(active) <= 1:
+                    continue
+                winner = max(active, key=_rank)
+                for old in active:
+                    if old["id"] == winner["id"]:
+                        continue
+                    supersede_memory_conn(
+                        conn, old["id"],
+                        superseded_by=winner["id"],
+                        expected_current_revision_id=old.get(
+                            "current_revision_id"),
+                        change_reason="supersede_recovery")
+                    result["superseded"] += 1
             conn.execute("COMMIT")
         except BaseException:
             conn.execute("ROLLBACK")
@@ -4489,6 +4465,20 @@ def _erase_letter_and_reevaluate(letter_id: int) -> dict:
             # summary stays pending until republished.
             derived_descendants = _lineage_descendants_conn(
                 conn, str(letter_id), "letter")
+            # Restore traversal must be symmetric with the
+            # isolation traversal (_isolate_tombstone_target):
+            # a memory citing this letter only via memory_sources
+            # (no lineage edge) had ITS lineage descendants
+            # isolated too, so they must be restored here as
+            # well — otherwise they stay deletion_pending
+            # forever (dual-review P1-1).
+            _seen_derived = set(derived_descendants)
+            for _mid in affected_ids:
+                for _sub in _lineage_descendants_conn(
+                        conn, str(_mid), "memory"):
+                    if _sub not in _seen_derived:
+                        _seen_derived.add(_sub)
+                        derived_descendants.append(_sub)
             # Evidence deletion first (explicit, same transaction).
             conn.execute(
                 "DELETE FROM memory_sources"

@@ -660,10 +660,17 @@ def _apply_llm_consolidation(device_id: str, character_id: str, data: dict,
             if old["id"] == new_memory_id:
                 continue
             try:
-                database.supersede_memory(
+                updated = database.supersede_memory(
                     old["id"], superseded_by=new_memory_id,
                     expected_current_revision_id=old.get(
                         "current_revision_id"))
+                if source_memory_revisions is not None:
+                    # Our own supersede legitimately moved this
+                    # pointer; later publishes in this batch must
+                    # check against the new revision, not the
+                    # prompt-stage one.
+                    source_memory_revisions[int(old["id"])] = \
+                        updated.get("current_revision_id")
                 done += 1
             except database.MemoryCASConflict:
                 # Pointer moved since arbitration: leave the old
@@ -687,7 +694,7 @@ def _apply_llm_consolidation(device_id: str, character_id: str, data: dict,
         def write(conn) -> None:
             for old in pending:
                 try:
-                    database.supersede_memory_conn(
+                    revision_id = database.supersede_memory_conn(
                         conn, old["id"],
                         superseded_by=new_memory_id,
                         expected_current_revision_id=old.get(
@@ -695,7 +702,14 @@ def _apply_llm_consolidation(device_id: str, character_id: str, data: dict,
                 except database.MemoryCASConflict as exc:
                     raise eligibility.PublishRejected(
                         "supersede CAS conflict") from exc
+                write.applied_revisions[int(old["id"])] = revision_id
 
+        # New revision ids of the retired facts, filled inside
+        # the publish transaction. The caller merges them into
+        # source_memory_revisions ONLY when the publish commits:
+        # on rollback they must not leak into later TOCTOU checks
+        # (the pointers never actually moved).
+        write.applied_revisions = {}
         return write
 
     def _supersede_count(new_memory_id: int,
@@ -751,13 +765,17 @@ def _apply_llm_consolidation(device_id: str, character_id: str, data: dict,
                 targets = []
                 if row.get("status") == "active":
                     _, targets = _arbitration(item, text)
+                writer = _supersede_writer(row["id"], targets)
                 if eligibility.commit_lineage_and_publish(
                         row["id"], eligibility.TYPE_MEMORY,
                         republish_sources, republish_snapshot,
-                        content_writer=_supersede_writer(
-                            row["id"], targets),
+                        content_writer=writer,
                         expected_memory_revisions=
                         source_memory_revisions):
+                    if writer is not None and \
+                            source_memory_revisions is not None:
+                        source_memory_revisions.update(
+                            writer.applied_revisions)
                     published += 1
                     superseded += _supersede_count(row["id"], targets)
                 else:
@@ -821,13 +839,24 @@ def _apply_llm_consolidation(device_id: str, character_id: str, data: dict,
         existing[(kind, text)] = created
         added += 1
         if source_letter_ids is not None:
+            writer = _supersede_writer(
+                created["id"], supersede_targets)
             if eligibility.commit_lineage_and_publish(
                     created["id"], eligibility.TYPE_MEMORY,
                     memory_sources, snapshot,
-                    content_writer=_supersede_writer(
-                        created["id"], supersede_targets),
+                    content_writer=writer,
                     expected_memory_revisions=
                     source_memory_revisions):
+                if writer is not None and \
+                        source_memory_revisions is not None:
+                    # Publish committed: the retired facts'
+                    # pointers legitimately moved. Write the new
+                    # revisions back so corrections / summary /
+                    # later items in this batch TOCTOU-check
+                    # against them, not the stale prompt-stage
+                    # revisions (dual-review).
+                    source_memory_revisions.update(
+                        writer.applied_revisions)
                 published += 1
                 # Supersede committed atomically with the
                 # publish (content_writer), never after it.

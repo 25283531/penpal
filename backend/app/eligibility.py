@@ -523,6 +523,16 @@ def set_eligibility(source_id, source_type: str, eligibility: str,
         conn.close()
 
 
+def effective_eligibility_conn(conn, source_id, source_type: str) -> str:
+    """Effective eligibility inside the caller's transaction
+    (own record tightened by lineage inheritance; missing record
+    is pending, fail-closed). For callers that must decide on
+    eligibility atomically with their own writes — e.g. startup
+    supersede recovery converging only eligible facts."""
+    return _effective(conn, _norm_id(source_id),
+                      _norm_type(source_type), frozenset())
+
+
 def get_eligibility(source_id, source_type: str) -> dict | None:
     """The stored record, or None when never evaluated."""
     sid, stype = _norm_id(source_id), _norm_type(source_type)

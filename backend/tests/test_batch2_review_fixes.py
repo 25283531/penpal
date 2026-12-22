@@ -446,7 +446,9 @@ def test_supersede_double_active_recovery_on_restart(isolated_db):
         device, "US01", "profile", "他住在吉隆坡",
         entity="user", fact_key="primary_residence",
         valid_from="2026-01-01")
-    database.init_db()  # restart convergence
+    eligibility.evaluate_text(old["id"], "memory", old["text"])
+    eligibility.evaluate_text(new["id"], "memory", new["text"])
+    database.init_db()  # restart convergence (eligible facts only)
     assert database.get_memory(old["id"])["status"] == "superseded"
     assert database.get_memory(old["id"])["superseded_by"] == new["id"]
     assert database.get_memory(new["id"])["status"] == "active"
@@ -455,7 +457,10 @@ def test_supersede_double_active_recovery_on_restart(isolated_db):
     assert len(database.list_memory_revisions(old["id"])) == revisions
 
 
-def test_supersede_no_active_orphan_restored(isolated_db):
+def test_supersede_successor_gone_never_revives_old(isolated_db):
+    # No unconditional revive branch (dual-review round 2): a
+    # missing successor cannot be told apart from a formally
+    # deleted one, so the old fact stays superseded either way.
     device = "rev-supersede-orphan"
     old = database.create_memory(
         device, "US01", "profile", "他住在新加坡",
@@ -463,10 +468,33 @@ def test_supersede_no_active_orphan_restored(isolated_db):
     new = database.create_memory(
         device, "US01", "profile", "他住在吉隆坡",
         entity="user", fact_key="primary_residence")
+    eligibility.evaluate_text(old["id"], "memory", old["text"])
+    eligibility.evaluate_text(new["id"], "memory", new["text"])
     database.supersede_memory(old["id"], superseded_by=new["id"])
-    database.delete_memory(new["id"])  # successor never landed/gone
+    # Formal user deletion of the successor (tombstone protocol).
+    assert database.delete_memory_for_device(device, new["id"])
+    assert database.get_memory(new["id"]) is None
+    database.init_db()
+    assert database.get_memory(old["id"])["status"] == "superseded"
+
+
+def test_recover_supersede_only_converges_eligible(isolated_db):
+    # A pending (unpublished) newer fact must not displace the
+    # live eligible fact at startup, nor be retired by recovery.
+    device = "rev-supersede-eligible-only"
+    old = database.create_memory(
+        device, "US01", "profile", "他住在新加坡",
+        entity="user", fact_key="primary_residence",
+        valid_from="2025-01-01")
+    new = database.create_memory(
+        device, "US01", "profile", "他住在吉隆坡",
+        entity="user", fact_key="primary_residence",
+        valid_from="2026-01-01", eligibility_pending=True)
+    eligibility.evaluate_text(old["id"], "memory", old["text"])
     database.init_db()
     assert database.get_memory(old["id"])["status"] == "active"
+    assert database.get_memory(new["id"])["status"] == "active"
+    assert not eligibility.is_eligible(new["id"], "memory")
 
 
 def test_supersede_atomic_with_publish_cas_rollback(isolated_db):
@@ -713,3 +741,94 @@ def test_merge_memory_settings_max_disabled(isolated_db):
     database.set_memory_disabled_all("rev-merge-src2", "US01", False)
     database.merge_device_data("rev-merge-src2", "rev-merge-tgt")
     assert database.memory_disabled_all("rev-merge-tgt", "US01") is True
+
+
+# ---- dual-review round 2: restore symmetry + writer writeback ----
+
+def test_letter_delete_restores_evidence_memory_descendants(
+        isolated_db, monkeypatch):
+    # L --memory_sources--> A --lineage--> B, deliberately NO
+    # L -> A lineage edge. Isolation reaches B through A; the
+    # post-commit restore must traverse symmetrically or B stays
+    # deletion_pending forever (P1-1).
+    device = "rev-evidence-descendant-restore"
+    letter = database.create_user_letter(
+        device, "US01", "我住在新加坡，养了一只猫。", "2999-01-01", False)
+    mem_a = database.create_memory(
+        device, "US01", "profile", "他住在新加坡",
+        source_letter_ids=[letter["id"]])
+    mem_b = database.create_memory(
+        device, "US01", "note", "他周末常去植物园")
+    eligibility.evaluate_letter(
+        {"id": letter["id"], "direction": "user",
+         "text": "我住在新加坡，养了一只猫。"})
+    eligibility.evaluate_text(mem_a["id"], "memory", mem_a["text"])
+    eligibility.evaluate_text(mem_b["id"], "memory", mem_b["text"])
+    eligibility.add_lineage_edge(
+        mem_b["id"], "memory", mem_a["id"], "memory")
+    summary_id = eligibility.persona_summary_id(device, "US01")
+    eligibility.evaluate_text(summary_id, "persona_summary", "摘要")
+    eligibility.add_lineage_edge(
+        summary_id, "persona_summary", letter["id"], "letter")
+    assert eligibility.is_eligible(mem_a["id"], "memory")
+    assert eligibility.is_eligible(mem_b["id"], "memory")
+
+    _unreachable_object_store(monkeypatch)
+    with pytest.raises(tombstones.DeletionNotCommitted):
+        database.delete_letter_for_device(device, letter["id"])
+    for mid in (mem_a["id"], mem_b["id"]):
+        record = eligibility.get_eligibility(mid, "memory")
+        assert record["eligibility"] == "pending"
+        assert record["reason_code"] == "deletion_pending"
+
+    monkeypatch.delenv("PENPAL_TOMBSTONE_OBJECT_ENDPOINT")
+    monkeypatch.delenv("PENPAL_TOMBSTONE_OBJECT_BUCKET")
+    assert database.delete_letter_for_device(device, letter["id"])
+    # Both A and its lineage descendant B are restored; the
+    # summary stays pending until republished.
+    assert eligibility.is_eligible(mem_a["id"], "memory")
+    assert eligibility.is_eligible(mem_b["id"], "memory")
+    summary_record = eligibility.get_eligibility(
+        summary_id, "persona_summary")
+    assert summary_record["eligibility"] == "pending"
+
+
+def test_supersede_writer_writes_back_source_revisions(isolated_db):
+    # The supersede writer moves the old fact's revision pointer
+    # inside the publish transaction; the new revision must be
+    # written back into source_memory_revisions on commit, or
+    # the summary publish later in the same batch TOCTOU-fails
+    # against the stale prompt-stage revision.
+    device = "rev-writer-writeback"
+    old = database.create_memory(
+        device, "US01", "profile", "他住在新加坡", importance=0.9,
+        entity="user", fact_key="primary_residence")
+    eligibility.evaluate_text(old["id"], "memory", old["text"])
+    letter = database.create_user_letter(
+        device, "US01", "我搬到吉隆坡了。", "2999-01-01", False)
+    eligibility.evaluate_letter(
+        {"id": letter["id"], "direction": "user",
+         "text": "我搬到吉隆坡了。"})
+    snapshot = eligibility.snapshot_versions(
+        [(letter["id"], "letter"), (old["id"], "memory")])
+    revisions = {int(old["id"]): old["current_revision_id"]}
+    applied = evolution._apply_llm_consolidation(
+        device, "US01",
+        {"memories": [{
+            "kind": "profile", "text": "他住在吉隆坡",
+            "emotion": None, "importance": 0.9, "entity": "user",
+            "fact_key": "primary_residence",
+            "confidence": "high", "update_reason": "new_period",
+            "valid_from": "2026-12-01"}],
+         "persona_summary": "他刚搬到吉隆坡。"},
+        source_letter_ids=[letter["id"]],
+        source_memory_ids=[old["id"]], snapshot=snapshot,
+        evidence_letter_ids=[letter["id"]],
+        source_memory_revisions=revisions)
+    assert applied["publish_failed"] == 0, applied
+    assert applied["superseded"] == 1
+    assert applied["persona_updated"] is True
+    current_old = database.get_memory(old["id"])
+    assert current_old["status"] == "superseded"
+    assert revisions[int(old["id"])] == \
+        current_old["current_revision_id"]

@@ -149,8 +149,8 @@ medium；剩 0 封降 low+disputed）→ 变化追加 `evidence_removed` 版
   分段提炼（>12000 字符）每段前刷新 memories、信件资格与快照。
 - supersede 原子化与恢复：旧事实退役在新事实 publish 事务内完成
   （CAS 冲突整批回滚）；dedupe 重试重仲裁；启动恢复把单值槽位
-  双 active 收敛为一（valid_from/system_from/id 定胜负，幂等）、
-  无 active 且后继缺失时恢复最新 superseded。
+  双 active 收敛为一（valid_from/system_from/id 定胜负，幂等；
+  第二轮起仅收敛 eligible、无复活分支，见下）。
 - 删信重评不复活 superseded/historical/resolved；user_edit 新版
   继承上一版 memory_sources 证据。
 - 对象存储：ListObjectsV2 分页（IsTruncated/
@@ -163,3 +163,19 @@ medium；剩 0 封降 low+disputed）→ 变化追加 `evidence_removed` 版
   `MAX(disabled_all)` fail-closed。
 - 运营 importance 留 memories 不 mint revision 的口径经双审同意，
   本轮未改。
+
+## 双审修复第二轮（2026-12-22，PR #17 复核轮 2）
+
+- 删信恢复与隔离对称：隔离时经证据引用记忆（memory_sources，
+  无 lineage 边）到达的派生后代，删信提交后同样恢复
+  （仅恢复本次 deletion_pending 的记忆；摘要仍 pending 待重发）。
+- supersede 启动恢复只收敛 eligible：pending/ineligible/
+  deletion_pending/未评估的 active 事实既不胜出也不被退役，
+  不得顶掉活着的 eligible 事实。无条件复活分支移除：
+  后继行缺失无法区分「新事实未落库」与「用户正式删除新事实」，
+  superseded 旧事实永不自动恢复 active（publish+supersede
+  同事务，半截 supersede 不会悬空槽位）。
+- supersede writer 回写：publish 事务内退役旧事实产生的新
+  revision，发布提交后回写 `source_memory_revisions`，
+  同批后续纠正/摘要/条目按新 revision 做 TOCTOU 校验；
+  回滚时不回写（指针未实际移动）。
