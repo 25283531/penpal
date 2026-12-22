@@ -14,9 +14,15 @@ is INCOMPLETE and the exit code is non-zero. There is no
 --allow-incomplete bypass. --validate-only still passes and
 prints a notice.
 
---run requires BOTH --judge-provider and --judge-model
-(heterogeneous judge is mandatory, not a warning); missing either
-refuses to run (exit 2, no baseline written).
+--run requires generation AND judge provider/model, all four
+explicit (--generation-provider/--generation-model and
+--judge-provider/--judge-model). Generation runs on exactly that
+provider/model with failover OFF, and the judge model must differ
+from the generation model (same model name is refused even across
+providers — same underlying model is not heterogeneous; same
+provider with a different model is allowed). Missing or identical
+configuration refuses to run (exit 2, no baseline written). The
+baseline records the actual generation/judge provider+model used.
 """
 import argparse
 import json
@@ -120,38 +126,44 @@ def _seed_chain(device_id: str, character_id: str, seed: dict) -> None:
               other_dev)
 
 
-def _generation_info(database) -> tuple[str | None, str | None]:
-    """Configured generation-side provider/model for the baseline
-    record (default configured provider; per-call failover may
-    still switch). (None, None) when nothing is configured."""
-    try:
-        from app.llm import list_llm_providers
-        configured = [p for p in list_llm_providers() if p["configured"]]
-        if not configured:
-            return None, None
-        default = database.get_setting("llm.default_provider", "qwen")
-        chosen = next((p for p in configured if p["id"] == default),
-                      configured[0])
-        return chosen["id"], chosen["model"] or None
-    except Exception:
-        return None, None
+def _heterogeneous(generation_provider, generation_model,
+                   judge_provider, judge_model) -> str | None:
+    """None when the config is a valid heterogeneous pairing,
+    else the refusal reason. Policy: all four explicit; judge
+    model must differ from generation model (case-insensitive,
+    across providers too); same provider + different model OK."""
+    if not generation_provider or not generation_model:
+        return ("--run requires BOTH --generation-provider and "
+                "--generation-model (explicit generation config, "
+                "failover off)")
+    if not judge_provider or not judge_model:
+        return ("--run requires BOTH --judge-provider and "
+                "--judge-model (heterogeneous judge)")
+    if generation_model.strip().lower() == judge_model.strip().lower():
+        return (f"judge model {judge_model!r} is the same model as "
+                f"generation model {generation_model!r}; a judge "
+                "must be heterogeneous, refusing to run")
+    return None
 
 
 def run(probes: list[dict], out: Path, judge_provider: str | None = None,
-        judge_model: str | None = None) -> int:
-    # Heterogeneous judge is mandatory: refuse before generating
+        judge_model: str | None = None,
+        generation_provider: str | None = None,
+        generation_model: str | None = None) -> int:
+    # Heterogeneous judge is mandatory and VERIFIED against the
+    # explicit generation config: refuse before generating
     # anything or writing any baseline.
-    if not judge_provider or not judge_model:
-        print("ERROR: --run requires BOTH --judge-provider and "
-              "--judge-model (heterogeneous judge); refusing to run, "
-              "no baseline written", file=sys.stderr)
+    refusal = _heterogeneous(generation_provider, generation_model,
+                             judge_provider, judge_model)
+    if refusal:
+        print(f"ERROR: {refusal}; no baseline written",
+              file=sys.stderr)
         return 2
     import uuid
     from app import database
     from app.context import build_reply_context
     from app.llm import LLMError, LLMNotConfigured, chat_complete, generate_reply_text
     database.init_db()
-    generation_provider, generation_model = _generation_info(database)
     results = []
     judge_errors = 0
     for p in probes:
@@ -176,9 +188,10 @@ def run(probes: list[dict], out: Path, judge_provider: str | None = None,
                 device_id, char_id, query_text=p["user_letter"],
                 language=language)
             char = database.character_for_llm(char_id, device_id)
-            reply = generate_reply_text(char, p["user_letter"],
-                                        context=context or None,
-                                        language=language)
+            reply = generate_reply_text(
+                char, p["user_letter"], context=context or None,
+                language=language, provider=generation_provider,
+                model=generation_model)
         except (LLMNotConfigured, LLMError) as e:
             print(f"LLM unavailable, aborting (no fake baseline): {e}",
                   file=sys.stderr)
@@ -235,6 +248,11 @@ def main() -> int:
     ap.add_argument("--validate-only", action="store_true")
     ap.add_argument("--run", action="store_true")
     ap.add_argument("--out", default="eval/baseline.json")
+    ap.add_argument("--generation-provider", default=None,
+                    help="generation provider id (required with "
+                         "--run; failover off)")
+    ap.add_argument("--generation-model", default=None,
+                    help="generation model name (required with --run)")
     ap.add_argument("--judge-provider", default=None,
                     help="heterogeneous judge provider id "
                          "(required with --run)")
@@ -260,7 +278,9 @@ def main() -> int:
     if args.run:
         return run(probes, Path(args.out),
                    judge_provider=args.judge_provider,
-                   judge_model=args.judge_model)
+                   judge_model=args.judge_model,
+                   generation_provider=args.generation_provider,
+                   generation_model=args.generation_model)
     ap.print_help()
     return 0
 

@@ -573,3 +573,56 @@ def test_scheduler_pass_survives_pending_consumer_failure():
     assert "consumer exploded" in \
         result["consolidation_pending"]["error"]
     assert result["consolidation_pending"]["resolved"] == 0
+
+
+def test_pending_retry_reuses_validated_result_no_llm():
+    """Round 3 P1-1: publish-failed job persists its validated
+    result encrypted; retry re-applies THAT result — the LLM is
+    not called again, so a different regeneration cannot create
+    semantic duplicates."""
+    device = "batch1-pending-validated-reuse"
+    letter = _seed(device)
+
+    def fake_chat(system, user, **kw):
+        eligibility.set_eligibility(
+            letter["id"], "letter", "pending", reason_code="under_review")
+        return VALID
+
+    with patch("app.evolution.chat_complete", side_effect=fake_chat):
+        out = evolution.run_consolidation(device, "US01", force=True)
+    assert out["status"] == "pending", out
+    row = database.list_consolidation_pending(device, "US01")[0]
+    assert row["validated_result"]["data"]["memories"][0]["text"] == \
+        "他搬到了新城市"
+    # Stored encrypted: raw column holds no plaintext memory text.
+    conn = database.connect()
+    try:
+        enc = conn.execute(
+            "SELECT validated_result_enc FROM consolidation_pending"
+            " WHERE device_id = ?", (device,)).fetchone()[0]
+    finally:
+        conn.close()
+    assert enc and "他搬到了新城市" not in enc
+    assert database.is_encrypted(enc)
+
+    eligibility.set_eligibility(letter["id"], "letter", "eligible")
+    different = json.dumps({
+        "memories": [{"kind": "milestone",
+                      "text": "他搬去了另一座城市生活",
+                      "importance": 0.8}],
+        "persona_summary": "完全不同的摘要。",
+    }, ensure_ascii=False)
+    with patch("app.evolution.chat_complete",
+               return_value=different) as mock:
+        counts = evolution.process_consolidation_pending(limit=50)
+    assert counts["resolved"] >= 1
+    # This device's job never re-called the LLM (other queued
+    # schema-failed jobs may legitimately regenerate).
+    for call in mock.call_args_list:
+        assert ZH_LETTER[:20] not in str(call)
+    texts = sorted(m["text"]
+                   for m in database.list_memories(device, "US01"))
+    assert texts == ["他搬到了新城市", "他用晨跑给自己打气"]
+    assert "刚搬到新城市" in database.get_persona(
+        device, "US01")["summary"]
+    assert database.list_consolidation_pending(device, "US01") == []

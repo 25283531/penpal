@@ -848,7 +848,8 @@ def _structured_consolidation(device_id: str, character_id: str,
                               old_summary: str, language: str,
                               snapshot: dict | None = None,
                               summary_replace_lineage: bool = False,
-                              source_summary_id: str | None = None) -> dict:
+                              source_summary_id: str | None = None,
+                              validated_result: dict | None = None) -> dict:
     """One structured-output consolidation job (定稿 §3.2).
 
     Strict schema validation replaces brace-truncation salvage:
@@ -874,7 +875,8 @@ def _structured_consolidation(device_id: str, character_id: str,
         outcome["idempotent_replay"] = True
         return outcome
 
-    def _queue_pending(raw: str, error_reason: str) -> dict:
+    def _queue_pending(raw: str, error_reason: str,
+                       validated: dict | None = None) -> dict:
         database.record_consolidation_pending(
             job_id=job_id, idempotency_key=key, device_id=device_id,
             character_id=character_id,
@@ -882,43 +884,64 @@ def _structured_consolidation(device_id: str, character_id: str,
             extractor_version=consolidation_schema.EXTRACTOR_VERSION,
             prompt_version=consolidation_schema.PROMPT_VERSION,
             schema_version=consolidation_schema.SCHEMA_VERSION,
-            result_hash=consolidation_schema.result_hash(raw),
-            error_reason=error_reason)
+            result_hash=((validated or {}).get("result_hash")
+                         or consolidation_schema.result_hash(raw)),
+            error_reason=error_reason,
+            validated_result=validated)
         outcome["pending"] = True
         return outcome
 
-    system, user = _consolidation_prompt(
-        events, memories, character_id=character_id,
-        language=language, old_summary=old_summary)
-    try:
-        raw = chat_complete(system, user, max_tokens=800,
-                            temperature=0.15, json_mode=True)
-    except (LLMNotConfigured, LLMError):
-        return outcome
-    try:
-        data = consolidation_schema.parse_and_validate(
-            raw, language=language)
-    except ConsolidationSchemaError as first_error:
+    raw = ""
+    stored_hash = ""
+    if validated_result is not None:
+        # Retry of a publish-failed job: re-apply the EXACT
+        # schema-validated result persisted (encrypted) at queue
+        # time — never re-call the LLM, whose non-deterministic
+        # output defeats (kind,text) dedupe (round 3 P1-1).
+        # Re-validate defensively; a corrupt payload re-queues
+        # (stored payload preserved) and applies nothing.
         try:
-            raw = chat_complete(
-                system,
-                user + consolidation_schema.correction_prompt(
-                    first_error.errors, language=language),
-                max_tokens=800, temperature=0.15, json_mode=True)
-        except (LLMNotConfigured, LLMError) as provider_error:
+            data = consolidation_schema.validate_consolidation(
+                validated_result["data"], language=language)
+        except Exception as exc:  # noqa: BLE001
             return _queue_pending(
-                raw,
-                "attempt 1: " + "; ".join(first_error.errors)
-                + f" | correction retry provider error: "
-                  f"{type(provider_error).__name__}")
+                "", "stored validated result invalid: "
+                    f"{type(exc).__name__}",
+                validated=validated_result)
+        stored_hash = validated_result.get("result_hash") or ""
+    else:
+        system, user = _consolidation_prompt(
+            events, memories, character_id=character_id,
+            language=language, old_summary=old_summary)
+        try:
+            raw = chat_complete(system, user, max_tokens=800,
+                                temperature=0.15, json_mode=True)
+        except (LLMNotConfigured, LLMError):
+            return outcome
         try:
             data = consolidation_schema.parse_and_validate(
                 raw, language=language)
-        except ConsolidationSchemaError as second_error:
-            return _queue_pending(
-                raw,
-                "attempt 1: " + "; ".join(first_error.errors)
-                + " | attempt 2: " + "; ".join(second_error.errors))
+        except ConsolidationSchemaError as first_error:
+            try:
+                raw = chat_complete(
+                    system,
+                    user + consolidation_schema.correction_prompt(
+                        first_error.errors, language=language),
+                    max_tokens=800, temperature=0.15, json_mode=True)
+            except (LLMNotConfigured, LLMError) as provider_error:
+                return _queue_pending(
+                    raw,
+                    "attempt 1: " + "; ".join(first_error.errors)
+                    + f" | correction retry provider error: "
+                      f"{type(provider_error).__name__}")
+            try:
+                data = consolidation_schema.parse_and_validate(
+                    raw, language=language)
+            except ConsolidationSchemaError as second_error:
+                return _queue_pending(
+                    raw,
+                    "attempt 1: " + "; ".join(first_error.errors)
+                    + " | attempt 2: " + "; ".join(second_error.errors))
     applied = _apply_llm_consolidation(
         device_id, character_id, data, language=language,
         source_letter_ids=source_letter_ids,
@@ -932,18 +955,24 @@ def _structured_consolidation(device_id: str, character_id: str,
         # these letters. Queue pending for reprocessing instead;
         # already-published parts dedupe on the rerun.
         outcome.update(applied)
+        # Persist the validated result (encrypted) so the retry
+        # re-applies THIS result instead of regenerating.
         return _queue_pending(
             raw,
             f"publish_rejected: {applied['publish_failed']} derived"
             " object(s) failed lineage publish (source changed or"
-            " ineligible during generation)")
+            " ineligible during generation)",
+            validated={"data": data,
+                       "result_hash": stored_hash or
+                       consolidation_schema.result_hash(raw)})
     database.record_consolidation_applied(
         job_id=job_id, idempotency_key=key, device_id=device_id,
         character_id=character_id, source_letter_ids=source_letter_ids,
         extractor_version=consolidation_schema.EXTRACTOR_VERSION,
         prompt_version=consolidation_schema.PROMPT_VERSION,
         schema_version=consolidation_schema.SCHEMA_VERSION,
-        result_hash=consolidation_schema.result_hash(raw),
+        result_hash=stored_hash or
+        consolidation_schema.result_hash(raw),
         memories_added=applied["added"])
     database.resolve_consolidation_pending(key)
     outcome.update(applied)
@@ -1059,7 +1088,8 @@ def process_consolidation_pending(
                 device_id, character_id, events, memories,
                 old_summary, language, snapshot=snapshot,
                 summary_replace_lineage=summary_replace_lineage,
-                source_summary_id=source_summary_id)
+                source_summary_id=source_summary_id,
+                validated_result=row.get("validated_result"))
             counts["memories_added"] += out.get("added", 0)
             if out["idempotent_replay"] or \
                     database.get_consolidation_applied(

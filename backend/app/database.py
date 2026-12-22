@@ -241,6 +241,7 @@ CREATE TABLE IF NOT EXISTS consolidation_pending (
     prompt_version TEXT NOT NULL,
     schema_version TEXT NOT NULL,
     result_hash TEXT NOT NULL,
+    validated_result_enc TEXT,
     error_reason TEXT NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 1,
     status TEXT NOT NULL DEFAULT 'pending',
@@ -565,6 +566,9 @@ def _migrate_columns() -> None:
             ("region_country", "TEXT"),
             ("region_state", "TEXT"),
             ("region_source", "TEXT"),
+        ],
+        "consolidation_pending": [
+            ("validated_result_enc", "TEXT"),
         ],
         "subscriptions": [
             ("last_notification_uuid", "TEXT"),
@@ -2802,8 +2806,10 @@ def set_consolidation_last_run(device_id: str, character_id: str, when: str) -> 
 # consolidation_pending (no pseudo memories, no persona update); a
 # job that applied successfully is recorded in consolidation_applied
 # so a replay with the same idempotency key is a no-op. Neither
-# table stores letter text or raw model output — source ids, version
-# stamps, the output hash and the (value-free) error reason only.
+# table stores letter text or raw model output in plaintext — source
+# ids, version stamps, the output hash and the (value-free) error
+# reason, plus (publish-failure path only) the schema-validated
+# result encrypted at rest for deterministic retry.
 
 def _consolidation_job_row(row) -> dict | None:
     if row is None:
@@ -2813,6 +2819,13 @@ def _consolidation_job_row(row) -> dict | None:
         d["source_letter_ids"] = json.loads(d["source_letter_ids"])
     except (ValueError, TypeError):
         d["source_letter_ids"] = []
+    enc = d.pop("validated_result_enc", None)
+    d["validated_result"] = None
+    if enc:
+        try:
+            d["validated_result"] = json.loads(decrypt_or_keep(enc))
+        except (ValueError, TypeError):
+            d["validated_result"] = None
     return d
 
 
@@ -2821,27 +2834,41 @@ def record_consolidation_pending(
     character_id: str, source_letter_ids: list[int],
     extractor_version: str, prompt_version: str, schema_version: str,
     result_hash: str, error_reason: str,
+    validated_result: dict | None = None,
 ) -> dict:
     """Queue (or re-queue) a failed consolidation job. Same
-    idempotency key => same row, attempts + 1, latest hash/error."""
+    idempotency key => same row, attempts + 1, latest hash/error.
+    validated_result (schema-validated payload + its result hash)
+    is stored ENCRYPTED so a retry can re-apply the exact same
+    result without re-calling the LLM (review round 3 P1-1:
+    regeneration is non-deterministic and (kind,text) dedupe
+    cannot recognise semantic duplicates). A re-queue without a
+    validated result keeps the previously stored one."""
     now = _now_iso()
+    validated_enc = (encrypt_text(json.dumps(
+        validated_result, ensure_ascii=False))
+        if validated_result is not None else None)
     with connect() as conn:
         conn.execute(
             "INSERT INTO consolidation_pending (job_id, idempotency_key,"
             " device_id, character_id, source_letter_ids,"
             " extractor_version, prompt_version, schema_version,"
-            " result_hash, error_reason, attempts, status,"
-            " created_at, updated_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'pending', ?, ?)"
+            " result_hash, validated_result_enc, error_reason,"
+            " attempts, status, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'pending', ?, ?)"
             " ON CONFLICT(idempotency_key) DO UPDATE SET"
             " result_hash = excluded.result_hash,"
+            " validated_result_enc = COALESCE("
+            "excluded.validated_result_enc,"
+            " consolidation_pending.validated_result_enc),"
             " error_reason = excluded.error_reason,"
             " attempts = consolidation_pending.attempts + 1,"
             " status = 'pending', updated_at = excluded.updated_at",
             (job_id, idempotency_key, device_id, character_id,
              json.dumps([int(i) for i in source_letter_ids]),
              extractor_version, prompt_version, schema_version,
-             result_hash, error_reason[:2000], now, now),
+             result_hash, validated_enc, error_reason[:2000],
+             now, now),
         )
     return get_consolidation_pending(idempotency_key)
 

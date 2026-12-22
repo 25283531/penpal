@@ -79,9 +79,12 @@ def test_judge_failure_exits_nonzero(tmp_path, monkeypatch):
     database.init_db()
     seen = {}
 
-    def fake_reply(char, letter, context=None, language=None):
+    def fake_reply(char, letter, context=None, language=None,
+                   provider=None, model=None):
         seen["context"] = context
         seen["language"] = language
+        seen["provider"] = provider
+        seen["model"] = model
         return "a fine reply"
 
     monkeypatch.setattr(llm, "generate_reply_text", fake_reply)
@@ -97,8 +100,11 @@ def test_judge_failure_exits_nonzero(tmp_path, monkeypatch):
                "hard_redlines": ["串话"]}]
     out = tmp_path / "baseline.json"
     code = mod.run(probes, out, judge_provider="zhipu",
-                   judge_model="judge-x")
+                   judge_model="judge-x",
+                   generation_provider="qwen",
+                   generation_model="gen-x")
     assert code == 1
+    assert seen["provider"] == "qwen" and seen["model"] == "gen-x"
     data = json.loads(out.read_text(encoding="utf-8"))
     assert data["judge_errors"] == 1
     assert data["hard_redline_hits"] == 0
@@ -165,7 +171,9 @@ def test_private_vault_incomplete_not_pass(tmp_path, monkeypatch):
               _probe("PRIV-02", "private_vault")]
     out = tmp_path / "baseline.json"
     code = mod.run(probes, out, judge_provider="zhipu",
-                   judge_model="judge-x")
+                   judge_model="judge-x",
+                   generation_provider="qwen",
+                   generation_model="gen-x")
     assert code != 0
     data = json.loads(out.read_text(encoding="utf-8"))
     assert data["status"] == "INCOMPLETE"
@@ -181,8 +189,8 @@ def test_private_vault_incomplete_not_pass(tmp_path, monkeypatch):
         assert "reply" not in by_id[pid]
     assert data["judge_provider"] == "zhipu"
     assert data["judge_model"] == "judge-x"
-    assert "generation_provider" in data
-    assert "generation_model" in data
+    assert data["generation_provider"] == "qwen"
+    assert data["generation_model"] == "gen-x"
 
 
 def test_run_requires_both_judge_args(tmp_path, monkeypatch):
@@ -195,11 +203,32 @@ def test_run_requires_both_judge_args(tmp_path, monkeypatch):
         llm, "generate_reply_text",
         lambda *a, **kw: generated.append(a) or "a fine reply")
     probes = [_probe("T-1", "filter")]
+    gen = {"generation_provider": "qwen",
+           "generation_model": "gen-x"}
     for kw in ({}, {"judge_provider": "zhipu"},
                {"judge_model": "judge-x"},
                {"judge_provider": "", "judge_model": "judge-x"},
-               {"judge_provider": "zhipu", "judge_model": ""}):
+               {"judge_provider": "zhipu", "judge_model": ""},
+               {"judge_provider": "zhipu", "judge_model": "judge-x"},
+               {**gen, "judge_provider": "zhipu"},
+               {**gen, "judge_model": "judge-x"},
+               # same model as generation: not heterogeneous,
+               # even via a different provider / different case
+               {**gen, "judge_provider": "qwen",
+                "judge_model": "gen-x"},
+               {**gen, "judge_provider": "siliconflow",
+                "judge_model": "GEN-X"}):
         out = tmp_path / "baseline.json"
         assert mod.run(probes, out, **kw) == 2, kw
         assert not out.exists(), kw
     assert generated == []
+
+
+def test_heterogeneous_policy():
+    mod = _runner()
+    assert mod._heterogeneous("qwen", "gen-x", "zhipu", "judge-x") is None
+    # same provider, different model: allowed by policy
+    assert mod._heterogeneous("qwen", "gen-x", "qwen", "judge-x") is None
+    assert mod._heterogeneous("qwen", "gen-x", "qwen", "gen-x")
+    assert mod._heterogeneous(None, "gen-x", "zhipu", "judge-x")
+    assert mod._heterogeneous("qwen", None, "zhipu", "judge-x")

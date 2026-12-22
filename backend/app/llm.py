@@ -489,7 +489,7 @@ def build_system_prompt(character: dict, language: str,
 def generate_reply_text(
     character: dict, user_letter: str, context: str | None = None,
     provider: str | None = None, max_attempts: int = 2,
-    language: str | None = None,
+    language: str | None = None, model: str | None = None,
 ) -> str:
     """Generate one pen-pal reply in the incoming letter's language,
     validating each attempt with the language-aware content filter.
@@ -547,7 +547,7 @@ def generate_reply_text(
             messages, max_tokens=max_tokens,
             temperature=0.8 if attempt == 0 else 0.5,
             timeout=90.0, preferred=provider,
-            allow_failover=provider is None)
+            allow_failover=provider is None, model=model)
         ok, problems = validate_reply(text, language=lang)
         if ok:
             return text
