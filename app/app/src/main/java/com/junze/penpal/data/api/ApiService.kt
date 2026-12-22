@@ -198,6 +198,13 @@ data class ChangePasswordRequest(
     val newPassword: String
 )
 
+/** POST /auth/delete-account body: password re-auth + typed
+ * confirmation (server checks confirm == "DELETE" independently). */
+data class DeleteAccountRequest(
+    val password: String,
+    val confirm: String = "DELETE"
+)
+
 data class GenericOkResponse(
     val ok: Boolean? = null,
     val message: String? = null,
@@ -648,6 +655,15 @@ interface ApiService {
     suspend fun changePassword(
         @Header("Authorization") token: String,
         @Body request: ChangePasswordRequest
+    ): GenericOkResponse
+
+    /** Permanently delete the account and all its server data
+     * (letters, memories, persona). Irreversible; the token dies
+     * with the account. Play requires this in-app path. */
+    @POST("auth/delete-account")
+    suspend fun deleteAccount(
+        @Header("Authorization") token: String,
+        @Body request: DeleteAccountRequest
     ): GenericOkResponse
 
     @POST("auth/forgot-password")

@@ -19,6 +19,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Divider
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -48,6 +49,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -209,6 +211,19 @@ class MeViewModel(
         }
     }
 
+    /** Permanently delete the account (Play batch B). The repository
+     * clears the local session only after the server confirms, so a
+     * failure here leaves the user signed in with data intact. */
+    fun deleteAccount(password: String) {
+        viewModelScope.launch {
+            _busy.value = true
+            repository.deleteAccount(password)
+                .onSuccess { _notice.value = Notice(R.string.account_deleted) }
+                .onFailure { _notice.value = it.userNotice() }
+            _busy.value = false
+        }
+    }
+
     fun clearNotice() {
         _notice.value = null
     }
@@ -262,6 +277,8 @@ fun MeScreen(
 
     var editingName by remember { mutableStateOf(false) }
     var nameDraft by remember { mutableStateOf("") }
+    var showDeleteAccount by remember { mutableStateOf(false) }
+    var deletePassword by remember { mutableStateOf("") }
     var editingRegion by remember { mutableStateOf(false) }
     var regionCountryDraft by remember { mutableStateOf("") }
     var regionStateDraft by remember { mutableStateOf("") }
@@ -736,6 +753,20 @@ fun MeScreen(
                                 Text(text = stringResource(R.string.account_logout))
                             }
                             Spacer(modifier = Modifier.height(8.dp))
+                            OutlinedButton(
+                                onClick = {
+                                    deletePassword = ""
+                                    showDeleteAccount = true
+                                },
+                                enabled = !busy,
+                                modifier = Modifier.fillMaxWidth().height(48.dp)
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.account_delete),
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
                         }
                     }
                 }
@@ -784,6 +815,52 @@ fun MeScreen(
                 }
             }
         }
+    }
+
+    if (showDeleteAccount) {
+        AlertDialog(
+            onDismissRequest = { if (!busy) showDeleteAccount = false },
+            title = { Text(text = stringResource(R.string.account_delete)) },
+            text = {
+                Column {
+                    Text(text = stringResource(R.string.account_delete_warning))
+                    Spacer(modifier = Modifier.height(12.dp))
+                    OutlinedTextField(
+                        value = deletePassword,
+                        onValueChange = { deletePassword = it },
+                        label = {
+                            Text(text = stringResource(R.string.account_current_password))
+                        },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showDeleteAccount = false
+                        viewModel.deleteAccount(deletePassword)
+                        deletePassword = ""
+                    },
+                    enabled = !busy && deletePassword.isNotEmpty()
+                ) {
+                    Text(
+                        text = stringResource(R.string.account_delete_confirm),
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showDeleteAccount = false },
+                    enabled = !busy
+                ) {
+                    Text(text = stringResource(R.string.common_cancel))
+                }
+            }
+        )
     }
 }
 

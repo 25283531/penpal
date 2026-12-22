@@ -74,30 +74,34 @@ def _wrong_key() -> str:
 
 def test_privacy_text_covers_audit_points():
     text = email_auth.PRIVACY_TEXT
-    assert email_auth.PRIVACY_UPDATED_AT == "2026-12-20"
+    assert email_auth.PRIVACY_UPDATED_AT == "2026-12-22"
     assert len(text) <= 600, f"privacy text too long: {len(text)} chars"
     # purpose of collecting letter content
     assert "慢信服务" in text
     assert "公检法" in text and "依法" in text
     # admin cannot see content day-to-day; views need the key file + audit
-    assert "管理员日常看不到任何信件内容" in text
+    assert "管理员日常看不到内容" in text
     assert "只能看到汇总数字" in text
     assert "解密密钥" in text
     assert "审计日志" in text
     assert "无法跳过" in text
-    assert "审计日志本身不记录信件内容" in text
-    # retained clauses
-    assert "服务端仍加密留存，仅依法留存" in text
-    assert "彻底删除" not in text
+    assert "审计日志（不记内容）" in text
+    # Play batch B: deletion really deletes (no retained-after-cancel
+    # wording), LLM sharing and contact are disclosed
+    assert "从现行系统删除" in text and "不可恢复" in text
+    assert "delete-account" in text
+    assert "大模型服务商" in text and "硅基流动" in text
+    assert "support@slowfriend.app" in text
+    assert "注销后账号不可再用，服务端仍加密留存" not in text
     assert "未成年人" in text and "2 小时" in text
     # date of birth: collected only to check 18+, no real-name verification
     assert "出生日期" in text and "年满 18 周岁" in text
     assert "实名认证" in text
-    assert "出生日期加密保存，不会在任何界面原样展示" in text
-    assert "虚假年龄" in text and "承担法律责任" in text
+    assert "加密保存、不原样展示" in text
+    assert "虚假年龄" in text and "责任自负" in text
     assert "AI 生成" in text and "2000" in text
     # crisis protocol disclosure
-    assert "危机处理" in text and "12356" in text and "110/120" in text
+    assert "危机来信" in text and "12356" in text and "110/120" in text
     # App offline fallback text is the same text as the backend
     app_path = (
         Path(__file__).resolve().parent.parent.parent

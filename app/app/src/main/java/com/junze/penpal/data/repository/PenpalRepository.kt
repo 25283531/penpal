@@ -18,6 +18,7 @@ import com.junze.penpal.data.api.GoogleVerifyRequest
 import com.junze.penpal.data.api.LetterDto
 import com.junze.penpal.data.api.LoginEmailRequest
 import com.junze.penpal.data.api.MembershipStatusDto
+import com.junze.penpal.data.api.DeleteAccountRequest
 import com.junze.penpal.data.api.DeleteMemoryResponse
 import com.junze.penpal.data.api.MemoryListResponse
 import com.junze.penpal.data.api.MemorySettingsRequest
@@ -362,6 +363,29 @@ class PenpalRepository(
         db.letterDao().clearAll()
         db.characterDao().clearAll()
         if (!retired) authenticate()
+        Unit
+    }
+
+    /**
+     * Permanently delete the account and all its server data
+     * (Play batch B). Unlike [logout] this is NOT best effort: the
+     * local session and caches are cleared only after the server
+     * confirms deletion, so a wrong password or a network failure
+     * leaves the account fully intact and signed in. Deliberately
+     * bypasses withAuth: its 401 handling would turn "wrong
+     * password" into "session expired" (and must never retry a
+     * deletion under a fresh anonymous identity).
+     */
+    suspend fun deleteAccount(password: String): Result<Unit> = runCatching {
+        val header = authHeader()
+        apiClient.service().deleteAccount(header, DeleteAccountRequest(password))
+        settings.saveToken(null)
+        settings.saveAccountEmail(null)
+        settings.saveEmailVerified(false)
+        settings.saveDisplayName(null)
+        settings.clearAllDrafts()
+        db.letterDao().clearAll()
+        db.characterDao().clearAll()
         Unit
     }
 

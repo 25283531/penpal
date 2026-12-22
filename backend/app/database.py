@@ -22,8 +22,9 @@ Tables:
 - characters: seeded overseas 21 from app/characters.py (fixed text).
 - relationships: one row per (device, character); status active/ended;
   ended_at + reconnect_until (+30 days). Ended rows stay user-visible
-  for 30 days, then user-invisible — but letters/memories are NEVER
-  hard-deleted (soft delete only, encrypted retention for legal/audit).
+  for 30 days, then user-invisible; letters/memories stay encrypted
+  until the account itself is deleted (app/account_deletion.py hard-
+  deletes everything — Play batch B).
 - letters: user letters (direction=user, status in_transit/replied)
   and AI replies (direction=ai, status delivered, ai_generated=1).
   Text is Fernet-encrypted at rest.
@@ -2588,7 +2589,8 @@ def start_relationship(device_id: str, character_id: str, max_active: int) -> di
 
 def end_relationship(device_id: str, character_id: str) -> dict | None:
     """End a relationship. The 30-day reconnect window starts now.
-    Letters/memories are NOT deleted — soft delete only (see module doc)."""
+    Letters/memories are NOT deleted here; only account deletion
+    (app/account_deletion.py) hard-deletes them."""
     rel = get_relationship(device_id, character_id)
     if not rel or rel["status"] != "active":
         return rel
@@ -3825,6 +3827,13 @@ def _erase_tombstone_target(record: dict) -> None:
     """Tombstone erase callback: idempotent main-DB erasure for a
     committed deletion (memory or letter)."""
     target_type = record.get("target_type")
+    if target_type == "account":
+        # Backup anti-resurrection replay (Play batch B): erase
+        # the restored account before serving. Lazy import:
+        # account_deletion imports this module.
+        from . import account_deletion as _account_deletion
+        _account_deletion.erase_account_record(record)
+        return
     target_id = record.get("target_id") or record.get("memory_id")
     if target_id is None:
         return
@@ -3859,6 +3868,10 @@ def _isolate_tombstone_target(record: dict) -> None:
     pending/source_deleted until republished); a committed
     memory deletion invalidates its descendants outright."""
     target_type = record.get("target_type")
+    if target_type == "account":
+        from . import account_deletion as _account_deletion
+        _account_deletion.isolate_account_record(record)
+        return
     if target_type not in ("memory", "letter"):
         return
     target_id = record.get("target_id") or record.get("memory_id")
@@ -5892,16 +5905,23 @@ def create_verification_code(email: str, purpose: str, code_hash: str, expires_a
         return cur.lastrowid
 
 
-def get_latest_unused_code(email: str) -> dict | None:
-    """Latest unused code for this email, any purpose (verify/reset share
-    the same 6-digit code channel)."""
+def get_latest_unused_code(email: str, purpose: str | None = None) -> dict | None:
+    """Latest unused code for this email. Without `purpose`, any
+    purpose (verify/reset share the same 6-digit code channel, as
+    before). With `purpose`, only that purpose — account deletion
+    passes purpose="delete" so a verify/reset code can never be
+    replayed to delete the account."""
+    sql = (
+        "SELECT id, email, purpose, code_hash, expires_at, attempts, used, created_at"
+        " FROM verification_codes WHERE email = ? AND used = 0"
+    )
+    params: tuple = (email,)
+    if purpose is not None:
+        sql += " AND purpose = ?"
+        params = (email, purpose)
+    sql += " ORDER BY id DESC LIMIT 1"
     with connect() as conn:
-        row = conn.execute(
-            "SELECT id, email, purpose, code_hash, expires_at, attempts, used, created_at"
-            " FROM verification_codes WHERE email = ? AND used = 0"
-            " ORDER BY id DESC LIMIT 1",
-            (email,),
-        ).fetchone()
+        row = conn.execute(sql, params).fetchone()
     return dict(row) if row else None
 
 

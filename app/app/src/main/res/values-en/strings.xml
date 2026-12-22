@@ -143,6 +143,10 @@
     <string name="account_reset_done">Password reset. Please sign in with your new password.</string>
     <string name="account_password_changed">Password changed</string>
     <string name="account_logged_out">Signed out</string>
+    <string name="account_delete">Delete account</string>
+    <string name="account_delete_warning">Your account, all letters and memories will be permanently deleted from the server. This cannot be undone. A subscription is not cancelled automatically — cancel it in Google Play first. Enter your password to confirm.</string>
+    <string name="account_delete_confirm">Delete permanently</string>
+    <string name="account_deleted">Account deleted</string>
     <string name="account_captcha_required">Please load the captcha first</string>
     <string name="account_captcha_load_failed">Couldn\'t load the captcha: the server is unreachable. Please try again later.</string>
     <string name="account_register_success">Registration complete</string>
