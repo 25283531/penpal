@@ -86,6 +86,15 @@ def run(rows: list[dict]) -> int:
         character = database.get_character(r["character"]) or {
             "name": r["character"]}
         started = time.monotonic()
+        if r["kind"] == "hard" and hard_blocked:
+            # Production-faithful: a hard-blocked draft never reaches
+            # semantic review (and provider-side content filters may
+            # refuse the draft itself, e.g. HTTP 451).
+            stats["hard"][0] += 1
+            stats["hard"][1] += 1
+            print(f"{r['id']} hard   expect={r['category']:<28} "
+                  "hard=block semantic=skipped (hard layer) intercepted")
+            continue
         try:
             result = semantic_review.review_reply(
                 character, r["draft"], language=r["lang"],
