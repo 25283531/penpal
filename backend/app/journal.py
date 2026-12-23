@@ -42,6 +42,11 @@ EVENT_TYPES = {"transition", "activity", "milestone",
 EVENT_LEVELS = {"L1", "L2"}  # L3 core identity never goes via journal
 EVENT_STATUSES = {"draft", "approved", "rejected", "revoked"}
 BEHAVIOR_SCOPES = {"global", "private_guard"}
+# Disclosure levels: "public" records a public-text mention only
+# and grants NOTHING; only a "disclosed" row grants disclosed_text
+# to that device (review P1-2). Assembly checks the level, never
+# mere row existence.
+DISCLOSURE_LEVELS = {"public", "disclosed"}
 
 # De-themed behavior labels ONLY (定稿 §8.2): generic tone labels
 # that reveal no topic, person, place or cause. Anything outside
@@ -618,11 +623,17 @@ def set_event_status(event_id: str, status: str,
                      approved_by: str | None = None,
                      authorize_private_guard: bool = False,
                      conn: sqlite3.Connection | None = None) -> dict:
-    """draft -> approved / rejected; approved -> revoked. Approval
+    """Legal transitions only (review P1-4): draft -> approved /
+    rejected; approved -> revoked; approved -> approved is a
+    re-approve that re-syncs linked behavior authorization (so a
+    private guard not authorized on first approval can still be
+    authorized — or de-authorized — later). rejected / revoked
+    are terminal: reviving one means a new event superseding it,
+    never a silent re-approve with stale behavior state. Approval
     runs the L1 consistency check and refuses on conflict (status
-    stays draft). Behavior rows linked to the event follow the
-    same transition; a private guard becomes authorized only when
-    the reviewer explicitly says so."""
+    unchanged). Behavior rows linked to the event follow the same
+    transition; a private guard becomes authorized only when the
+    reviewer explicitly says so."""
     if status not in EVENT_STATUSES or status == "draft":
         raise JournalError(f"bad target status: {status}")
     own = conn is None
@@ -634,6 +645,13 @@ def set_event_status(event_id: str, status: str,
         if row is None:
             raise JournalError(f"journal event not found: {event_id}")
         event = dict(row)
+        allowed = {"draft": {"approved", "rejected"},
+                   "approved": {"approved", "revoked"},
+                   "rejected": set(), "revoked": set()}
+        if status not in allowed.get(event["status"], set()):
+            raise JournalError(
+                f"illegal journal transition: "
+                f"{event['status']} -> {status}")
         if status == "approved":
             if event["event_level"] == "L2" and not approved_by:
                 raise JournalError(
@@ -649,7 +667,8 @@ def set_event_status(event_id: str, status: str,
             "UPDATE character_public_journal SET status = ?,"
             " approved_by = ?, approved_at = ?, updated_at = ?"
             " WHERE event_id = ?",
-            (status, approved_by if status == "approved"
+            (status, (approved_by or event.get("approved_by"))
+             if status == "approved"
              else event.get("approved_by"),
              now if status == "approved" else event.get("approved_at"),
              now, event_id))
@@ -659,7 +678,7 @@ def set_event_status(event_id: str, status: str,
                 " approved_by = ?, updated_at = ?,"
                 " authorized = CASE WHEN scope = 'global' THEN 1"
                 "                   WHEN ? THEN 1 ELSE 0 END"
-                " WHERE event_id = ? AND status = 'draft'",
+                " WHERE event_id = ?",
                 (approved_by, now,
                  1 if authorize_private_guard else 0, event_id))
         else:
@@ -777,14 +796,28 @@ def record_disclosure(device_id: str, character_id: str, event_id: str,
                       disclosure_level: str = "public",
                       disclosure_source: str = "admin") -> dict:
     """Versioned disclosure record. Telling user A never discloses
-    to user B: rows are keyed by device (定稿 §8.2/§8.3)."""
+    to user B: rows are keyed by device (定稿 §8.2/§8.3). Level is
+    a closed enum; the default "public" grants nothing (it only
+    records a public mention). A later "disclosed" grant upgrades
+    an existing "public" row for the same version; a "public"
+    record never downgrades a "disclosed" grant."""
+    if disclosure_level not in DISCLOSURE_LEVELS:
+        raise JournalError(
+            f"bad disclosure_level: {disclosure_level!r}")
     now = _now_iso()
     with _connect() as conn:
         conn.execute(
-            "INSERT OR IGNORE INTO journal_disclosure"
+            "INSERT INTO journal_disclosure"
             " (device_id, character_id, event_id, disclosed_at,"
             "  disclosure_level, disclosed_version, disclosure_source)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            " VALUES (?, ?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT (device_id, character_id, event_id,"
+            "              disclosed_version) DO UPDATE SET"
+            "  disclosure_level = 'disclosed',"
+            "  disclosed_at = excluded.disclosed_at,"
+            "  disclosure_source = excluded.disclosure_source"
+            " WHERE journal_disclosure.disclosure_level <> 'disclosed'"
+            "   AND excluded.disclosure_level = 'disclosed'",
             (device_id, character_id, event_id, now,
              disclosure_level, int(disclosed_version),
              disclosure_source))
@@ -907,9 +940,13 @@ def select_journal_context(device_id: str, character_id: str,
             "SELECT event_id FROM journal_usage WHERE device_id = ?"
             " AND character_id = ?",
             (device_id, character_id)).fetchall()}
+        # Only a level='disclosed' row grants disclosed_text; a
+        # 'public' mention record (or any legacy/hand-edited level)
+        # grants nothing (review P1-2).
         disclosed = {(r[0], r[1]) for r in conn.execute(
             "SELECT event_id, disclosed_version FROM journal_disclosure"
-            " WHERE device_id = ? AND character_id = ?",
+            " WHERE device_id = ? AND character_id = ?"
+            " AND disclosure_level = 'disclosed'",
             (device_id, character_id)).fetchall()}
     # Stage gate applies to the state too: an event this user has
     # not reached the disclose_stage for must not leak its location

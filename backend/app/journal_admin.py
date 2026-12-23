@@ -71,7 +71,10 @@ def transition_event(event_id: str, status: str,
         event = journal.set_event_status(
             event_id, status, approved_by=approved_by,
             authorize_private_guard=authorize_private_guard, conn=conn)
-        if status == "revoked":
+        if status in ("revoked", "rejected"):
+            # Terminal states: vault row is revoked (the guard
+            # still checks revoked rows — rejecting/revoking an
+            # event never makes its secret public).
             journal_vault.set_vault_status(event_id, "revoked",
                                            conn=conn)
         elif status == "approved":

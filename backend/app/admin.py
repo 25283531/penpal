@@ -34,6 +34,7 @@ import logging
 import os
 import secrets
 import sqlite3
+from typing import Literal
 
 from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, Request, Response
@@ -1020,7 +1021,10 @@ class JournalDisclosureIn(BaseModel):
     device_id: str = Field(..., max_length=200)
     character_id: str = Field(..., max_length=16)
     event_id: str = Field(..., max_length=100)
-    disclosure_level: str = Field(default="disclosed", max_length=32)
+    # Closed enum (review P1-2): this endpoint grants disclosed
+    # text, so "disclosed" is the only level it may record; a
+    # "public" mention record is written by the reply path only.
+    disclosure_level: Literal["disclosed"] = "disclosed"
 
 
 def _journal_audit(request: Request, action: str, event_id: str,
@@ -1098,11 +1102,14 @@ def admin_journal_disclosure(body: JournalDisclosureIn,
     if event["status"] != "approved":
         raise ApiError(400, "journal_event_not_approved",
                        "only approved events can be disclosed")
-    row = journal.record_disclosure(
-        body.device_id, body.character_id, body.event_id,
-        disclosed_version=event["version"],
-        disclosure_level=body.disclosure_level,
-        disclosure_source="admin")
+    try:
+        row = journal.record_disclosure(
+            body.device_id, body.character_id, body.event_id,
+            disclosed_version=event["version"],
+            disclosure_level=body.disclosure_level,
+            disclosure_source="admin")
+    except journal.JournalError as e:
+        raise ApiError(400, "journal_disclosure_rejected", str(e))
     _journal_audit(request, "journal_disclosure_grant",
                    body.event_id, body.disclosure_level)
     return row

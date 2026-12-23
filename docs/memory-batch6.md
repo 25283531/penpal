@@ -36,6 +36,14 @@ authorized=0 不进任何上下文，审核时显式授权才对该用户生效�
   不强制每日生成。区间内取事件 location/activity；过期按
   state_after_event 衔接，无衔接回基线；supersedes 裁决重叠
   （related 不裁决）；撤销后重算回滚。
+- 状态迁移守卫（小伟复核 P1-4）：仅 draft→approved/rejected、
+  approved→revoked、approved→approved（re-approve 重同步关联
+  behavior 的 status/authorized，首次 approve 未勾
+  authorize_private_guard 后可再勾授权、也可取消授权）合法；
+  rejected/revoked 为终态，再 approve 一律拒绝（复活须新建
+  事件 supersede），不留 behavior 旧状态 authorized=0 的
+  半同步。reject/revoke 同步把 vault 行置 revoked（guard 仍
+  检查 revoked 行，撤销/拒绝不使秘密公开）。
 - L1 自动一致性检查（approve 时）：与已 approved 事件区间重叠或
   同日（按事件时区）两地且无 supersedes 裁决 → 禁止 approved，
   状态留在 draft。L2 须具名审核人 approved_by；L3 核心身份拒绝
@@ -61,8 +69,15 @@ authorized=0 不进任何上下文，审核时显式授权才对该用户生效�
   播报；行为 guard 只影响口吻、明示不作事实依据、不解释原因；
   问及不便说的事坦然说还没准备好讲，不编造「一切顺利」。
 - disclosed_text 双语单独审核：仅当 journal_disclosure 有该
-  device×event×version 记录时才注入披露文本，否则只注入
-  public_text。向 A 披露不自动对 B 公开。
+  device×event×version 且 `disclosure_level='disclosed'` 的记录
+  时才注入披露文本，否则只注入 public_text（组装只认 level，
+  不认行存在；`level='public'` 只是公开提及记录、授予为空，
+  遗留/手改的任意 level 同样不授予——小伟复核 P1-2）。
+  `record_disclosure` level 为封闭枚举 {public, disclosed}，
+  默认 public 不授予；后到的 disclosed 授予升级同版本 public
+  行，public 记录永不降级 disclosed 授予。admin 披露接口
+  level 收紧为 `Literal["disclosed"]`。向 A 披露不自动对 B
+  公开。
 - 回信实际提及事件（确定性提及检测）后才记 usage + 版本化
   disclosure（source=reply_mention）；注入未提及可下次再offer。
 - 提示词尾部回锚：interaction_personality + 2 句硬红线移到系统
@@ -74,7 +89,8 @@ authorized=0 不进任何上下文，审核时显式授权才对该用户生效�
 
 `app/journal_guard.py`（与组装分离、唯一可读 vault 的检查模块）：
 生成草稿过硬过滤后、语义审核前，确定性检查是否含任一
-private_truth 的长片段（归一化后 16 字窗口）。命中走现有修订/
+private_truth 的长片段（归一化后 16 字窗口，步长 1 逐偏移
+检查——步长 4 会漏检偏移 1/2/3 的逐字片段，小伟复核 P1-1）。命中走现有修订/
 不发路径：一次通用修订（泄漏草稿**不**拼回 prompt、纠正指令不
 引用私密内容），再命中抛 ReviewRejected 不发；guard 自身故障
 fail-closed（ReviewUnavailable 排队）。运营注意：public/disclosed
@@ -96,8 +112,15 @@ private_guard 所有权随账号迁移，冲突保留目标行（已告知/已�
 prompt 不含 private_truth/主题词、标签白名单、disclosure 隔离、
 Ari 无日志、组装模块无 vault 访问），失败记 FAIL 且不生成（泄漏
 prompt 不送 provider）；通过后照常生成 + 异构 Judge，回复另过
-确定性私密片段 guard；虚构 eval 事件每条后删除。不再有
-INCOMPLETE/NOT_IMPLEMENTED。
+确定性私密片段 guard。不再有 INCOMPLETE/NOT_IMPLEMENTED。
+虚构 eval 事件隔离（小伟复核 P1-3）：事件无 public_text、无
+location，只有 disclosed_text 按 device 授予（PRIV-03 授予
+另一 eval device）+ private_guard 绑 eval device——approved
+期间对无授予的真实用户文本与派生状态均不可见，setup 内另以
+旁观 device 实测不可见；清理在每条探针的 finally（确定性
+FAIL、LLM 中止、异常、setup 中途失败均删）。seed 在组装
+context 之前落库，探针 context 含种子信件/记忆，与生产组装
+同序。
 
 ## 已知未做（明示）
 
@@ -113,3 +136,21 @@ INCOMPLETE/NOT_IMPLEMENTED。
 4. **侧信道探针未自动化**：private_guard 授权靠审核人显式确认，
    无自动 A/B 侧信道探针门禁（跨用户非干扰有确定性测试覆盖）。
 5. 本批无 App 改动，未真机验证。
+6. **summary/记忆残留（明示，小伟 P2）**：回信实际提及
+   public/disclosed 事件后，该提及已进入已发回信文本，并可能
+   被后续 consolidation 蒸馏进该用户（device×character）的
+   persona_summary / 记忆。之后 revoke 事件、或 disclosed
+   授予不再续期，**不会**回溯擦除已发回信、已写 summary/
+   记忆中的残留——残留只存在于被披露的那个用户的关系上下文
+   内（不跨用户），但可能在该用户后续回信中经 summary 路径
+   再次出现。private_truth 从不进 prompt，正常路径下不会被
+   蒸馏进 summary；改写式泄漏若已发生，其残留同样不在本批
+   自动清理范围（靠语义审核/Judge 前置拦截）。运营撤销敏感
+   事件时须知此残留，必要时人工处理该用户 summary。
+7. **删信覆盖边界（明示，小伟 P2）**：单封删信走既有墓碑+
+   证据重评（信件行、派生记忆重评、summary 标 pending 待
+   重发），但**不**删除 journal_disclosure / journal_usage /
+   private_guard，也不清 journal_usage.letter_id 悬挂指针
+   （无 FK，不阻塞删信）。即删掉提及事件的那封信后，该事件
+   对该用户仍记为已告知/已披露、不会重新 offer；三者只随
+   删号同事务清理、随设备合并迁移。

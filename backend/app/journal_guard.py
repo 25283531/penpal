@@ -25,7 +25,10 @@ from . import journal_vault
 # counts as a leak. Short enough to catch a quoted clause, long
 # enough that ordinary shared words do not trip it.
 FRAGMENT_LEN = 16
-_STEP = 4
+# Step 1: every 16-char window offset must be checked — a step
+# > 1 misses a verbatim fragment starting at offset 1/2/3
+# (review P1-1). Cost is trivial at reply length.
+_STEP = 1
 
 
 class JournalGuardUnavailable(Exception):
