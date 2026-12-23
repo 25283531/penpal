@@ -129,6 +129,8 @@ def _letters_table_sql(name: str = "letters") -> str:
     sender_country TEXT,
     recipient_place TEXT,
     recipient_country TEXT,
+    cadence_state_snapshot TEXT,
+    cadence_gap_days_snapshot INTEGER,
     created_at TEXT NOT NULL,
     replied_at TEXT,
     UNIQUE (id, device_id, character_id)
@@ -864,6 +866,7 @@ def init_db() -> None:
     _eligibility.ensure_tables()
     _migrate_columns()
     _migrate_persona_summary_versions()
+    _migrate_persona_last_interaction()
     _migrate_character_age_nullable()
     _migrate_token_versions()
     # Encryption before the revision migration so first revisions
@@ -912,6 +915,8 @@ def _migrate_columns() -> None:
             ("sender_country", "TEXT"),
             ("recipient_place", "TEXT"),
             ("recipient_country", "TEXT"),
+            ("cadence_state_snapshot", "TEXT"),
+            ("cadence_gap_days_snapshot", "INTEGER"),
         ],
         "characters": [
             ("interaction_personality", "TEXT"),
@@ -996,6 +1001,25 @@ def _migrate_persona_summary_versions() -> None:
                 " WHERE device_id = ? AND character_id = ?"
                 " AND summary_version = 0",
                 (r["device_id"], r["character_id"]))
+
+def _migrate_persona_last_interaction() -> None:
+    """Batch 5 backfill (review P1): pre-existing personas have
+    last_interaction_at NULL, so their first post-upgrade letter
+    would read gap=None -> active and skip quiet/dormant entirely.
+    Seed it from the latest user letter per (device, character).
+    Idempotent: only NULL rows with letters are touched."""
+    with connect() as conn:
+        conn.execute(
+            "UPDATE persona SET last_interaction_at = ("
+            " SELECT MAX(l.created_at) FROM letters l"
+            " WHERE l.device_id = persona.device_id"
+            " AND l.character_id = persona.character_id"
+            " AND l.direction = 'user')"
+            " WHERE last_interaction_at IS NULL"
+            " AND EXISTS (SELECT 1 FROM letters l"
+            "  WHERE l.device_id = persona.device_id"
+            "  AND l.character_id = persona.character_id"
+            "  AND l.direction = 'user')")
 
 
 def _migrate_character_age_nullable() -> None:
@@ -2885,7 +2909,8 @@ LETTER_COLUMNS = (
     "id, device_id, character_id, direction, text, status, reply_due_at,"
     " is_first, ai_generated, read_at, user_read_at, character_read_at,"
     " enclosed_photo, sender_place, sender_country, recipient_place,"
-    " recipient_country, created_at, replied_at"
+    " recipient_country, cadence_state_snapshot,"
+    " cadence_gap_days_snapshot, created_at, replied_at"
 )
 
 
@@ -2946,6 +2971,19 @@ def create_user_letter(
         )
         letter_id = cur.lastrowid
     return get_letter(device_id, letter_id)
+
+
+def set_letter_cadence_snapshot(letter_id: int, cadence_state: str,
+                                gap_days) -> None:
+    """Per-letter cadence snapshot (review P1): the reply is
+    generated hours/days later, by when persona cadence may have
+    moved on (next letter, warm-up consumed). The tone for THIS
+    letter's reply must come from the state at its arrival."""
+    with connect() as conn:
+        conn.execute(
+            "UPDATE letters SET cadence_state_snapshot = ?,"
+            " cadence_gap_days_snapshot = ? WHERE id = ?",
+            (cadence_state, gap_days, letter_id))
 
 
 def _catalog_for(conn, character_id: str) -> list[dict]:

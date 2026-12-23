@@ -332,3 +332,69 @@ def test_empty_or_missing_sources_are_unknown_provenance():
         dev, "US01", versions[-1]["version_no"])
     assert out == {"ok": False, "reason": "provenance_not_recorded"}
 
+
+
+def test_cadence_snapshot_per_letter_drives_reply_tone():
+    """Review P1: reply tone uses the letter's arrival snapshot,
+    not persona cadence at generation time."""
+    from app.context import build_reply_context_with_memories
+    dev = "b5-cadence-snap"
+    database.update_persona(dev, "US01", {"cadence_state": "active"})
+    ctx, _ = build_reply_context_with_memories(
+        dev, "US01", query_text="好久不见", cadence_state="dormant")
+    assert "很久没写信了" in ctx
+    letter = database.create_user_letter(
+        dev, "US01", "好久不见", "2026-12-24T00:00:00+00:00", False)
+    database.set_letter_cadence_snapshot(letter["id"], "dormant", 200)
+    got = database.get_letter(dev, letter["id"])
+    assert got["cadence_state_snapshot"] == "dormant"
+    assert got["cadence_gap_days_snapshot"] == 200
+
+
+def test_last_interaction_backfill_from_letters():
+    """Review P1: legacy persona NULL last_interaction_at seeds
+    from latest user letter at init/migration."""
+    dev = "b5-backfill"
+    database.get_persona(dev, "US01")
+    letter = database.create_user_letter(
+        dev, "US01", "旧信", "2026-01-01T00:00:00+00:00", True)
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE letters SET created_at = '2026-06-01 10:00:00'"
+            " WHERE id = ?", (letter["id"],))
+        conn.execute(
+            "UPDATE persona SET last_interaction_at = NULL"
+            " WHERE device_id = ?", (dev,))
+    database._migrate_persona_last_interaction()
+    p = database.get_persona(dev, "US01")
+    assert p["last_interaction_at"] == "2026-06-01 10:00:00"
+
+
+def test_incremental_summary_archive_inherits_old_sources():
+    """Review P1 (Gemini): archived provenance of an incremental
+    summary includes inherited old lineage + new inputs."""
+    dev = "b5-summary-inherit"
+    for lid in ("111", "222"):
+        eligibility.set_eligibility(
+            lid, "letter", eligibility.ELIGIBLE, reason_code="test")
+    database.update_persona(dev, "US01", {
+        "summary": "旧摘要", "summary_source": "llm",
+        "summary_sources": [("111", "letter")]})
+    sid = eligibility.persona_summary_id(dev, "US01")
+    eligibility.evaluate_text(
+        sid, eligibility.TYPE_PERSONA_SUMMARY, "旧摘要")
+    eligibility.clear_lineage_edges(sid, eligibility.TYPE_PERSONA_SUMMARY)
+    eligibility.add_lineage_edge(
+        sid, eligibility.TYPE_PERSONA_SUMMARY, "111", "letter")
+    snapshot = eligibility.snapshot_versions(
+        [("222", "letter"), (sid, eligibility.TYPE_PERSONA_SUMMARY),
+         ("111", "letter")])
+    out = evolution._apply_llm_consolidation(
+        dev, "US01", {"memories": [], "persona_summary": "新摘要，增量提炼"},
+        source_letter_ids=[222], source_memory_ids=[],
+        snapshot=snapshot, summary_replace_lineage=False,
+        source_summary_id=sid)
+    assert out["persona_updated"], out
+    versions = database.list_persona_summary_versions(dev, "US01")
+    assert set(map(tuple, versions[-1]["sources"])) == {
+        ("111", "letter"), ("222", "letter")}

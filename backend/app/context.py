@@ -380,7 +380,8 @@ def build_reply_context(device_id: str, character_id: str,
 def build_reply_context_with_memories(
         device_id: str, character_id: str,
         query_text: str | None = None,
-        language: str | None = None) -> tuple[str, list[dict]]:
+        language: str | None = None,
+        cadence_state: str | None = None) -> tuple[str, list[dict]]:
     """Context text + the memories injected into it (for citation
     registration after the reply is generated)."""
     char = database.get_character(character_id)
@@ -428,7 +429,10 @@ def build_reply_context_with_memories(
                    f"我是{char['name']}，我们才刚刚认识，我正在慢慢了解你。")
     familiarity = float(persona.get("interaction_familiarity") or 0.2)
     stage = persona["relationship_stage"]
-    cadence = persona.get("cadence_state") or "active"
+    # Per-letter snapshot wins over current persona state (the
+    # reply may be generated days after arrival); legacy letters
+    # without a snapshot fall back to persona state.
+    cadence = cadence_state or persona.get("cadence_state") or "active"
     emotion = _detect_emotion(query_text)
     lowered_query = (query_text or "").lower()
     discomfort = any(m in lowered_query for m in _DISCOMFORT_MARKERS)

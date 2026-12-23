@@ -438,3 +438,16 @@ def test_benchmark_crisis_phrases_detected():
                  "这家店跳楼价清仓",
                  "遊樂園的跳樓機太刺激了"):
         assert not crisis.detect_crisis(text), text
+
+
+def test_crisis_letter_does_not_advance_evolution():
+    """Batch5 review P1: crisis letter must not trigger
+    after_interaction (count/cadence/traits/consolidation)."""
+    token, device_id = _registered("crisis-evo@example.com")
+    before = database.get_persona(device_id, "US01")
+    r = _send(token, CRISIS_LETTER)
+    assert r.status_code in (200, 201), r.text
+    after = database.get_persona(device_id, "US01")
+    assert after["interaction_count"] == before["interaction_count"]
+    assert after["cadence_state"] == before["cadence_state"]
+    assert after["last_interaction_at"] == before["last_interaction_at"]

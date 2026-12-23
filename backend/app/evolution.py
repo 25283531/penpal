@@ -1109,11 +1109,26 @@ def _apply_llm_consolidation(device_id: str, character_id: str, data: dict,
             # summary graph; they stay in the snapshot, so their
             # version/eligibility is still publish-checked.
             summary_sources = list(sources)
+            # Archived provenance must inherit the old summary's
+            # lineage (review P1): this text was distilled WITH
+            # the old summary in the prompt, so a rollback to this
+            # version must still be gated by the old sources, not
+            # only this round's inputs.
+            archive_sources = list(summary_sources)
+            if source_summary_id and not summary_replace_lineage:
+                inherited = eligibility.lineage_sources(
+                    summary_id, eligibility.TYPE_PERSONA_SUMMARY)
+                archive_sources = list(dict.fromkeys(
+                    [tuple(x) for x in inherited]
+                    + [tuple(x) for x in summary_sources]))
             if source_summary_id:
                 derived_from_summary = set(eligibility.descendants(
                     summary_id, eligibility.TYPE_PERSONA_SUMMARY))
                 summary_sources = [
                     s for s in summary_sources
+                    if (str(s[0]), s[1]) not in derived_from_summary]
+                archive_sources = [
+                    s for s in archive_sources
                     if (str(s[0]), s[1]) not in derived_from_summary]
             # Atomic: body + edges + eligibility in one transaction
             # via content_writer; on failure the old summary
@@ -1124,7 +1139,7 @@ def _apply_llm_consolidation(device_id: str, character_id: str, data: dict,
                     replace=summary_replace_lineage,
                     content_writer=_persona_summary_writer(
                         device_id, character_id, summary, "llm",
-                        sources=summary_sources),
+                        sources=archive_sources),
                     expected_memory_revisions=
                     source_memory_revisions):
                 persona_updated = True
@@ -2032,8 +2047,9 @@ def after_interaction(
 ) -> None:
     """Wire evolution into a user flow: count the letter, strengthen the
     memories this call used, and run a lazy consolidation when due.
-    Never fails the request."""
-    record_interaction(device_id, character_id, event=event)
+    Never fails the request. Returns the persona after recording
+    (caller snapshots cadence onto the letter)."""
+    persona = record_interaction(device_id, character_id, event=event)
     if used_memory_ids:
         register_recall(device_id, character_id, used_memory_ids)
     try:
@@ -2041,3 +2057,4 @@ def after_interaction(
             run_consolidation(device_id, character_id)
     except Exception:
         pass
+    return persona

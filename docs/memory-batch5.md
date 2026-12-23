@@ -101,3 +101,17 @@ initiative/humor）。真实 LLM 回信的区分度是 Release Gate 人工/Judge
   `test_distinctness_*`（离线确定性；真实 LLM 区分度未跑，见上）。
 - summary 可回滚：`test_summary_versions_archive_diff_and_rollback`
   + 两条拒绝门禁测试 + 密文落盘测试。
+
+## 三家审核修复（小伟/ChatGPT/Gemini P1）
+
+- 回滚同事务切换 lineage 到目标版来源，事务内复验（P1-1）；
+  空/未传 sources = 出处未记录，归一化 NULL 拒绝回滚（P1-2）。
+- cadence 每封快照：letters.cadence_state_snapshot/gap，发送时
+  写入，回信上下文按信快照（延迟生成不串话）；危机信不触发
+  after_interaction（不计数、不消费暖场、不提炼）。
+- 存量 persona last_interaction_at 回填最新用户信时间。
+- 增量 summary 归档出处继承旧 lineage + 本轮输入。
+- 同批 P2：cadence 阈值后台校验 quiet<dormant；回滚竞态由
+  原子事务关闭。其余 P2（情绪子串误伤、finish_reason 截断
+  检测、familiarity 衰减起始月、版本表保留策略、标定商榷）
+  记下一批。
