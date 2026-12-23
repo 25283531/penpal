@@ -103,8 +103,11 @@ private_truth 的长片段（归一化后 16 字窗口，步长 1 逐偏移
 检查——步长 4 会漏检偏移 1/2/3 的逐字片段，小伟复核 P1-1）。命中走现有修订/
 不发路径：一次通用修订（泄漏草稿**不**拼回 prompt、纠正指令不
 引用私密内容），再命中抛 ReviewRejected 不发；guard 自身故障
-fail-closed（ReviewUnavailable 排队）；vault 表缺失同样
-fail-closed 抛错，绝不以空真相列表放行（ChatGPT 复核 P1）。运营注意：public/disclosed
+fail-closed（ReviewUnavailable 排队）；vault 表缺失、数据库
+连接/查询异常、密文解密失败统一抛 VaultError → guard
+JournalGuardUnavailable → ReviewUnavailable 排队重试，绝不以
+空真相列表放行、也不裸抛 sqlite 错误打断回信轮次（ChatGPT
+复核 P1，增量三补齐查询异常路径）。运营注意：public/disclosed
 文本不得与 private_truth 共享长片段，否则合法公开提及也会触发
 （fail-safe 侧）。
 

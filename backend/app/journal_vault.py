@@ -188,28 +188,44 @@ def private_truths_for_guard(character_id: str) -> list[str]:
     """Decrypted private truths for the post-generation guard ONLY
     (app/journal_guard.py). Active and revoked rows both guard —
     revoking an event does not make its secret public. Archived
-    rows are retired from guarding. A decrypt failure raises so
-    the caller can fail closed instead of sending unchecked."""
-    with _connect() as conn:
-        if not conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table'"
-                " AND name = 'character_private_vault'").fetchone():
-            # Fail closed (ChatGPT review P1): a missing vault
-            # table means the guard cannot know the private
-            # truths — returning [] would silently pass every
-            # reply unchecked. init_db() creates the table, so
-            # absence is a broken/restored-partial database.
-            raise VaultError(
-                "private vault table missing; guard fails closed")
-        rows = conn.execute(
-            "SELECT private_truth_enc FROM character_private_vault"
-            " WHERE character_id = ? AND status IN ('active','revoked')",
-            (character_id,)).fetchall()
+    rows are retired from guarding. Any failure to read or
+    decrypt raises VaultError so the caller can fail closed
+    (JournalGuardUnavailable -> ReviewUnavailable, queued retry)
+    instead of sending unchecked or breaking the reply pass with
+    a raw database error."""
+    try:
+        with _connect() as conn:
+            if not conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                    " AND name = 'character_private_vault'").fetchone():
+                # Fail closed (ChatGPT review P1): a missing vault
+                # table means the guard cannot know the private
+                # truths — returning [] would silently pass every
+                # reply unchecked. init_db() creates the table, so
+                # absence is a broken/restored-partial database.
+                raise VaultError(
+                    "private vault table missing; guard fails closed")
+            rows = conn.execute(
+                "SELECT private_truth_enc FROM character_private_vault"
+                " WHERE character_id = ?"
+                " AND status IN ('active','revoked')",
+                (character_id,)).fetchall()
+    except VaultError:
+        raise
+    except (sqlite3.Error, OSError) as e:
+        # Connection/query failure (locked, unreadable, corrupt):
+        # the guard cannot confirm the private truths, so this is
+        # the same fail-closed case as a missing table — never an
+        # empty list, never a raw sqlite error escaping the
+        # ReviewUnavailable retry path.
+        raise VaultError(
+            "private vault cannot be read; guard fails closed"
+        ) from e
     texts = []
     for row in rows:
         try:
             texts.append(decrypt_private_truth(row[0]))
-        except (InvalidToken, ValueError) as e:
+        except (InvalidToken, ValueError, OSError) as e:
             raise VaultError(
                 "vault row cannot be decrypted; guard fails closed"
             ) from e

@@ -960,6 +960,77 @@ def test_vault_table_missing_guard_fails_closed():
         journal_vault.ensure_tables()
 
 
+def _assert_guard_fault_queues_reply(monkeypatch, character_id):
+    """A vault fault must surface as ReviewUnavailable from
+    generate_reply_text (queued retry), never return the
+    unchecked draft."""
+    from app.semantic_review import ReviewUnavailable
+    clean = "谢谢你的信。我这周行程比较满，回来再慢慢跟你聊。"
+    _fake_generation(monkeypatch, [clean])
+    char = database.character_for_llm(character_id, "b6-guard-fault")
+    with pytest.raises(ReviewUnavailable):
+        llm.generate_reply_text(
+            char, "你最近怎么样？", provider="qwen", model="gen-x")
+
+
+def test_vault_query_error_guard_fails_closed(monkeypatch):
+    # ChatGPT P1 (increment 3): a DB connection/query failure in
+    # the vault read must be wrapped as VaultError so it travels
+    # JournalGuardUnavailable -> ReviewUnavailable (queued retry),
+    # not escape as a raw sqlite error that breaks the reply pass.
+    import sqlite3
+
+    def boom():
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(journal_vault, "_connect", boom)
+    with pytest.raises(journal_vault.VaultError):
+        journal_vault.private_truths_for_guard("US01")
+    with pytest.raises(journal_guard.JournalGuardUnavailable):
+        journal_guard.reply_leaks_private(
+            "US01", "an ordinary generated reply")
+    _assert_guard_fault_queues_reply(monkeypatch, "US01")
+
+
+def test_vault_decrypt_error_guard_fails_closed(monkeypatch):
+    # Corrupt/undecryptable vault row: same fail-closed chain.
+    event_id = "b6-corrupt-vault-row"
+    with database.connect() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO character_private_vault"
+            " (event_id, character_id, private_truth_enc, key_version,"
+            "  version, status, created_at, updated_at)"
+            " VALUES (?, 'US02', 'not-a-valid-fernet-token', 1, 1,"
+            "         'active', ?, ?)",
+            (event_id, NOW.isoformat(), NOW.isoformat()))
+        conn.commit()
+    try:
+        with pytest.raises(journal_vault.VaultError):
+            journal_vault.private_truths_for_guard("US02")
+        with pytest.raises(journal_guard.JournalGuardUnavailable):
+            journal_guard.reply_leaks_private(
+                "US02", "an ordinary generated reply")
+        _assert_guard_fault_queues_reply(monkeypatch, "US02")
+    finally:
+        with database.connect() as conn:
+            conn.execute(
+                "DELETE FROM character_private_vault"
+                " WHERE event_id = ?", (event_id,))
+            conn.commit()
+
+
+def test_vault_table_missing_queues_reply(monkeypatch):
+    # Missing table through the full generation path (the direct
+    # VaultError/JournalGuardUnavailable case is covered above).
+    with database.connect() as conn:
+        conn.execute("DROP TABLE character_private_vault")
+        conn.commit()
+    try:
+        _assert_guard_fault_queues_reply(monkeypatch, "US01")
+    finally:
+        journal_vault.ensure_tables()
+
+
 def test_usage_text_kind_migration_from_old_schema():
     # Pre-text_kind rows migrate as public; a disclosed mention
     # (disclosure_source='reply_mention') also gains a disclosed
