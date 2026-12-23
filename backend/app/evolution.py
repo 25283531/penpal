@@ -322,30 +322,124 @@ def _parse_day(value: str | None) -> date | None:
 
 
 _TRAIT_NUDGES = {
-    "letter": {"warmth": 0.02, "pride": 0.01},
+    "letter": {"warmth": 0.02},
     "reply": {"warmth": 0.01},
     "read": {"warmth": 0.01},
 }
 
+# Batch 5 (定稿 §6/§7): stage order for the never-downgrade rule,
+# familiarity floors/ceilings per stage.
+STAGE_ORDER = {"初识": 0, "熟悉": 1, "默契": 2, "知己": 3}
+FAMILIARITY_FLOOR = {"初识": 0.2, "熟悉": 0.4, "默契": 0.55, "知己": 0.65}
+FAMILIARITY_CEILING = {"初识": 0.4, "熟悉": 0.65, "默契": 0.8, "知己": 0.95}
+FAMILIARITY_DECAY_PER_30D = 0.05
+FAMILIARITY_RECOVERY_PER_LETTER = 0.05
+
+
+def cadence_thresholds() -> tuple[int, int]:
+    """(quiet_days, dormant_days) from settings, validated so a
+    misconfigured pair can never invert the state machine."""
+    try:
+        quiet = int(database.get_setting("memory.cadence_quiet_days", "30"))
+    except ValueError:
+        quiet = 30
+    try:
+        dormant = int(database.get_setting(
+            "memory.cadence_dormant_days", "90"))
+    except ValueError:
+        dormant = 90
+    quiet = max(1, min(365, quiet))
+    dormant = max(quiet + 1, min(730, dormant))
+    return quiet, dormant
+
+
+def cadence_state_for_gap(gap_days: int | None,
+                          previous_state: str = "active") -> str:
+    """Contact-rhythm state for the reply to a letter arriving
+    after ``gap_days`` of silence (定稿 §7). Dormant recovery
+    takes 1–2 exchanges: the first reconnect letter is dormant
+    (warm-up), the next timely one is quiet, then active."""
+    if gap_days is None:
+        return "active"
+    quiet, dormant = cadence_thresholds()
+    if gap_days > dormant:
+        return "dormant"
+    if gap_days > quiet:
+        return "quiet"
+    if previous_state == "dormant":
+        return "quiet"
+    return "active"
+
+
+def decayed_familiarity(familiarity: float, gap_days: int | None,
+                        stage: str) -> float:
+    """Familiarity after silence: beyond the quiet threshold it
+    falls 0.05 per full 30 days, never below the stage floor
+    (定稿 §6). Relationship depth/stage never decay — only this
+    recent-familiarity dimension does."""
+    floor = FAMILIARITY_FLOOR.get(stage, 0.2)
+    value = max(floor, min(1.0, familiarity))
+    if gap_days is None:
+        return value
+    quiet, _ = cadence_thresholds()
+    if gap_days > quiet:
+        steps = (gap_days - quiet) // 30
+        value = max(floor, value - FAMILIARITY_DECAY_PER_30D * steps)
+    return round(value, 4)
+
 
 def record_interaction(
     device_id: str, character_id: str, event: str | None = None,
+    now: datetime | None = None,
 ) -> dict:
     """Count one user letter (interaction_count = user letters sent),
-    advance the relationship stage, nudge traits."""
+    advance the relationship stage, nudge traits.
+
+    Batch 5 (定稿 §6/§7): the stage and relationship_depth are
+    high-water marks — silence, deleted letters or a depth-score
+    dip never downgrade them (only an explicit user reset would,
+    and no such path writes here). Silence instead moves the
+    separate cadence_state dimension and decays
+    interaction_familiarity toward its stage floor; each new
+    letter recovers familiarity a step toward the stage ceiling."""
     persona = database.get_persona(device_id, character_id)
     count = persona["interaction_count"] + 1
     traits = dict(persona["traits"])
     if event in _TRAIT_NUDGES:
         for trait, delta in _TRAIT_NUDGES[event].items():
             traits[trait] = max(0.0, min(1.0, traits.get(trait, 0.5) + delta))
+    now = now or datetime.now(timezone.utc)
+    last_day = _parse_day(persona.get("last_interaction_at"))
+    gap_days = (now.date() - last_day).days if last_day else None
+    if gap_days is not None and gap_days < 0:
+        gap_days = 0
+    depth = max(int(persona.get("relationship_depth") or 0),
+                depth_score(device_id, character_id))
+    computed_stage = stage_for(count, depth)
+    old_stage = persona["relationship_stage"]
+    stage = (old_stage
+             if STAGE_ORDER.get(old_stage, 0)
+             >= STAGE_ORDER.get(computed_stage, 0)
+             else computed_stage)
+    familiarity = decayed_familiarity(
+        float(persona.get("interaction_familiarity") or 0.2),
+        gap_days, stage)
+    familiarity = round(min(
+        FAMILIARITY_CEILING.get(stage, 0.4),
+        max(FAMILIARITY_FLOOR.get(stage, 0.2),
+            familiarity + FAMILIARITY_RECOVERY_PER_LETTER)), 4)
     return database.update_persona(
         device_id,
         character_id,
         {
             "interaction_count": count,
-            "relationship_stage": stage_for(
-                count, depth_score(device_id, character_id)),
+            "relationship_stage": stage,
+            "relationship_depth": depth,
+            "interaction_familiarity": familiarity,
+            "cadence_state": cadence_state_for_gap(
+                gap_days, persona.get("cadence_state") or "active"),
+            "cadence_gap_days": gap_days,
+            "last_interaction_at": now.isoformat(),
             "traits": traits,
         },
     )
@@ -510,7 +604,8 @@ def _soft_flagged_user_letter(letter: dict) -> bool:
 
 
 def _persona_summary_writer(device_id: str, character_id: str,
-                            summary: str, summary_source: str):
+                            summary: str, summary_source: str,
+                            sources=None):
     """content_writer for commit_lineage_and_publish: writes the
     persona summary body inside the publish transaction, so body +
     lineage + eligibility commit or roll back together (review
@@ -521,14 +616,60 @@ def _persona_summary_writer(device_id: str, character_id: str,
     database.get_persona(device_id, character_id)
 
     def write(conn) -> None:
-        conn.execute(
-            "UPDATE persona SET summary = ?, summary_source = ?,"
-            " updated_at = ? WHERE device_id = ? AND character_id = ?",
-            (database.encrypt_text(summary or ""), summary_source,
-             datetime.now(timezone.utc).isoformat(),
-             device_id, character_id))
+        # Batch 5: body + archived version/diff/source snapshot in
+        # the same publish transaction as lineage + eligibility.
+        database.write_persona_summary_conn(
+            conn, device_id, character_id, summary, summary_source,
+            sources=sources)
 
     return write
+
+
+def rollback_persona_summary(device_id: str, character_id: str,
+                             version_no: int) -> dict:
+    """Roll the persona summary back to an archived version
+    (定稿 §6). The rollback itself mints a new version (history
+    is never rewritten). Fail-closed gates, in order: the target
+    version must exist with a recorded provenance snapshot
+    (legacy backfill = unknown provenance = refused); the target
+    text must pass the banned/crisis scans; every snapshot source
+    must still be eligible (a deleted or invalidated source
+    blocks resurrection of content distilled from it); and the
+    summary object's current lineage must be eligible. Operator
+    action only — no user-facing route calls this yet."""
+    versions = database.list_persona_summary_versions(
+        device_id, character_id)
+    target = next((v for v in versions
+                   if v["version_no"] == version_no), None)
+    if target is None:
+        return {"ok": False, "reason": "version_not_found"}
+    if target["sources"] is None:
+        return {"ok": False, "reason": "provenance_not_recorded"}
+    text = target["summary"]
+    if _banned(text) or crisis.contains_crisis_content(text):
+        return {"ok": False, "reason": "target_text_blocked"}
+    for source_id, source_type in target["sources"]:
+        if not eligibility.is_eligible(source_id, source_type):
+            return {"ok": False, "reason": "source_not_eligible",
+                    "source_type": source_type}
+    summary_id = eligibility.persona_summary_id(device_id, character_id)
+    current = database.get_persona(device_id, character_id)["summary"]
+    if current:
+        # Evaluate first (clean legacy text gains a record; crisis
+        # text tightens to ineligible) — then the effective gate
+        # also covers current lineage sources.
+        eligibility.evaluate_text(
+            summary_id, eligibility.TYPE_PERSONA_SUMMARY, current)
+        if not eligibility.is_eligible(
+                summary_id, eligibility.TYPE_PERSONA_SUMMARY):
+            return {"ok": False, "reason": "current_summary_not_eligible"}
+    persona = database.update_persona(
+        device_id, character_id,
+        {"summary": text, "summary_source": target["summary_source"],
+         "summary_sources": [tuple(x) for x in target["sources"]],
+         "summary_change_reason": f"rollback_to_v{version_no}"})
+    return {"ok": True, "version": persona["summary_version"],
+            "rolled_back_to": version_no}
 
 
 def _old_summary_gate(device_id: str, character_id: str,
@@ -965,7 +1106,8 @@ def _apply_llm_consolidation(device_id: str, character_id: str, data: dict,
                     summary_sources, snapshot,
                     replace=summary_replace_lineage,
                     content_writer=_persona_summary_writer(
-                        device_id, character_id, summary, "llm"),
+                        device_id, character_id, summary, "llm",
+                        sources=summary_sources),
                     expected_memory_revisions=
                     source_memory_revisions):
                 persona_updated = True
@@ -1829,7 +1971,7 @@ def run_consolidation(device_id: str, character_id: str,
                             rule_sources, rule_snapshot, replace=True,
                             content_writer=_persona_summary_writer(
                                 device_id, character_id, rule_summary,
-                                "rule"),
+                                "rule", sources=rule_sources),
                             expected_memory_revisions=(
                                 {int(rule_top[0]["id"]):
                                  rule_top[0].get(
@@ -1845,18 +1987,6 @@ def run_consolidation(device_id: str, character_id: str,
                         {"summary": rule_summary,
                          "summary_source": "rule"})
                     persona_updated = True
-        recent_low = [
-            m for m in eligibility.filter_eligible_memories(
-                database.list_memories(device_id, character_id))
-            if m.get("emotion") in LOW_EMOTIONS
-            and (_parse_day(m["created_at"]) or _today()) >= _today() - timedelta(days=7)
-        ]
-        if recent_low and not structured_pending \
-                and not idempotent_replay:
-            persona = database.get_persona(device_id, character_id)
-            traits = dict(persona["traits"])
-            traits["warmth"] = max(0.0, min(1.0, traits.get("warmth", 0.5) + 0.05))
-            database.update_persona(device_id, character_id, {"traits": traits})
         # last_run advances even for a pending job: the pending row
         # (source ids + versions + hash) is the durable queue record
         # for later reprocessing, and advancing keeps the daily

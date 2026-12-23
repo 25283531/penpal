@@ -21,7 +21,7 @@ import logging
 
 import httpx
 
-from . import database
+from . import database, personality
 from .lang import EN, ZH_HANT, detect_language, language_name
 
 logger = logging.getLogger(__name__)
@@ -726,9 +726,11 @@ def generate_reply_text(
         {"role": "system", "content": system},
         {"role": "user", "content": user_msg},
     ]
-    # English ~1200 words needs far fewer tokens than 2000 Chinese
-    # characters; cap generation near the filter limit either way.
-    max_tokens = 1800 if english else 2500
+    # Batch 5 (定稿 §6): the reply_length tag caps generation —
+    # a short-tag character (US02/SG01) cannot ramble to the
+    # filter limit, a long-tag one keeps the old ceiling.
+    max_tokens = personality.reply_max_tokens(
+        character.get("id") or "", english)
     problems: list[str] = []
     text = ""
     semantic_revisions = 0

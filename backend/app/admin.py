@@ -525,6 +525,17 @@ def _validate_settings(values: dict) -> dict[str, str]:
             if not 1 <= n <= 7:
                 raise ApiError(400, "invalid_consolidation_interval", "consolidation interval must be 1-7 days")
             cleaned[key] = str(n)
+        elif key in ("memory.cadence_quiet_days",
+                     "memory.cadence_dormant_days"):
+            try:
+                n = int(raw)
+            except (TypeError, ValueError):
+                raise ApiError(400, "invalid_cadence_days",
+                               "cadence thresholds must be integers")
+            if not 1 <= n <= 730:
+                raise ApiError(400, "invalid_cadence_days",
+                               "cadence thresholds must be 1-730 days")
+            cleaned[key] = str(n)
         elif key == "smtp.port":
             try:
                 n = int(raw)
