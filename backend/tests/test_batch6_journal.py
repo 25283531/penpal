@@ -802,3 +802,200 @@ def teardown_module():
                       "character_public_journal"):
             conn.execute(f"DELETE FROM {table}")
         conn.commit()
+
+
+# ---- review P1 regressions (Gemini + ChatGPT vault fail-open) ----
+
+def test_public_mention_then_disclosed_grant_still_injects():
+    # Gemini P1-1: usage dedup must distinguish public/disclosed —
+    # mentioning the public text must not permanently block the
+    # later-granted disclosed text.
+    bundle = _bundle(
+        "TW01", public_zh="这周在茶园帮忙采茶。",
+        disclosed_zh="其实茶园是家里刚接手的，还在还贷款。")
+    _approve(bundle)
+    event_id = bundle["event"]["event_id"]
+    journal.record_usage("b6-up-a", "TW01", event_id,
+                         text_kind="public")
+    journal.record_disclosure("b6-up-a", "TW01", event_id)
+    journal.record_disclosure("b6-up-a", "TW01", event_id,
+                              disclosure_level="disclosed",
+                              disclosure_source="admin")
+    sel = journal.select_journal_context("b6-up-a", "TW01",
+                                         "初识", False)
+    assert sel["event_id"] == event_id
+    assert sel["text_kind"] == "disclosed"
+    assert "还贷款" in sel["text"]
+    # Once the disclosed text itself was mentioned, no repeat and
+    # no fallback to the public text.
+    journal.record_usage("b6-up-a", "TW01", event_id,
+                         text_kind="disclosed")
+    sel = journal.select_journal_context("b6-up-a", "TW01",
+                                         "初识", False)
+    assert sel["event_id"] is None
+
+
+def test_merge_upgrades_disclosure_and_keeps_usage_kinds():
+    # Gemini P1-1: merge must not downgrade disclosed -> public.
+    bundle = _bundle("TW02", disclosed_zh="车店最近在谈转让。")
+    _approve(bundle)
+    event_id = bundle["event"]["event_id"]
+    journal.record_disclosure("b6-mup-dst", "TW02", event_id)
+    journal.record_disclosure("b6-mup-src", "TW02", event_id,
+                              disclosure_level="disclosed",
+                              disclosure_source="admin")
+    journal.record_usage("b6-mup-dst", "TW02", event_id,
+                         text_kind="public")
+    journal.record_usage("b6-mup-src", "TW02", event_id,
+                         text_kind="disclosed")
+    with database.connect() as conn:
+        journal.merge_device_journal_data(conn, "b6-mup-src",
+                                          "b6-mup-dst")
+        conn.commit()
+    rows = journal.list_disclosures("b6-mup-dst", "TW02")
+    assert rows[0]["disclosure_level"] == "disclosed"
+    sel = journal.select_journal_context("b6-mup-dst", "TW02",
+                                         "初识", False)
+    assert sel["event_id"] is None  # disclosed already mentioned
+
+
+def test_superseded_event_never_chosen_or_in_state():
+    # Gemini P1-2: superseded old event must not be injected after
+    # the superseding one was mentioned, nor leak via state when
+    # the superseding event is above the user's disclose_stage.
+    e1 = _bundle("AU03", public_zh="这周在伦敦出差看星图展。",
+                 location_zh="伦敦", location_en="London")
+    _approve(e1)
+    e2 = _bundle("AU03", public_zh="行程取消，留在布里斯托。",
+                 location_zh="布里斯托", location_en="Bristol",
+                 supersedes=e1["event"]["event_id"])
+    _approve(e2)
+    sel = journal.select_journal_context("b6-sup-a", "AU03",
+                                         "初识", False)
+    assert sel["event_id"] == e2["event"]["event_id"]
+    journal.record_usage("b6-sup-a", "AU03",
+                         e2["event"]["event_id"], text_kind="public")
+    sel = journal.select_journal_context("b6-sup-a", "AU03",
+                                         "初识", False)
+    assert sel["event_id"] is None
+    assert "伦敦出差" not in sel["text"]
+
+    f1 = _bundle("US05", public_zh="这周去多伦多开会。",
+                 location_zh="多伦多", location_en="Toronto")
+    _approve(f1)
+    f2 = _bundle("US05", public_zh="会议取消，留在蒙特利尔。",
+                 location_zh="蒙特利尔", location_en="Montreal",
+                 supersedes=f1["event"]["event_id"], stage="知己")
+    _approve(f2)
+    sel = journal.select_journal_context("b6-sup-b", "US05",
+                                         "初识", False)
+    assert "多伦多" not in sel["text"]
+    assert sel["event_id"] is None
+
+
+def test_expired_event_does_not_overwrite_in_effect_event():
+    # Gemini P1-3: an expired short event's state_after must not
+    # overwrite a still-in-effect long event.
+    long_ev = _bundle(
+        "CA03", public_zh="这阵子在林区营地驻扎。",
+        location_zh="林区营地", location_en="forest camp",
+        starts=NOW - timedelta(days=10), ends=NOW + timedelta(days=10),
+        state_after={"location_zh": "回家乡小镇",
+                     "location_en": "hometown"})
+    _approve(long_ev)
+    short_ev = _bundle(
+        "CA03", public_zh="去镇上补给了一趟。",
+        location_zh="", location_en="",
+        starts=NOW - timedelta(days=5), ends=NOW - timedelta(days=1),
+        state_after={"location_zh": "补给站小屋",
+                     "location_en": "supply cabin"})
+    _approve(short_ev)
+    state = journal.current_state("CA03", at=NOW)
+    assert state["location_zh"] == "林区营地"
+    assert state["event_id"] == long_ev["event"]["event_id"]
+    # After both expire, the later-ending event's state_after wins.
+    state = journal.current_state("CA03", at=NOW + timedelta(days=20))
+    assert state["location_zh"] == "回家乡小镇"
+
+
+def test_consistency_group_conflicts_without_location():
+    # Gemini P1-3: same consistency_group + overlap + no supersedes
+    # conflicts even with no location / same location.
+    e1 = _bundle("US04", public_zh="这周排班有变动。",
+                 location_zh="", location_en="", group="b6-grp-1")
+    _approve(e1)
+    e2 = _bundle("US04", public_zh="这周改上夜班。",
+                 location_zh="", location_en="", group="b6-grp-1")
+    with pytest.raises(journal.JournalError, match="consistency"):
+        _approve(e2)
+    e3 = _bundle("US04", public_zh="在机房检修服务器。",
+                 location_zh="波特兰", location_en="Portland",
+                 group="b6-grp-2")
+    _approve(e3)
+    e4 = _bundle("US04", public_zh="在机房给服务器换硬盘。",
+                 location_zh="波特兰", location_en="Portland",
+                 group="b6-grp-2")
+    with pytest.raises(journal.JournalError, match="consistency"):
+        _approve(e4)
+    # A supersedes link adjudicates the same-group pair.
+    e5 = _bundle("US04", public_zh="夜班取消，恢复白班。",
+                 location_zh="", location_en="", group="b6-grp-1",
+                 supersedes=e1["event"]["event_id"])
+    _approve(e5)
+
+
+def test_vault_table_missing_guard_fails_closed():
+    # ChatGPT P1: a missing vault table must fail closed, never
+    # silently pass the leak guard with an empty truth list.
+    with database.connect() as conn:
+        conn.execute("DROP TABLE character_private_vault")
+        conn.commit()
+    try:
+        with pytest.raises(journal_vault.VaultError):
+            journal_vault.private_truths_for_guard("US01")
+        with pytest.raises(journal_guard.JournalGuardUnavailable):
+            journal_guard.reply_leaks_private(
+                "US01", "an ordinary generated reply")
+    finally:
+        journal_vault.ensure_tables()
+
+
+def test_usage_text_kind_migration_from_old_schema():
+    # Pre-text_kind rows migrate as public; a disclosed mention
+    # (disclosure_source='reply_mention') also gains a disclosed
+    # usage row so it is not repeated, while an admin grant alone
+    # does not block the disclosed text.
+    import sqlite3
+    conn = sqlite3.connect(":memory:")
+    conn.executescript("""
+        CREATE TABLE journal_usage (
+            usage_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            device_id TEXT NOT NULL, character_id TEXT NOT NULL,
+            event_id TEXT NOT NULL, mentioned_at TEXT NOT NULL,
+            letter_id INTEGER,
+            UNIQUE (device_id, character_id, event_id));
+        CREATE TABLE journal_disclosure (
+            device_id TEXT, character_id TEXT, event_id TEXT,
+            disclosure_level TEXT, disclosure_source TEXT);
+        INSERT INTO journal_usage VALUES
+            (1, 'd1', 'US01', 'e1', '2026-01-01', NULL),
+            (2, 'd2', 'US01', 'e1', '2026-01-01', NULL),
+            (3, 'd3', 'US01', 'e1', '2026-01-01', NULL);
+        INSERT INTO journal_disclosure VALUES
+            ('d2', 'US01', 'e1', 'disclosed', 'reply_mention'),
+            ('d3', 'US01', 'e1', 'disclosed', 'admin');
+    """)
+    journal._migrate_usage_text_kind(conn)
+    journal._migrate_usage_text_kind(conn)  # idempotent
+    rows = {(r[0], r[1]) for r in conn.execute(
+        "SELECT device_id, text_kind FROM journal_usage")}
+    assert rows == {("d1", "public"), ("d2", "public"),
+                    ("d2", "disclosed"), ("d3", "public")}
+
+
+def test_admin_blank_private_truth_is_400_not_500(admin_client):
+    # Gemini P2-1: VaultError must map to 400 in journal admin.
+    r = admin_client.post("/api/v1/admin/journal/events", json={
+        "character_id": "US05", "starts_at": NOW.isoformat(),
+        "private_truth": "   "})
+    assert r.status_code == 400, r.text

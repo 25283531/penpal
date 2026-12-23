@@ -4279,14 +4279,6 @@ def _isolate_tombstone_target(record: dict) -> None:
     target_id = int(target_id)
     from . import eligibility as _eligibility
     _eligibility.ensure_tables()
-    # Batch 6 character journal (定稿 §8): public objects + base
-    # state seed, and the physically separate Private Vault.
-    # Journal tables reference no user tables, so creation order
-    # against the Batch 2 migrations does not matter.
-    from . import journal as _journal
-    from . import journal_vault as _journal_vault
-    _journal.ensure_tables()
-    _journal_vault.ensure_tables()
     with connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -4545,14 +4537,6 @@ def recover_supersede_state() -> dict:
     result = {"superseded": 0, "restored": 0}
     from . import eligibility as _eligibility
     _eligibility.ensure_tables()
-    # Batch 6 character journal (定稿 §8): public objects + base
-    # state seed, and the physically separate Private Vault.
-    # Journal tables reference no user tables, so creation order
-    # against the Batch 2 migrations does not matter.
-    from . import journal as _journal
-    from . import journal_vault as _journal_vault
-    _journal.ensure_tables()
-    _journal_vault.ensure_tables()
     with connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -4656,14 +4640,6 @@ def apply_correction_proposals(
     now = _now_iso()
     from . import eligibility as _eligibility
     _eligibility.ensure_tables()
-    # Batch 6 character journal (定稿 §8): public objects + base
-    # state seed, and the physically separate Private Vault.
-    # Journal tables reference no user tables, so creation order
-    # against the Batch 2 migrations does not matter.
-    from . import journal as _journal
-    from . import journal_vault as _journal_vault
-    _journal.ensure_tables()
-    _journal_vault.ensure_tables()
 
     def _log(conn, proposal, result, target_id, attempted_id,
              new_revision_id=None):
@@ -5063,14 +5039,6 @@ def reevaluate_deletion_pending_memories() -> list[str]:
     eligible. Idempotent."""
     from . import eligibility as _eligibility
     _eligibility.ensure_tables()
-    # Batch 6 character journal (定稿 §8): public objects + base
-    # state seed, and the physically separate Private Vault.
-    # Journal tables reference no user tables, so creation order
-    # against the Batch 2 migrations does not matter.
-    from . import journal as _journal
-    from . import journal_vault as _journal_vault
-    _journal.ensure_tables()
-    _journal_vault.ensure_tables()
     with connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:

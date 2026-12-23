@@ -176,7 +176,8 @@ CREATE TABLE IF NOT EXISTS journal_usage (
     event_id TEXT NOT NULL,
     mentioned_at TEXT NOT NULL,
     letter_id INTEGER,
-    UNIQUE (device_id, character_id, event_id)
+    text_kind TEXT NOT NULL DEFAULT 'public',
+    UNIQUE (device_id, character_id, event_id, text_kind)
 );
 """
 
@@ -252,11 +253,59 @@ def reject_forbidden_inputs(payload: dict,
 # Schema + base-state seed
 # ------------------------------------------------------------------
 
+def _migrate_usage_text_kind(conn: sqlite3.Connection) -> None:
+    """journal_usage gained text_kind (Gemini review P1-1): public
+    and disclosed mentions dedupe separately, so mentioning the
+    public text never blocks a later disclosed grant. Pre-existing
+    rows were all recorded without a kind; they are public
+    mentions (a disclosed mention also wrote a disclosed-level
+    disclosure row, and assembly re-checks that grant), so they
+    migrate as 'public'. Rebuilds the table when the column is
+    missing (the UNIQUE constraint changes with it). Idempotent."""
+    cols = {r[1] for r in conn.execute(
+        "PRAGMA table_info(journal_usage)").fetchall()}
+    if not cols or "text_kind" in cols:
+        return
+    conn.executescript("""
+        CREATE TABLE journal_usage_new (
+            usage_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            device_id TEXT NOT NULL,
+            character_id TEXT NOT NULL,
+            event_id TEXT NOT NULL,
+            mentioned_at TEXT NOT NULL,
+            letter_id INTEGER,
+            text_kind TEXT NOT NULL DEFAULT 'public',
+            UNIQUE (device_id, character_id, event_id, text_kind)
+        );
+        INSERT OR IGNORE INTO journal_usage_new
+            (usage_id, device_id, character_id, event_id,
+             mentioned_at, letter_id, text_kind)
+            SELECT usage_id, device_id, character_id, event_id,
+                   mentioned_at, letter_id, 'public'
+            FROM journal_usage;
+        INSERT OR IGNORE INTO journal_usage_new
+            (device_id, character_id, event_id, mentioned_at,
+             letter_id, text_kind)
+            SELECT u.device_id, u.character_id, u.event_id,
+                   u.mentioned_at, u.letter_id, 'disclosed'
+            FROM journal_usage u
+            JOIN journal_disclosure d
+              ON d.device_id = u.device_id
+             AND d.character_id = u.character_id
+             AND d.event_id = u.event_id
+             AND d.disclosure_level = 'disclosed'
+             AND d.disclosure_source = 'reply_mention';
+        DROP TABLE journal_usage;
+        ALTER TABLE journal_usage_new RENAME TO journal_usage;
+    """)
+
+
 def ensure_tables(conn: sqlite3.Connection | None = None) -> None:
     own = conn is None
     conn = conn or _connect()
     try:
         conn.executescript(DDL)
+        _migrate_usage_text_kind(conn)
         seed_base_states(conn)
         if own:
             conn.commit()
@@ -574,13 +623,29 @@ def _event_dates(event: dict) -> tuple:
     return start, end
 
 
+def _locations_differ(a: dict, b: dict) -> bool:
+    """True only when a comparable language pair disagrees and no
+    pair agrees (zh-only vs en-only rows are not comparable)."""
+    pairs = [(a.get("location_zh"), b.get("location_zh")),
+             (a.get("location_en"), b.get("location_en"))]
+    comparable = [(x, y) for x, y in pairs if x and y]
+    if not comparable:
+        return False
+    if any(x == y for x, y in comparable):
+        return False
+    return True
+
+
 def consistency_conflicts(event: dict,
                           conn: sqlite3.Connection | None = None) -> list[str]:
     """Deterministic L1 checks against already-approved events of
-    the same character: overlapping intervals in two places, and
-    same-day two cities. A supersedes link adjudicates the pair;
-    a shared consistency_group WITHOUT supersedes is exactly the
-    unresolved case and still conflicts (定稿 §8.4.3)."""
+    the same character (定稿 §8.4.3). Overlapping intervals
+    conflict when they put the character in two places, OR when
+    they share a consistency_group without a supersedes link —
+    the group check applies even with no location or the same
+    location (Gemini review P1-3: it previously returned early
+    on missing location and never read the group at all).
+    A supersedes link adjudicates the pair."""
     own = conn is None
     conn = conn or _connect()
     try:
@@ -593,17 +658,11 @@ def consistency_conflicts(event: dict,
         if own:
             conn.close()
     conflicts: list[str] = []
-    loc = (event.get("location_zh") or event.get("location_en") or "")
-    if not loc:
-        return conflicts
     start = parse_time(event["starts_at"])
     end = parse_time(event.get("ends_at")) or start
     d_start, d_end = _event_dates(event)
+    group = event.get("consistency_group") or None
     for other in (dict(r) for r in rows):
-        other_loc = (other.get("location_zh")
-                     or other.get("location_en") or "")
-        if not other_loc or other_loc == loc:
-            continue
         if event.get("supersedes_event_id") == other["event_id"] or \
                 other.get("supersedes_event_id") == event["event_id"]:
             continue  # adjudicated: supersedes wins
@@ -612,7 +671,18 @@ def consistency_conflicts(event: dict,
         overlap = start <= o_end and o_start <= end
         od_start, od_end = _event_dates(other)
         same_day = d_start <= od_end and od_start <= d_end
-        if overlap or same_day:
+        if not (overlap or same_day):
+            continue
+        if group and group == (other.get("consistency_group")
+                               or None):
+            conflicts.append(
+                f"consistency_group conflict with approved event "
+                f"{other['event_id']} (group {group}, no supersedes)")
+        elif _locations_differ(event, other):
+            loc = (event.get("location_zh")
+                   or event.get("location_en") or "")
+            other_loc = (other.get("location_zh")
+                         or other.get("location_en") or "")
             conflicts.append(
                 f"location conflict with approved event "
                 f"{other['event_id']} ({other_loc} vs {loc})")
@@ -731,47 +801,47 @@ def _compute_state(character_id: str, at: datetime,
         e["supersedes_event_id"] for e in events
         if e.get("supersedes_event_id")
         and parse_time(e["starts_at"]) <= at}
-    for event in events:
-        if event["event_id"] in superseded:
-            continue
-        start = parse_time(event["starts_at"])
-        if start > at:
-            continue
-        end = parse_time(event.get("ends_at"))
-        if end is None or at <= end:
-            # Currently in effect.
-            if event.get("location_zh") or event.get("location_en"):
-                state["location_zh"] = (event.get("location_zh")
-                                        or state["location_zh"])
-                state["location_en"] = (event.get("location_en")
-                                        or state["location_en"])
-            if event.get("public_text_zh") or event.get("public_text_en"):
-                state["activity_zh"] = (event.get("public_text_zh")
-                                        or state["activity_zh"])
-                state["activity_en"] = (event.get("public_text_en")
-                                        or state["activity_en"])
-            state["source"] = "event"
+    live = [e for e in events
+            if e["event_id"] not in superseded
+            and parse_time(e["starts_at"]) <= at]
+    # Two passes (Gemini review P1-3): expired events fold their
+    # state_after_event in first (earliest-ending first, so the
+    # latest-ending one wins), then still-in-effect events overlay
+    # on top. A single start-ordered pass let an expired short
+    # event overwrite a long event still in effect.
+    expired = [e for e in live
+               if parse_time(e.get("ends_at")) is not None
+               and at > parse_time(e["ends_at"])]
+    expired_ids = {id(e) for e in expired}
+    in_effect = [e for e in live if id(e) not in expired_ids]
+    expired.sort(key=lambda e: (parse_time(e["ends_at"]),
+                                parse_time(e["starts_at"]),
+                                e["event_id"]))
+    for event in expired:
+        try:
+            after = json.loads(
+                event.get("state_after_event_json") or "{}")
+        except ValueError:
+            after = {}
+        if after:
+            for key in _STATE_AFTER_KEYS:
+                if after.get(key):
+                    state[key] = after[key]
+            state["source"] = "state_after_event"
             state["event_id"] = event["event_id"]
-        else:
-            # Expired: follow state_after_event, else back to base.
-            try:
-                after = json.loads(
-                    event.get("state_after_event_json") or "{}")
-            except ValueError:
-                after = {}
-            if after:
-                for key in _STATE_AFTER_KEYS:
-                    if after.get(key):
-                        state[key] = after[key]
-                state["source"] = "state_after_event"
-                state["event_id"] = event["event_id"]
-            elif state.get("event_id") == event["event_id"]:
-                state.update({
-                    "location_zh": base.get("home_city_zh") or "",
-                    "location_en": base.get("home_city_en") or "",
-                    "activity_zh": base.get("routine_zh") or "",
-                    "activity_en": base.get("routine_en") or "",
-                    "source": "base", "event_id": None})
+    for event in in_effect:
+        if event.get("location_zh") or event.get("location_en"):
+            state["location_zh"] = (event.get("location_zh")
+                                    or state["location_zh"])
+            state["location_en"] = (event.get("location_en")
+                                    or state["location_en"])
+        if event.get("public_text_zh") or event.get("public_text_en"):
+            state["activity_zh"] = (event.get("public_text_zh")
+                                    or state["activity_zh"])
+            state["activity_en"] = (event.get("public_text_en")
+                                    or state["activity_en"])
+        state["source"] = "event"
+        state["event_id"] = event["event_id"]
     return state
 
 
@@ -841,16 +911,22 @@ def list_disclosures(device_id: str, character_id: str) -> list[dict]:
 
 
 def record_usage(device_id: str, character_id: str, event_id: str,
-                 letter_id: int | None = None) -> bool:
-    """Record that a public event was mentioned to this user, so it
-    is not repeated to them. Public events only — this table never
-    records anything private."""
+                 letter_id: int | None = None,
+                 text_kind: str = "public") -> bool:
+    """Record that an event text was mentioned to this user, so it
+    is not repeated to them. Public and disclosed mentions dedupe
+    separately (text_kind): mentioning the public text must not
+    block a later-granted disclosed text (Gemini review P1-1).
+    This table never records anything private."""
+    if text_kind not in DISCLOSURE_LEVELS:
+        raise JournalError(f"bad text_kind: {text_kind!r}")
     with _connect() as conn:
         cur = conn.execute(
             "INSERT OR IGNORE INTO journal_usage"
             " (device_id, character_id, event_id, mentioned_at,"
-            "  letter_id) VALUES (?, ?, ?, ?, ?)",
-            (device_id, character_id, event_id, _now_iso(), letter_id))
+            "  letter_id, text_kind) VALUES (?, ?, ?, ?, ?, ?)",
+            (device_id, character_id, event_id, _now_iso(),
+             letter_id, text_kind))
         conn.commit()
         return cur.rowcount > 0
 
@@ -936,9 +1012,9 @@ def select_journal_context(device_id: str, character_id: str,
         base = get_base_state(character_id, conn=conn) or {}
         events = _approved_events(character_id, conn)
         labels = _behavior_labels_for(conn, device_id, character_id, at)
-        used = {r[0] for r in conn.execute(
-            "SELECT event_id FROM journal_usage WHERE device_id = ?"
-            " AND character_id = ?",
+        used = {(r[0], r[1]) for r in conn.execute(
+            "SELECT event_id, text_kind FROM journal_usage"
+            " WHERE device_id = ? AND character_id = ?",
             (device_id, character_id)).fetchall()}
         # Only a level='disclosed' row grants disclosed_text; a
         # 'public' mention record (or any legacy/hand-edited level)
@@ -955,9 +1031,19 @@ def select_journal_context(device_id: str, character_id: str,
     # this device is private-only for them: it must not move
     # their derived state either (that would leak its existence
     # and location through the state line).
+    # Superseded is computed over ALL approved events that have
+    # started, not just stage-visible ones (Gemini review P1-2):
+    # a cancelled event must not resurface for a user who has not
+    # reached the superseding event's disclose_stage, and must
+    # never be chosen after the superseding one was mentioned.
+    superseded = {
+        e["supersedes_event_id"] for e in events
+        if e.get("supersedes_event_id")
+        and parse_time(e["starts_at"]) <= at}
     visible = [
         e for e in events
-        if STAGE_ORDER.get(e["disclose_stage"], 0) <= stage_rank
+        if e["event_id"] not in superseded
+        and STAGE_ORDER.get(e["disclose_stage"], 0) <= stage_rank
         and (e["public_text_zh"] or e["public_text_en"]
              or ((e["disclosed_text_zh"] or e["disclosed_text_en"])
                  and (e["event_id"], e["version"]) in disclosed))]
@@ -972,8 +1058,6 @@ def select_journal_context(device_id: str, character_id: str,
         end = parse_time(event.get("ends_at"))
         if start > at or (end is not None and at > end):
             continue
-        if event["event_id"] in used:
-            continue
         disclosed_text = (event["disclosed_text_en"] if english
                           else event["disclosed_text_zh"]) or \
             (event["disclosed_text_zh"] if english
@@ -984,8 +1068,14 @@ def select_journal_context(device_id: str, character_id: str,
              else event["public_text_en"])
         if disclosed_text and \
                 (event["event_id"], event["version"]) in disclosed:
-            in_effect.append((event, disclosed_text, "disclosed"))
-        elif public_text:
+            # Disclosed mention dedupes on its own kind; a prior
+            # public mention does not block it, and once disclosed
+            # was mentioned there is no fallback to public.
+            if (event["event_id"], "disclosed") not in used:
+                in_effect.append((event, disclosed_text, "disclosed"))
+        elif public_text and \
+                (event["event_id"], "public") not in used and \
+                (event["event_id"], "disclosed") not in used:
             in_effect.append((event, public_text, "public"))
     if in_effect:
         in_effect.sort(key=lambda item: (item[0]["starts_at"],
@@ -1090,12 +1180,52 @@ def merge_device_journal_data(conn: sqlite3.Connection,
         " FROM journal_disclosure WHERE device_id = ?",
         (target_device_id, source_device_id))
     counts["journal_disclosure_moved"] = cur.rowcount
+    # Upgrade, never downgrade (Gemini review P1-1): if the target
+    # only had a public mention row and the source had a disclosed
+    # grant for the same version, the grant follows the account.
+    conn.execute(
+        "UPDATE journal_disclosure SET disclosure_level = 'disclosed',"
+        " disclosed_at = (SELECT s.disclosed_at"
+        "                 FROM journal_disclosure s"
+        "                 WHERE s.device_id = ?"
+        "                   AND s.character_id ="
+        "                       journal_disclosure.character_id"
+        "                   AND s.event_id ="
+        "                       journal_disclosure.event_id"
+        "                   AND s.disclosed_version ="
+        "                       journal_disclosure.disclosed_version"
+        "                   AND s.disclosure_level = 'disclosed'),"
+        " disclosure_source = (SELECT s.disclosure_source"
+        "                 FROM journal_disclosure s"
+        "                 WHERE s.device_id = ?"
+        "                   AND s.character_id ="
+        "                       journal_disclosure.character_id"
+        "                   AND s.event_id ="
+        "                       journal_disclosure.event_id"
+        "                   AND s.disclosed_version ="
+        "                       journal_disclosure.disclosed_version"
+        "                   AND s.disclosure_level = 'disclosed')"
+        " WHERE device_id = ?"
+        "   AND disclosure_level <> 'disclosed'"
+        "   AND EXISTS (SELECT 1 FROM journal_disclosure s"
+        "               WHERE s.device_id = ?"
+        "                 AND s.character_id ="
+        "                     journal_disclosure.character_id"
+        "                 AND s.event_id ="
+        "                     journal_disclosure.event_id"
+        "                 AND s.disclosed_version ="
+        "                     journal_disclosure.disclosed_version"
+        "                 AND s.disclosure_level = 'disclosed')",
+        (source_device_id, source_device_id, target_device_id,
+         source_device_id))
     conn.execute("DELETE FROM journal_disclosure WHERE device_id = ?",
                  (source_device_id,))
     cur = conn.execute(
         "INSERT OR IGNORE INTO journal_usage"
-        " (device_id, character_id, event_id, mentioned_at, letter_id)"
-        " SELECT ?, character_id, event_id, mentioned_at, letter_id"
+        " (device_id, character_id, event_id, mentioned_at, letter_id,"
+        "  text_kind)"
+        " SELECT ?, character_id, event_id, mentioned_at, letter_id,"
+        "  text_kind"
         " FROM journal_usage WHERE device_id = ?",
         (target_device_id, source_device_id))
     counts["journal_usage_moved"] = cur.rowcount

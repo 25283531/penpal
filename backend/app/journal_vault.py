@@ -194,7 +194,13 @@ def private_truths_for_guard(character_id: str) -> list[str]:
         if not conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table'"
                 " AND name = 'character_private_vault'").fetchone():
-            return []
+            # Fail closed (ChatGPT review P1): a missing vault
+            # table means the guard cannot know the private
+            # truths — returning [] would silently pass every
+            # reply unchecked. init_db() creates the table, so
+            # absence is a broken/restored-partial database.
+            raise VaultError(
+                "private vault table missing; guard fails closed")
         rows = conn.execute(
             "SELECT private_truth_enc FROM character_private_vault"
             " WHERE character_id = ? AND status IN ('active','revoked')",

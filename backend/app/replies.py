@@ -438,7 +438,9 @@ def process_due_replies(device_id: str, day: str | None = None,
                     journal.record_usage(
                         device_id, letter["character_id"],
                         journal_selection["event_id"],
-                        letter_id=reply["id"])
+                        letter_id=reply["id"],
+                        text_kind=journal_selection.get(
+                            "text_kind") or "public")
                     journal.record_disclosure(
                         device_id, letter["character_id"],
                         journal_selection["event_id"],

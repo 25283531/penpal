@@ -752,8 +752,21 @@ def generate_reply_text(
     for attempt in range(total_attempts):
         if attempt > 0:
             correction = (CORRECTION_PROMPT_EN if english else CORRECTION_PROMPT)
-            messages.append({"role": "user", "content": correction.format(
-                problems="; ".join(problems))})
+            correction = correction.format(
+                problems="; ".join(problems))
+            if messages and messages[-1]["role"] == "user":
+                # Guard-leak revision deliberately does not append
+                # the leaking draft as assistant; merge the
+                # correction into the trailing user message instead
+                # of emitting consecutive user messages, which
+                # strict OpenAI-compatible endpoints reject.
+                messages[-1] = {
+                    "role": "user",
+                    "content": messages[-1]["content"]
+                    + "\n\n" + correction}
+            else:
+                messages.append({"role": "user",
+                                 "content": correction})
         text = _call_with_failover(
             messages, max_tokens=max_tokens,
             temperature=0.8 if attempt == 0 else 0.5,

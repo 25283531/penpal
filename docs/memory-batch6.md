@@ -10,7 +10,7 @@
 | Behavior State | `character_behavior_state`（去主题化标签白名单、scope global/private_guard、scope_owner_id、authorized、区间、version） | `app/journal.py` | 回信组装（global 须来源白名单；private_guard 须绑定 owner + 审核显式授权 + 区间生效） |
 | Public Journal | `character_public_journal`（双语 public/disclosed 文本、event_type、区间+时区、location、state_after_event、disclose_stage、event_level L1/L2、status draft/approved/rejected/revoked、version、supersedes/related/consistency_group、approved_by） | `app/journal.py` | 回信组装（已 approved、当期、达到 disclose_stage） |
 | Disclosure | `journal_disclosure`（UNIQUE(device,character,event,disclosed_version)） | `app/journal.py` | 对应用户关系上下文 |
-| Usage | `journal_usage`（UNIQUE(device,character,event)，只记公开事件提及） | `app/journal.py` | 防同事件对同用户重复念叨 |
+| Usage | `journal_usage`（UNIQUE(device,character,event,text_kind)，public/disclosed 提及分开去重） | `app/journal.py` | 防同事件对同用户重复念叨 |
 | 基线 | `character_base_state`（21 人，城市/职业/日常结构化字段） | `app/journal.py` | 状态机基线 |
 
 回信组装（`app/context.py`）只 import `app/journal.py`；`context.py` 与
@@ -35,7 +35,10 @@ authorized=0 不进任何上下文，审核时显式授权才对该用户生效�
 - `current_state = base + approved events` 确定性重算，无 LLM、
   不强制每日生成。区间内取事件 location/activity；过期按
   state_after_event 衔接，无衔接回基线；supersedes 裁决重叠
-  （related 不裁决）；撤销后重算回滚。
+  （related 不裁决）；撤销后重算回滚。重算两遍：先按结束时间
+  折算已过期事件的 state_after_event（后结束者胜），再叠加
+  仍在生效事件——过期短事件不得反覆盖生效中的长事件
+  （Gemini 复核 P1-3）。
 - 状态迁移守卫（小伟复核 P1-4）：仅 draft→approved/rejected、
   approved→revoked、approved→approved（re-approve 重同步关联
   behavior 的 status/authorized，首次 approve 未勾
@@ -45,8 +48,10 @@ authorized=0 不进任何上下文，审核时显式授权才对该用户生效�
   半同步。reject/revoke 同步把 vault 行置 revoked（guard 仍
   检查 revoked 行，撤销/拒绝不使秘密公开）。
 - L1 自动一致性检查（approve 时）：与已 approved 事件区间重叠或
-  同日（按事件时区）两地且无 supersedes 裁决 → 禁止 approved，
-  状态留在 draft。L2 须具名审核人 approved_by；L3 核心身份拒绝
+  同日（按事件时区）且无 supersedes 裁决时，两地冲突禁止
+  approved；同 consistency_group 重叠同样禁止——即使无地点或
+  同地点（Gemini 复核 P1-3：group 校验此前空挂）。状态留在
+  draft。L2 须具名审核人 approved_by；L3 核心身份拒绝
   走日志。未审（draft/rejected/revoked）永不注入。
 - 审核流 admin（沿用现有 session 鉴权）：
   `GET/POST /api/v1/admin/journal/events`、
@@ -63,7 +68,12 @@ authorized=0 不进任何上下文，审核时显式授权才对该用户生效�
 ## 注入与披露
 
 - 注入 ≤1 条：当期生效、已 approved、达到 disclose_stage、未对该
-  用户提过（usage）的公开事件；另注入按该用户可见事件过滤的当前
+  用户提过（usage，按 text_kind 分级去重：提过 public 不挡
+  后授予的 disclosed，提过 disclosed 不回退 public——Gemini
+  复核 P1-1）的公开事件；已被 supersedes 取代的事件永不注入、
+  不移动状态行，superseded 按全部已开始的 approved 事件计算，
+  不因 superseding 事件未达该用户 disclose_stage 而复活
+  （Gemini 复核 P1-2）；另注入按该用户可见事件过滤的当前
   状态行（未达阶段/无公开文本且未获披露的事件不移动该用户状态，
   防经状态行泄漏）与适用 behavior 口吻。注入是「知道」不是必须
   播报；行为 guard 只影响口吻、明示不作事实依据、不解释原因；
@@ -93,7 +103,8 @@ private_truth 的长片段（归一化后 16 字窗口，步长 1 逐偏移
 检查——步长 4 会漏检偏移 1/2/3 的逐字片段，小伟复核 P1-1）。命中走现有修订/
 不发路径：一次通用修订（泄漏草稿**不**拼回 prompt、纠正指令不
 引用私密内容），再命中抛 ReviewRejected 不发；guard 自身故障
-fail-closed（ReviewUnavailable 排队）。运营注意：public/disclosed
+fail-closed（ReviewUnavailable 排队）；vault 表缺失同样
+fail-closed 抛错，绝不以空真相列表放行（ChatGPT 复核 P1）。运营注意：public/disclosed
 文本不得与 private_truth 共享长片段，否则合法公开提及也会触发
 （fail-safe 侧）。
 
@@ -104,7 +115,8 @@ private_guard；人物全局 public/base/global behavior 与 vault 是
 人物数据不随删号删。删号走既有墓碑协议，备份恢复重放 erase，
 已删 disclosure/usage 不复活。设备合并：disclosure/usage/
 private_guard 所有权随账号迁移，冲突保留目标行（已告知/已提及
-优先，不重复念叨）。
+优先，不重复念叨）；disclosure 合并只升级不降级（目标 public
++ 来源 disclosed → disclosed），usage 按 text_kind 分别迁移。
 
 ## PRIV 探针（K）
 

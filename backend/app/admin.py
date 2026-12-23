@@ -1052,7 +1052,7 @@ def admin_journal_events(request: Request,
 @router.post("/journal/events", status_code=201)
 def admin_journal_create(body: JournalEventIn, request: Request):
     require_admin(request)
-    from . import journal, journal_admin
+    from . import journal, journal_admin, journal_vault
     payload = body.model_dump(exclude_none=False)
     if payload.get("behavior"):
         payload["behavior"] = {
@@ -1060,7 +1060,7 @@ def admin_journal_create(body: JournalEventIn, request: Request):
             if v is not None}
     try:
         created = journal_admin.create_event_bundle(payload)
-    except journal.JournalError as e:
+    except (journal.JournalError, journal_vault.VaultError) as e:
         raise ApiError(400, "journal_event_rejected", str(e))
     _journal_audit(request, "journal_event_create",
                    created["event"]["event_id"], "draft")
@@ -1074,14 +1074,14 @@ def admin_journal_transition(event_id: str, action: str,
     require_admin(request)
     if action not in ("approve", "reject", "revoke"):
         raise ApiError(404, "not_found", "unknown journal action")
-    from . import journal, journal_admin
+    from . import journal, journal_admin, journal_vault
     status = {"approve": "approved", "reject": "rejected",
               "revoke": "revoked"}[action]
     try:
         result = journal_admin.transition_event(
             event_id, status, approved_by=body.approved_by,
             authorize_private_guard=body.authorize_private_guard)
-    except journal.JournalError as e:
+    except (journal.JournalError, journal_vault.VaultError) as e:
         raise ApiError(400, "journal_transition_rejected", str(e))
     _journal_audit(request, "journal_event_transition",
                    event_id, status)
