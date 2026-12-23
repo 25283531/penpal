@@ -605,7 +605,7 @@ def _soft_flagged_user_letter(letter: dict) -> bool:
 
 def _persona_summary_writer(device_id: str, character_id: str,
                             summary: str, summary_source: str,
-                            sources=None):
+                            sources=None, change_reason: str = ""):
     """content_writer for commit_lineage_and_publish: writes the
     persona summary body inside the publish transaction, so body +
     lineage + eligibility commit or roll back together (review
@@ -620,7 +620,7 @@ def _persona_summary_writer(device_id: str, character_id: str,
         # the same publish transaction as lineage + eligibility.
         database.write_persona_summary_conn(
             conn, device_id, character_id, summary, summary_source,
-            sources=sources)
+            sources=sources, change_reason=change_reason)
 
     return write
 
@@ -643,7 +643,10 @@ def rollback_persona_summary(device_id: str, character_id: str,
                    if v["version_no"] == version_no), None)
     if target is None:
         return {"ok": False, "reason": "version_not_found"}
-    if target["sources"] is None:
+    if not target["sources"]:
+        # None (legacy) and [] (empty) are both "no provenance"
+        # (小伟 Batch5 P1-2) — an empty list must not pass as a
+        # recorded snapshot with zero sources to check.
         return {"ok": False, "reason": "provenance_not_recorded"}
     text = target["summary"]
     if _banned(text) or crisis.contains_crisis_content(text):
@@ -663,11 +666,25 @@ def rollback_persona_summary(device_id: str, character_id: str,
         if not eligibility.is_eligible(
                 summary_id, eligibility.TYPE_PERSONA_SUMMARY):
             return {"ok": False, "reason": "current_summary_not_eligible"}
-    persona = database.update_persona(
-        device_id, character_id,
-        {"summary": text, "summary_source": target["summary_source"],
-         "summary_sources": [tuple(x) for x in target["sources"]],
-         "summary_change_reason": f"rollback_to_v{version_no}"})
+    # Atomic lineage switch (小伟 Batch5 P1-1): body, archived
+    # version and lineage edges commit in ONE transaction via
+    # commit_lineage_and_publish(replace=True), re-validating
+    # every target source's eligibility + version inside that
+    # transaction (also closes the gate/write race). Without the
+    # edge switch the summary kept the pre-rollback lineage, so
+    # invalidating a target source afterwards never blanked the
+    # resurrected text.
+    target_sources = [tuple(x) for x in target["sources"]]
+    snapshot = eligibility.snapshot_versions(target_sources)
+    if not eligibility.commit_lineage_and_publish(
+            summary_id, eligibility.TYPE_PERSONA_SUMMARY,
+            target_sources, snapshot, replace=True,
+            content_writer=_persona_summary_writer(
+                device_id, character_id, text,
+                target["summary_source"], sources=target_sources,
+                change_reason=f"rollback_to_v{version_no}")):
+        return {"ok": False, "reason": "source_not_eligible"}
+    persona = database.get_persona(device_id, character_id)
     return {"ok": True, "version": persona["summary_version"],
             "rolled_back_to": version_no}
 

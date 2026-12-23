@@ -80,10 +80,15 @@ initiative/humor）。真实 LLM 回信的区分度是 Release Gate 人工/Judge
   `write_persona_summary_conn`（正文+版本+lineage+资格同事务），
   `database.update_persona` 直写同理。未变更不铸版。
 - 存量 summary 迁移为 v1，`sources_json=NULL`（出处未记录）。
+  空列表 `[]` 与未传 `summary_sources` 同样是出处未记录，归一化
+  为 NULL；直写不自动快照当前 lineage（小伟审核 P1-2）。
 - `evolution.rollback_persona_summary(device, character, version)`：
   回滚铸新版（历史不重写）；fail-closed 门禁——目标版须有出处快照
   （NULL 拒绝）、目标文本过 banned/危机扫描、快照每个来源当前仍
   eligible（已删/失效来源阻断复活）、当前 summary 有效资格 eligible。
+  回滚经 `commit_lineage_and_publish(replace=True)` 同事务切换
+  lineage 边到目标版来源并在事务内复验来源资格/版本——回滚后
+  删目标来源，门禁随即挡下复活文本（小伟审核 P1-1）。
   运营动作，暂无用户端入口。
 - 删号删版本表；设备合并版本随胜出 persona 行走（落败行版本同删）。
 

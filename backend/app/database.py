@@ -5305,7 +5305,8 @@ def write_persona_summary_conn(conn, device_id: str, character_id: str,
     mints no version. ``sources`` is the lineage source snapshot
     [(source_id, source_type), ...] this text derived from, or
     None when provenance was not recorded (legacy backfill) —
-    rollback refuses None snapshots fail-closed."""
+    rollback refuses None snapshots fail-closed. An empty list is
+    NOT provenance (小伟 Batch5 P1-2): it normalises to None."""
     _ensure_persona_conn(conn, device_id, character_id)
     row = conn.execute(
         "SELECT summary, summary_source, summary_version FROM persona"
@@ -5338,7 +5339,7 @@ def write_persona_summary_conn(conn, device_id: str, character_id: str,
         (device_id, character_id, version, encrypt_text(summary),
          summary_source, encrypt_text(diff),
          json.dumps([[str(a), str(b)] for a, b in sources])
-         if sources is not None else "null",
+         if sources else "null",
          change_reason, _now_iso()))
     conn.execute(
         "UPDATE persona SET summary = ?, summary_source = ?,"
@@ -5399,19 +5400,13 @@ def update_persona(device_id: str, character_id: str, fields: dict) -> dict:
     summary = fields.get("summary")
     if summary is None and not sets:
         return get_persona(device_id, character_id)
-    # Summary provenance snapshot: explicit sources win; otherwise
-    # snapshot the summary object's current lineage edges (lazy
-    # import — eligibility imports this module). Read BEFORE the
-    # write transaction so no second connection blocks on it.
-    sources = fields.get("summary_sources")
-    if summary is not None and "summary_sources" not in fields:
-        try:
-            from . import eligibility as _eligibility
-            sources = _eligibility.lineage_sources(
-                _eligibility.persona_summary_id(device_id, character_id),
-                _eligibility.TYPE_PERSONA_SUMMARY)
-        except Exception:
-            sources = None
+    # Summary provenance: only an explicit summary_sources counts.
+    # No auto-snapshot of current lineage (小伟 Batch5 P1-2): a
+    # direct write that does not state its sources has UNKNOWN
+    # provenance (None), never [] and never the previous version's
+    # edges — either would let rollback resurrect content whose
+    # real sources were never recorded.
+    sources = fields.get("summary_sources") or None
     with connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:

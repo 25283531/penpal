@@ -193,16 +193,19 @@ def test_pride_dead_field_deleted():
 
 def test_summary_versions_archive_diff_and_rollback():
     dev = "b5-summary"
+    for lid in ("111", "222"):
+        eligibility.set_eligibility(
+            lid, "letter", eligibility.ELIGIBLE, reason_code="test")
     database.update_persona(dev, "US01", {
         "summary": "我是 Maggie，刚认识这位笔友。", "summary_source": "llm",
-        "summary_sources": []})
+        "summary_sources": [("111", "letter")]})
     database.update_persona(dev, "US01", {
         "summary": "我是 Maggie，我们已经聊了很多书。", "summary_source": "llm",
-        "summary_sources": []})
+        "summary_sources": [("222", "letter")]})
     # Unchanged summary mints no version.
     database.update_persona(dev, "US01", {
         "summary": "我是 Maggie，我们已经聊了很多书。", "summary_source": "llm",
-        "summary_sources": []})
+        "summary_sources": [("222", "letter")]})
     versions = database.list_persona_summary_versions(dev, "US01")
     assert [v["version_no"] for v in versions] == [1, 2]
     assert "聊了很多书" in versions[1]["diff"]
@@ -239,7 +242,7 @@ def test_rollback_blocked_when_snapshot_source_ineligible():
         "summary_sources": [("424242", "letter")]})
     database.update_persona(dev, "US01", {
         "summary": "后来的摘要", "summary_source": "llm",
-        "summary_sources": []})
+        "summary_sources": [("222", "letter")]})
     out = evolution.rollback_persona_summary(dev, "US01", 1)
     assert out["ok"] is False
     assert out["reason"] == "source_not_eligible"
@@ -268,3 +271,64 @@ def test_persona_dict_exposes_batch5_state():
     assert "relationship_depth" in persona
     assert "interaction_familiarity" in persona
     assert "summary_version" in persona
+
+def test_rollback_switches_lineage_to_target_sources():
+    """小伟 Batch5 P1-1: after rollback the summary's lineage must
+    be the TARGET version's sources, so invalidating one blanks
+    the resurrected text through the eligibility gate."""
+    dev = "b5-summary-lineage"
+    for lid in ("111", "222"):
+        eligibility.set_eligibility(
+            lid, "letter", eligibility.ELIGIBLE, reason_code="test")
+    database.update_persona(dev, "US01", {
+        "summary": "旧摘要，由111提炼", "summary_source": "llm",
+        "summary_sources": [("111", "letter")]})
+    database.update_persona(dev, "US01", {
+        "summary": "新摘要，由222提炼", "summary_source": "llm",
+        "summary_sources": [("222", "letter")]})
+    sid = eligibility.persona_summary_id(dev, "US01")
+    # Simulate the published state: current lineage = [222].
+    eligibility.clear_lineage_edges(sid, eligibility.TYPE_PERSONA_SUMMARY)
+    eligibility.add_lineage_edge(
+        sid, eligibility.TYPE_PERSONA_SUMMARY, "222", "letter")
+    out = evolution.rollback_persona_summary(dev, "US01", 1)
+    assert out["ok"], out
+    assert database.get_persona(dev, "US01")["summary"] == "旧摘要，由111提炼"
+    assert eligibility.lineage_sources(
+        sid, eligibility.TYPE_PERSONA_SUMMARY) == [("111", "letter")]
+    assert eligibility.is_eligible(
+        sid, eligibility.TYPE_PERSONA_SUMMARY)
+    # Deleting/invalidating the target source now blanks it.
+    eligibility.set_eligibility(
+        "111", "letter", eligibility.INELIGIBLE, reason_code="test")
+    assert not eligibility.is_eligible(
+        sid, eligibility.TYPE_PERSONA_SUMMARY)
+
+
+def test_empty_or_missing_sources_are_unknown_provenance():
+    """小伟 Batch5 P1-2: [] and omitted summary_sources both mean
+    provenance not recorded — rollback refused, and a direct write
+    never snapshots the previous version's lineage."""
+    dev = "b5-summary-empty"
+    eligibility.set_eligibility(
+        "111", "letter", eligibility.ELIGIBLE, reason_code="test")
+    database.update_persona(dev, "US01", {
+        "summary": "空出处摘要", "summary_source": "llm",
+        "summary_sources": []})
+    assert database.list_persona_summary_versions(
+        dev, "US01")[0]["sources"] is None
+    out = evolution.rollback_persona_summary(dev, "US01", 1)
+    assert out == {"ok": False, "reason": "provenance_not_recorded"}
+    # Omitted sources: even with live lineage edges present, the
+    # archived snapshot must be None, not the old edges.
+    sid = eligibility.persona_summary_id(dev, "US01")
+    eligibility.add_lineage_edge(
+        sid, eligibility.TYPE_PERSONA_SUMMARY, "111", "letter")
+    database.update_persona(dev, "US01", {
+        "summary": "没写出处的直写摘要", "summary_source": "llm"})
+    versions = database.list_persona_summary_versions(dev, "US01")
+    assert versions[-1]["sources"] is None
+    out = evolution.rollback_persona_summary(
+        dev, "US01", versions[-1]["version_no"])
+    assert out == {"ok": False, "reason": "provenance_not_recorded"}
+

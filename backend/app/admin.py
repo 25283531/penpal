@@ -561,6 +561,20 @@ def _validate_settings(values: dict) -> dict[str, str]:
     # still points at, or pointing a role at a missing/wrong-kind
     # entry, is rejected at save time instead of failing closed
     # at runtime.
+    # Cadence thresholds must stay ordered (quiet < dormant)
+    # against the effective pair after this save.
+    if ("memory.cadence_quiet_days" in cleaned
+            or "memory.cadence_dormant_days" in cleaned):
+        quiet = int(cleaned.get(
+            "memory.cadence_quiet_days",
+            database.get_setting("memory.cadence_quiet_days", "30")))
+        dormant = int(cleaned.get(
+            "memory.cadence_dormant_days",
+            database.get_setting("memory.cadence_dormant_days", "90")))
+        if quiet >= dormant:
+            raise ApiError(
+                400, "invalid_cadence_days",
+                "cadence quiet days must be less than dormant days")
     role_keys = ("generation.entry", "review.entry",
                  "embedding.entry", "rerank.entry",
                  "crisis_judge1.entry", "crisis_judge2.entry")
