@@ -243,7 +243,8 @@ def test_english_letter_gets_english_reply_e2e():
     assert "half-written novel" in system  # life_history_en
     assert "Detail-remembering type" in system
     assert "in English" in user_msg
-    assert captured["max_tokens"] == 1800
+    # Batch 5: US01 is medium reply_length -> 1100 en token cap.
+    assert captured["max_tokens"] == 1100
 
     thread = database.list_thread(device_id, "US01")
     replies = [lt for lt in thread if lt["direction"] == "ai"]

@@ -38,6 +38,7 @@ Tables:
   admin console config and fetch-on-open content.
 - violation_stats: TYPE + COUNT per day only. Never text, never device.
 """
+import difflib
 import hashlib
 import json
 import re
@@ -128,6 +129,8 @@ def _letters_table_sql(name: str = "letters") -> str:
     sender_country TEXT,
     recipient_place TEXT,
     recipient_country TEXT,
+    cadence_state_snapshot TEXT,
+    cadence_gap_days_snapshot INTEGER,
     created_at TEXT NOT NULL,
     replied_at TEXT,
     UNIQUE (id, device_id, character_id)
@@ -420,11 +423,39 @@ CREATE TABLE IF NOT EXISTS persona (
     -- 'llm' | 'rule' | '': a rule-based fallback summary must never
     -- overwrite an LLM-written one (persona drift guard).
     summary_source TEXT NOT NULL DEFAULT '',
-    traits TEXT NOT NULL DEFAULT '{"warmth": 0.5, "pride": 0.5}',
+    traits TEXT NOT NULL DEFAULT '{"warmth": 0.5}',
     interaction_count INTEGER NOT NULL DEFAULT 0,
+    -- Batch 5 (定稿 §6/§7): depth is a high-water mark (never
+    -- declines with time), familiarity decays after long silence
+    -- to a stage floor, cadence is the contact rhythm dimension
+    -- (active/quiet/dormant) — separate from the stage, which
+    -- never downgrades on silence.
+    relationship_depth INTEGER NOT NULL DEFAULT 0,
+    interaction_familiarity REAL NOT NULL DEFAULT 0.2,
+    cadence_state TEXT NOT NULL DEFAULT 'active',
+    cadence_gap_days INTEGER,
+    last_interaction_at TEXT,
+    summary_version INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (device_id, character_id)
+);
+-- Batch 5 (定稿 §6): every persona_summary change archives a
+-- version (encrypted body + encrypted unified diff + the lineage
+-- source snapshot it derived from) so a summary can be rolled
+-- back — rollback re-checks that snapshot's eligibility first,
+-- so a deleted/invalidated source cannot be resurrected.
+CREATE TABLE IF NOT EXISTS persona_summary_versions (
+    device_id TEXT NOT NULL,
+    character_id TEXT NOT NULL,
+    version_no INTEGER NOT NULL,
+    summary TEXT NOT NULL,
+    summary_source TEXT NOT NULL DEFAULT '',
+    diff TEXT NOT NULL DEFAULT '',
+    sources_json TEXT NOT NULL DEFAULT '[]',
+    change_reason TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (device_id, character_id, version_no)
 );
 CREATE TABLE IF NOT EXISTS memory_settings (
     device_id TEXT NOT NULL,
@@ -750,6 +781,10 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "memory.evolution_enabled": "1",
     "memory.reflection_enabled": "1",
     "memory.consolidation_interval_days": "1",
+    # Batch 5 cadence thresholds (定稿 §7, days of silence):
+    # <=quiet active, quiet..dormant quiet, >dormant dormant.
+    "memory.cadence_quiet_days": "30",
+    "memory.cadence_dormant_days": "90",
     # Batch 3 semantic review (app/semantic_review.py): independent
     # provider/model config. Empty provider = auto (prefer a
     # configured provider different from generation; same-provider
@@ -830,6 +865,8 @@ def init_db() -> None:
     from . import eligibility as _eligibility
     _eligibility.ensure_tables()
     _migrate_columns()
+    _migrate_persona_summary_versions()
+    _migrate_persona_last_interaction()
     _migrate_character_age_nullable()
     _migrate_token_versions()
     # Encryption before the revision migration so first revisions
@@ -878,6 +915,8 @@ def _migrate_columns() -> None:
             ("sender_country", "TEXT"),
             ("recipient_place", "TEXT"),
             ("recipient_country", "TEXT"),
+            ("cadence_state_snapshot", "TEXT"),
+            ("cadence_gap_days_snapshot", "INTEGER"),
         ],
         "characters": [
             ("interaction_personality", "TEXT"),
@@ -895,6 +934,12 @@ def _migrate_columns() -> None:
         ],
         "persona": [
             ("summary_source", "TEXT NOT NULL DEFAULT ''"),
+            ("relationship_depth", "INTEGER NOT NULL DEFAULT 0"),
+            ("interaction_familiarity", "REAL NOT NULL DEFAULT 0.2"),
+            ("cadence_state", "TEXT NOT NULL DEFAULT 'active'"),
+            ("cadence_gap_days", "INTEGER"),
+            ("last_interaction_at", "TEXT"),
+            ("summary_version", "INTEGER NOT NULL DEFAULT 0"),
         ],
         "users": [
             ("display_name", "TEXT"),
@@ -929,6 +974,52 @@ def _migrate_columns() -> None:
             for name, coltype in cols:
                 if name not in existing:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {coltype}")
+
+
+def _migrate_persona_summary_versions() -> None:
+    """Batch 5 backfill: a pre-existing persona summary becomes
+    version 1 (sources_json NULL = provenance not recorded, so
+    rollback to it is refused fail-closed). Idempotent."""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT device_id, character_id, summary, summary_source"
+            " FROM persona WHERE summary_version = 0 AND summary != ''"
+        ).fetchall()
+        for r in rows:
+            conn.execute(
+                "INSERT OR IGNORE INTO persona_summary_versions"
+                " (device_id, character_id, version_no, summary,"
+                "  summary_source, diff, sources_json, change_reason,"
+                "  created_at) VALUES (?, ?, 1, ?, ?, '', 'null',"
+                "  'legacy_backfill', ?)",
+                (r["device_id"], r["character_id"],
+                 r["summary"] if is_encrypted(r["summary"])
+                 else encrypt_text(r["summary"]),
+                 r["summary_source"] or "", _now_iso()))
+            conn.execute(
+                "UPDATE persona SET summary_version = 1"
+                " WHERE device_id = ? AND character_id = ?"
+                " AND summary_version = 0",
+                (r["device_id"], r["character_id"]))
+
+def _migrate_persona_last_interaction() -> None:
+    """Batch 5 backfill (review P1): pre-existing personas have
+    last_interaction_at NULL, so their first post-upgrade letter
+    would read gap=None -> active and skip quiet/dormant entirely.
+    Seed it from the latest user letter per (device, character).
+    Idempotent: only NULL rows with letters are touched."""
+    with connect() as conn:
+        conn.execute(
+            "UPDATE persona SET last_interaction_at = ("
+            " SELECT MAX(l.created_at) FROM letters l"
+            " WHERE l.device_id = persona.device_id"
+            " AND l.character_id = persona.character_id"
+            " AND l.direction = 'user')"
+            " WHERE last_interaction_at IS NULL"
+            " AND EXISTS (SELECT 1 FROM letters l"
+            "  WHERE l.device_id = persona.device_id"
+            "  AND l.character_id = persona.character_id"
+            "  AND l.direction = 'user')")
 
 
 def _migrate_character_age_nullable() -> None:
@@ -1142,6 +1233,19 @@ def _migrate_encryption() -> None:
                     "UPDATE persona SET summary = ? WHERE device_id = ? AND character_id = ?",
                     (encrypt_text(r["summary"]), r["device_id"], r["character_id"]),
                 )
+        # Batch 5 summary archive bodies/diffs are encrypted too.
+        for r in conn.execute(
+            "SELECT device_id, character_id, version_no, summary, diff"
+            " FROM persona_summary_versions"
+        ).fetchall():
+            for col in ("summary", "diff"):
+                if r[col] and not is_encrypted(r[col]):
+                    conn.execute(
+                        f"UPDATE persona_summary_versions SET {col} = ?"
+                        " WHERE device_id = ? AND character_id = ?"
+                        " AND version_no = ?",
+                        (encrypt_text(r[col]), r["device_id"],
+                         r["character_id"], r["version_no"]))
 
 
 # ---- Batch 2: immutable memory revisions (定稿 §2.1/§3.4) ----
@@ -2805,7 +2909,8 @@ LETTER_COLUMNS = (
     "id, device_id, character_id, direction, text, status, reply_due_at,"
     " is_first, ai_generated, read_at, user_read_at, character_read_at,"
     " enclosed_photo, sender_place, sender_country, recipient_place,"
-    " recipient_country, created_at, replied_at"
+    " recipient_country, cadence_state_snapshot,"
+    " cadence_gap_days_snapshot, created_at, replied_at"
 )
 
 
@@ -2866,6 +2971,19 @@ def create_user_letter(
         )
         letter_id = cur.lastrowid
     return get_letter(device_id, letter_id)
+
+
+def set_letter_cadence_snapshot(letter_id: int, cadence_state: str,
+                                gap_days) -> None:
+    """Per-letter cadence snapshot (review P1): the reply is
+    generated hours/days later, by when persona cadence may have
+    moved on (next letter, warm-up consumed). The tone for THIS
+    letter's reply must come from the state at its arrival."""
+    with connect() as conn:
+        conn.execute(
+            "UPDATE letters SET cadence_state_snapshot = ?,"
+            " cadence_gap_days_snapshot = ? WHERE id = ?",
+            (cadence_state, gap_days, letter_id))
 
 
 def _catalog_for(conn, character_id: str) -> list[dict]:
@@ -5154,7 +5272,18 @@ def delete_letter_for_device(device_id: str, letter_id: int) -> bool:
 
 # ---- persona (per device x character) ----
 
-DEFAULT_TRAITS: dict[str, float] = {"warmth": 0.5, "pride": 0.5}
+# Batch 5 (定稿 §6): `pride` was a dead float field and is deleted;
+# personality is the five discrete tags in app/personality.py.
+# `warmth` remains only as a coarse familiarity-adjacent tone
+# scalar for backward compatibility — emotion and cadence drive
+# the actual per-letter tone in context.py.
+DEFAULT_TRAITS: dict[str, float] = {"warmth": 0.5}
+
+_PERSONA_COLUMNS = (
+    "device_id, character_id, relationship_stage, summary, summary_source,"
+    " traits, interaction_count, relationship_depth,"
+    " interaction_familiarity, cadence_state, cadence_gap_days,"
+    " last_interaction_at, summary_version, created_at, updated_at")
 
 
 def _decode_persona(row: dict) -> dict:
@@ -5167,62 +5296,185 @@ def _decode_persona(row: dict) -> dict:
         traits = {}
     merged = dict(DEFAULT_TRAITS)
     for k, v in traits.items():
+        if k not in DEFAULT_TRAITS:
+            continue  # pride and any other dead float fields drop here
         try:
             merged[k] = max(0.0, min(1.0, float(v)))
         except (TypeError, ValueError):
             continue
     row["traits"] = merged
+    row.setdefault("relationship_depth", 0)
+    row.setdefault("interaction_familiarity", 0.2)
+    row.setdefault("cadence_state", "active")
+    row.setdefault("cadence_gap_days", None)
+    row.setdefault("last_interaction_at", None)
+    row.setdefault("summary_version", 0)
     return row
 
 
-def get_persona(device_id: str, character_id: str) -> dict:
+def _ensure_persona_conn(conn, device_id: str, character_id: str) -> None:
     now = _now_iso()
+    conn.execute(
+        "INSERT OR IGNORE INTO persona (device_id, character_id,"
+        " relationship_stage, summary, traits, interaction_count,"
+        " created_at, updated_at) VALUES (?, ?, '初识', '', ?, 0, ?, ?)",
+        (device_id, character_id,
+         json.dumps(DEFAULT_TRAITS, ensure_ascii=False), now, now))
+
+
+def get_persona(device_id: str, character_id: str) -> dict:
     with connect() as conn:
+        _ensure_persona_conn(conn, device_id, character_id)
         row = conn.execute(
-            "SELECT device_id, character_id, relationship_stage, summary, summary_source, traits,"
-            " interaction_count, created_at, updated_at FROM persona"
+            f"SELECT {_PERSONA_COLUMNS} FROM persona"
             " WHERE device_id = ? AND character_id = ?",
             (device_id, character_id),
         ).fetchone()
-        if row is None:
-            conn.execute(
-                "INSERT INTO persona (device_id, character_id, relationship_stage, summary,"
-                " traits, interaction_count, created_at, updated_at)"
-                " VALUES (?, ?, '初识', '', ?, 0, ?, ?)",
-                (device_id, character_id, json.dumps(DEFAULT_TRAITS, ensure_ascii=False), now, now),
-            )
-            row = conn.execute(
-                "SELECT device_id, character_id, relationship_stage, summary, summary_source, traits,"
-                " interaction_count, created_at, updated_at FROM persona"
-                " WHERE device_id = ? AND character_id = ?",
-                (device_id, character_id),
-            ).fetchone()
     return _decode_persona(dict(row))
+
+
+def write_persona_summary_conn(conn, device_id: str, character_id: str,
+                               summary: str, summary_source: str,
+                               sources=None,
+                               change_reason: str = "") -> int:
+    """Write a persona summary + archive its version, atomically in
+    the caller's transaction (定稿 §6: summary 版本与 diff 留档,
+    可回滚). Returns the version number. An unchanged summary
+    mints no version. ``sources`` is the lineage source snapshot
+    [(source_id, source_type), ...] this text derived from, or
+    None when provenance was not recorded (legacy backfill) —
+    rollback refuses None snapshots fail-closed. An empty list is
+    NOT provenance (小伟 Batch5 P1-2): it normalises to None."""
+    _ensure_persona_conn(conn, device_id, character_id)
+    row = conn.execute(
+        "SELECT summary, summary_source, summary_version FROM persona"
+        " WHERE device_id = ? AND character_id = ?",
+        (device_id, character_id)).fetchone()
+    old_text = decrypt_or_keep(row["summary"] or "")
+    old_version = int(row["summary_version"] or 0)
+    summary = summary or ""
+    if summary == old_text and summary_source == (row["summary_source"] or ""):
+        return old_version
+    if not summary and not old_text:
+        conn.execute(
+            "UPDATE persona SET summary_source = ?, updated_at = ?"
+            " WHERE device_id = ? AND character_id = ?",
+            (summary_source, _now_iso(), device_id, character_id))
+        return old_version
+    max_row = conn.execute(
+        "SELECT COALESCE(MAX(version_no), 0) FROM persona_summary_versions"
+        " WHERE device_id = ? AND character_id = ?",
+        (device_id, character_id)).fetchone()
+    version = max(old_version, int(max_row[0] or 0)) + 1
+    diff = "\n".join(difflib.unified_diff(
+        old_text.splitlines(), summary.splitlines(),
+        fromfile=f"summary v{old_version}", tofile=f"summary v{version}",
+        lineterm=""))
+    conn.execute(
+        "INSERT INTO persona_summary_versions (device_id, character_id,"
+        " version_no, summary, summary_source, diff, sources_json,"
+        " change_reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (device_id, character_id, version, encrypt_text(summary),
+         summary_source, encrypt_text(diff),
+         json.dumps([[str(a), str(b)] for a, b in sources])
+         if sources else "null",
+         change_reason, _now_iso()))
+    conn.execute(
+        "UPDATE persona SET summary = ?, summary_source = ?,"
+        " summary_version = ?, updated_at = ?"
+        " WHERE device_id = ? AND character_id = ?",
+        (encrypt_text(summary), summary_source, version, _now_iso(),
+         device_id, character_id))
+    return version
+
+
+def list_persona_summary_versions(device_id: str,
+                                  character_id: str) -> list[dict]:
+    """Archived summary versions, oldest first, bodies decrypted.
+    Operator/rollback use only — never injected into context."""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT version_no, summary, summary_source, diff,"
+            " sources_json, change_reason, created_at"
+            " FROM persona_summary_versions"
+            " WHERE device_id = ? AND character_id = ?"
+            " ORDER BY version_no",
+            (device_id, character_id)).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["summary"] = decrypt_or_keep(d["summary"] or "")
+        d["diff"] = decrypt_or_keep(d["diff"] or "")
+        try:
+            d["sources"] = json.loads(d.pop("sources_json") or "null")
+        except ValueError:
+            d["sources"] = None
+        out.append(d)
+    return out
 
 
 def update_persona(device_id: str, character_id: str, fields: dict) -> dict:
     get_persona(device_id, character_id)
-    allowed = {"relationship_stage", "summary", "summary_source", "traits", "interaction_count"}
+    allowed = {"relationship_stage", "summary_source", "traits",
+               "interaction_count", "relationship_depth",
+               "interaction_familiarity", "cadence_state",
+               "cadence_gap_days", "last_interaction_at"}
     sets = {k: v for k, v in fields.items() if k in allowed}
-    if not sets:
-        return get_persona(device_id, character_id)
-    if "summary" in sets:
-        sets["summary"] = encrypt_text(sets["summary"] or "")
     if "traits" in sets:
-        traits = dict(DEFAULT_TRAITS)
-        traits.update(sets["traits"] or {})
+        traits = {k: v for k, v in (sets["traits"] or {}).items()
+                  if k in DEFAULT_TRAITS}
+        merged = dict(DEFAULT_TRAITS)
+        merged.update(traits)
         sets["traits"] = json.dumps(
-            {k: max(0.0, min(1.0, float(v))) for k, v in traits.items()},
+            {k: max(0.0, min(1.0, float(v))) for k, v in merged.items()},
             ensure_ascii=False,
         )
-    sets["updated_at"] = _now_iso()
-    sql = (
-        "UPDATE persona SET " + ", ".join(f"{k} = ?" for k in sets)
-        + " WHERE device_id = ? AND character_id = ?"
-    )
+    if "interaction_familiarity" in sets:
+        sets["interaction_familiarity"] = max(
+            0.0, min(1.0, float(sets["interaction_familiarity"])))
+    if "cadence_state" in sets and sets["cadence_state"] not in (
+            "active", "quiet", "dormant"):
+        raise ValueError(f"invalid cadence_state: {sets['cadence_state']!r}")
+    summary = fields.get("summary")
+    if summary is None and not sets:
+        return get_persona(device_id, character_id)
+    # Summary provenance: only an explicit summary_sources counts.
+    # No auto-snapshot of current lineage (小伟 Batch5 P1-2): a
+    # direct write that does not state its sources has UNKNOWN
+    # provenance (None), never [] and never the previous version's
+    # edges — either would let rollback resurrect content whose
+    # real sources were never recorded.
+    sources = fields.get("summary_sources") or None
     with connect() as conn:
-        conn.execute(sql, (*sets.values(), device_id, character_id))
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if summary is not None:
+                write_persona_summary_conn(
+                    conn, device_id, character_id, summary,
+                    fields.get("summary_source")
+                    or get_persona_source_conn(conn, device_id, character_id),
+                    sources=sources,
+                    change_reason=str(fields.get("summary_change_reason") or ""))
+                sets.pop("summary_source", None)
+            if sets:
+                sets["updated_at"] = _now_iso()
+                sql = ("UPDATE persona SET "
+                       + ", ".join(f"{k} = ?" for k in sets)
+                       + " WHERE device_id = ? AND character_id = ?")
+                conn.execute(sql, (*sets.values(), device_id, character_id))
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
     return get_persona(device_id, character_id)
+
+
+def get_persona_source_conn(conn, device_id: str, character_id: str) -> str:
+    row = conn.execute(
+        "SELECT summary_source FROM persona"
+        " WHERE device_id = ? AND character_id = ?",
+        (device_id, character_id)).fetchone()
+    return (row["summary_source"] or "") if row else ""
 
 
 # ---- consolidation runs ----
@@ -6214,10 +6466,20 @@ def merge_device_data(source_device_id: str, target_device_id: str,
                     "UPDATE persona SET device_id = ? WHERE device_id = ? AND character_id = ?",
                     (target_device_id, source_device_id, p["character_id"]),
                 )
+                conn.execute(
+                    "UPDATE persona_summary_versions SET device_id = ?"
+                    " WHERE device_id = ? AND character_id = ?",
+                    (target_device_id, source_device_id, p["character_id"]),
+                )
             elif (
                 tgt["interaction_count"] == 0
                 and decrypt_or_keep(tgt["summary"] or "") == ""
             ):
+                conn.execute(
+                    "DELETE FROM persona_summary_versions"
+                    " WHERE device_id = ? AND character_id = ?",
+                    (target_device_id, p["character_id"]),
+                )
                 conn.execute(
                     "DELETE FROM persona WHERE device_id = ? AND character_id = ?",
                     (target_device_id, p["character_id"]),
@@ -6226,7 +6488,17 @@ def merge_device_data(source_device_id: str, target_device_id: str,
                     "UPDATE persona SET device_id = ? WHERE device_id = ? AND character_id = ?",
                     (target_device_id, source_device_id, p["character_id"]),
                 )
+                conn.execute(
+                    "UPDATE persona_summary_versions SET device_id = ?"
+                    " WHERE device_id = ? AND character_id = ?",
+                    (target_device_id, source_device_id, p["character_id"]),
+                )
             else:
+                conn.execute(
+                    "DELETE FROM persona_summary_versions"
+                    " WHERE device_id = ? AND character_id = ?",
+                    (source_device_id, p["character_id"]),
+                )
                 conn.execute(
                     "DELETE FROM persona WHERE device_id = ? AND character_id = ?",
                     (source_device_id, p["character_id"]),

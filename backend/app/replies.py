@@ -304,7 +304,8 @@ def process_due_replies(device_id: str, day: str | None = None,
         try:
             context, injected = build_reply_context_with_memories(
                 device_id, letter["character_id"],
-                query_text=letter["text"], language=language)
+                query_text=letter["text"], language=language,
+                cadence_state=letter.get("cadence_state_snapshot"))
             # The shared budget is reserved per actual provider
             # request inside generate_reply_text (PR23 P1); this
             # layer only passes it through and queues the letter

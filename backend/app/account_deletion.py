@@ -78,6 +78,7 @@ _DEVICE_TABLES = (
     "memories",
     "letters",
     "enclosed_photos",
+    "persona_summary_versions",
     "persona",
     "memory_settings",
     "consolidation_runs",

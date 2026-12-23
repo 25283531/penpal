@@ -1438,7 +1438,15 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
                               f"{device['plan']}_communication")
     database.award_point(device_id, "write", ref_id=str(letter["id"]))
     database.mark_referral_successful(device_id)
-    evolution.after_interaction(device_id, character_id, event="letter")
+    if not is_crisis:
+        # Crisis letters never advance evolution (review P1): no
+        # interaction count / cadence warm-up consumption / trait
+        # nudge / consolidation from crisis content.
+        persona_after = evolution.after_interaction(
+            device_id, character_id, event="letter")
+        database.set_letter_cadence_snapshot(
+            letter["id"], persona_after.get("cadence_state") or "active",
+            persona_after.get("cadence_gap_days"))
     if is_crisis:
         # Synchronous template reply: the user sees hotlines in the
         # thread immediately, not up to an hour later when the

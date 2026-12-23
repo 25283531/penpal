@@ -28,7 +28,7 @@ import math
 import re
 from datetime import date
 
-from . import database, eligibility, embeddings
+from . import database, eligibility, embeddings, personality
 from .lang import EN, detect_language
 
 MEMORY_INJECT_LIMIT = 12
@@ -293,16 +293,80 @@ _STAGE_BEHAVIOR = {
 }
 
 
-def _warmth_behavior(warmth: float, english: bool) -> str:
-    if warmth < 0.4:
-        return ("Keep a restrained tone; care shows in specifics, not warmth words."
-                if english else "语气克制，关心落在具体细节上，不堆温暖词。")
-    if warmth > 0.7:
-        return ("You know them well: proactively ask after details they "
-                "mentioned before."
-                if english else "已经很了解对方：主动关心对方提过的细节。")
+def _familiarity_behavior(familiarity: float, english: bool) -> str:
+    """Recent-familiarity tone (定稿 §6): after a long silence the
+    stage is unchanged but closeness is re-warmed gradually."""
+    if familiarity < 0.4:
+        return ("Recent familiarity is still low: keep a measured "
+                "closeness, care shows in specifics, do not presume "
+                "intimacy." if english else
+                "近期熟悉度还不高：亲疏有分寸，关心落在具体细节上，不假装已经很亲近。")
+    if familiarity > 0.7:
+        return ("You know them well lately: proactively ask after "
+                "details they mentioned before." if english else
+                "近来已经很了解对方：主动关心对方提过的细节。")
     return ("Warm but measured; follow their lead on closeness."
             if english else "温暖有分寸，亲疏跟着对方的节奏走。")
+
+
+# Batch 5 (定稿 §6/§7): emotion tags drive this letter's tone
+# directly (no more warmth +0.05 bookkeeping). Coarse bilingual
+# markers on the incoming letter only; crisis content never
+# reaches this context (eligibility gate above).
+_EMOTION_MARKERS = {
+    "grief": ("去世", "过世", "葬礼", "丧事", "passed away",
+              "funeral", "grieving", "grief"),
+    "low": ("低落", "难过", "想哭", "哭了", "沮丧", "没劲",
+            "feeling low", "so sad", "depressed", "crying",
+            "feel down"),
+    "anxious": ("焦虑", "担心", "睡不着", "紧张不安", "anxious",
+                "worried", "can't sleep", "cannot sleep"),
+    "happy": ("开心", "高兴", "好消息", "成功了", "自豪",
+              "so happy", "great news", "excited", "proud of"),
+}
+_EMOTION_BEHAVIOR = {
+    "grief": ("他们在经历丧失：先陪伴、承认这份失去，不急着安慰出结论，不用玩笑，不讲大道理。",
+              "They are grieving: accompany first, acknowledge the loss, "
+              "do not rush to a comforting conclusion, no jokes, no lectures."),
+    "low": ("他们情绪低落：语气放慢放轻，先接住感受；建议只给最小的一步，或者先不给。",
+            "They are low: slow down, soften, catch the feeling first; "
+            "any suggestion is the smallest step, or none yet."),
+    "anxious": ("他们焦虑：帮对方把担心说具体、分清能控制与不能控制的，不打包票说没事。",
+                "They are anxious: help name the worry concretely and "
+                "separate what they can control from what they cannot; "
+                "never promise it will be fine."),
+    "happy": ("他们开心：真心替对方高兴，追问细节、一起庆祝，不泼冷水也不抢话头。",
+              "They are happy: be glad with them, ask for details, "
+              "celebrate together; no cold water, no stealing the moment."),
+}
+_DISCOMFORT_MARKERS = ("别问了", "不想聊这个", "太私人", "别追问",
+                       "让我不舒服", "stop asking", "too personal",
+                       "don't want to talk about",
+                       "do not want to talk about")
+_CONFLICT_MARKERS = ("你根本不懂", "别敷衍", "你不在乎", "你不理解我",
+                     "you don't understand", "you do not understand",
+                     "you don't care", "stop patronizing")
+
+
+def _detect_emotion(text: str) -> str | None:
+    lowered = (text or "").lower()
+    for emotion, markers in _EMOTION_MARKERS.items():
+        if any(m in lowered for m in markers):
+            return emotion
+    return None
+
+
+_CADENCE_BEHAVIOR = {
+    "quiet": ("隔了一段时间没写信：自然带一句久别重逢的温和寒暄，不指责、不催促、不假设对方这段时间的近况。",
+              "Some time has passed since the last letter: one warm "
+              "long-time-no-see greeting, no blame, no urging, and do "
+              "not assume anything about their recent life."),
+    "dormant": ("很久没写信了：先暖场、问问近况，再慢慢续上深聊；不指责、不催促、不假设对方这段时间发生了什么，关系阶段没有退步。",
+                "It has been a long silence: warm up first, ask how "
+                "they have been, then ease back into depth; no blame, "
+                "no urging, no assumptions about the gap — the "
+                "relationship itself has not gone backwards."),
+}
 
 
 def build_reply_context(device_id: str, character_id: str,
@@ -316,7 +380,8 @@ def build_reply_context(device_id: str, character_id: str,
 def build_reply_context_with_memories(
         device_id: str, character_id: str,
         query_text: str | None = None,
-        language: str | None = None) -> tuple[str, list[dict]]:
+        language: str | None = None,
+        cadence_state: str | None = None) -> tuple[str, list[dict]]:
     """Context text + the memories injected into it (for citation
     registration after the reply is generated)."""
     char = database.get_character(character_id)
@@ -362,9 +427,33 @@ def build_reply_context_with_memories(
                    "slowly getting to know you."
                    if english else
                    f"我是{char['name']}，我们才刚刚认识，我正在慢慢了解你。")
-    traits = persona["traits"]
-    warmth = traits.get("warmth", 0.5)
+    familiarity = float(persona.get("interaction_familiarity") or 0.2)
     stage = persona["relationship_stage"]
+    # Per-letter snapshot wins over current persona state (the
+    # reply may be generated days after arrival); legacy letters
+    # without a snapshot fall back to persona state.
+    cadence = cadence_state or persona.get("cadence_state") or "active"
+    emotion = _detect_emotion(query_text)
+    lowered_query = (query_text or "").lower()
+    discomfort = any(m in lowered_query for m in _DISCOMFORT_MARKERS)
+    conflict = any(m in lowered_query for m in _CONFLICT_MARKERS)
+    # Per-letter behaviour block (定稿 §6): five calibrated tags as
+    # concrete sentences + cadence/emotion overrides for this letter.
+    behavior = personality.behavior_lines(
+        character_id, english,
+        suppress_humor=emotion in ("grief", "low"),
+        lower_initiative=discomfort)
+    if cadence in _CADENCE_BEHAVIOR:
+        behavior.append(_CADENCE_BEHAVIOR[cadence][1 if english else 0])
+    if emotion:
+        behavior.append(_EMOTION_BEHAVIOR[emotion][1 if english else 0])
+    if conflict:
+        behavior.append(
+            "There is friction between you: repair first — acknowledge "
+            "their feeling, own your part plainly, do not argue or "
+            "get defensive." if english else
+            "你们之间有摩擦：先修复——承认对方的感受、坦白自己的部分，不争辩、不防御。")
+    behavior_text = " ".join(behavior)
     stage_note = _STAGE_BEHAVIOR.get(stage, ("", ""))[1 if english else 0]
     # Ari (is_ai_persona) has no human "where I am now" state: label
     # the persona summary with the fixed-identity wording llm.py
@@ -381,7 +470,8 @@ def build_reply_context_with_memories(
             f"{heading} {summary}\n"
             f"Our relationship: {stage} ({persona['interaction_count']} "
             f"letters exchanged). {stage_note} "
-            f"{_warmth_behavior(warmth, True)} "
+            f"{_familiarity_behavior(familiarity, True)} "
+            f"{behavior_text} "
             f"{closing}")
     else:
         heading = "【身份定稿】" if is_ai_persona else "【我现在的状态】"
@@ -392,7 +482,8 @@ def build_reply_context_with_memories(
             f"{heading}{summary}\n"
             f"我们现在的关系：{stage}（已经通过"
             f" {persona['interaction_count']} 封信交流）。{stage_note}"
-            f"{_warmth_behavior(warmth, False)}"
+            f"{_familiarity_behavior(familiarity, False)}"
+            f"{behavior_text}"
             f"{closing}")
 
     # Recent letters, excerpts only: the last 6 ELIGIBLE letters
@@ -509,8 +600,15 @@ def build_reply_context_dict(device_id: str, character_id: str,
         "persona": {
             "stage": persona["relationship_stage"],
             "summary": summary,
+            "summary_version": persona.get("summary_version", 0),
             "traits": persona["traits"],
             "interaction_count": persona["interaction_count"],
+            "relationship_depth": persona.get("relationship_depth", 0),
+            "interaction_familiarity":
+                persona.get("interaction_familiarity", 0.2),
+            "cadence_state": persona.get("cadence_state", "active"),
+            "cadence_gap_days": persona.get("cadence_gap_days"),
+            "personality_tags": personality.tags_for(character_id),
         },
         "recent_letters": eligible_thread[-3:],
         "memories": memories,
