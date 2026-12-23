@@ -289,6 +289,18 @@
         </select>
         <br><button class="btn" data-save="llm">保存 LLM 配置</button>
 
+        <h3>多模型注册表（同供应商多模型 + 忙闲时）</h3>
+        <p class="muted">同一供应商可添加多个模型（文本 / 嵌入 / 重排序），分别指派给生成、语义审核、向量、重排序。每个模型可勾选忙时 / 闲时启用，闲时段按北京时间（默认 02:00–08:00）。只勾闲时的生成模型：忙时回信排队等闲时、按每轮上限分散处理，不会改走忙时贵模型；危机模板不受影响。角色留空=沿用上面的旧配置。生成与审核同供应商时审核记同源降级，建议异构。</p>
+        <div id="model-registry"></div>
+        <button class="btn" id="add-model-btn" type="button">+ 添加模型</button>
+        <label>生成模型</label><select id="set-generation.entry"></select>
+        <label>语义审核模型</label><select id="set-review.entry"></select>
+        <label>向量模型</label><select id="set-embedding.entry"></select>
+        <label>重排序模型（预留）</label><select id="set-rerank.entry"></select>
+        <label>闲时每轮最多生成调用（次，含回信纠正/修订/故障切换与记忆提炼，1–500）</label>
+        <input type="number" id="set-llm.idle_batch_limit" min="1" max="500">
+        <br><button class="btn" data-save="models">保存多模型配置</button>
+
         <h3>语义审核（每封回信必审）</h3>
         <p class="muted">生成回信落库前过异构轻量意图分类器（身份/关系 + 编造/专业边界两组）。审核供应商留空=自动：优先选与回信不同的已配置供应商；只有一家可用时同源审核并在聚合计数中记「语义审核同源降级」，建议再配置一家供应商实现真异构。指定供应商未配置时暂停发送（不静默回退）；分类器故障同样暂停、排队重试，未经审核的动态回信绝不发送。关闭审核将暂停全部动态回信（不放行未审核内容），每封会计入「语义审核已关闭」；危机静态模板不受影响。</p>
         <label class="check"><input type="checkbox" id="set-review.enabled">开启语义审核（默认开；关闭将暂停动态回信）</label>
@@ -552,6 +564,47 @@ async function loadStoreConfig() {
   } catch (e) { $("store-config").innerHTML = `<p class="muted">配置状态暂不可用</p>`; }
 }
 
+const MODEL_PROVIDERS = [["qwen","千问"],["hunyuan","腾讯混元"],["siliconflow","硅基流动"],["zhipu","智谱 GLM"],["deepinfra","DeepInfra"]];
+function modelRow(e) {
+  e = e || {id:"",provider:"deepinfra",model:"",kind:"chat",enabled:true,busy_enabled:true,idle_enabled:true,idle_start:"02:00",idle_end:"08:00"};
+  const opts = (list, val) => list.map(([v,n]) => `<option value="${v}"${v===val?" selected":""}>${n}</option>`).join("");
+  return `<div class="item model-row">
+    <label>条目 ID</label><input type="text" class="m-id" value="${esc(e.id)}" placeholder="如 di-gen">
+    <label>供应商</label><select class="m-provider">${opts(MODEL_PROVIDERS, e.provider)}</select>
+    <label>模型</label><input type="text" class="m-model" value="${esc(e.model)}">
+    <label>类型</label><select class="m-kind">${opts([["chat","文本"],["embedding","嵌入"],["rerank","重排序"]], e.kind)}</select>
+    <label class="check"><input type="checkbox" class="m-enabled"${e.enabled?" checked":""}>启用</label>
+    <label class="check"><input type="checkbox" class="m-busy"${e.busy_enabled?" checked":""}>忙时启用</label>
+    <label class="check"><input type="checkbox" class="m-idle"${e.idle_enabled?" checked":""}>闲时启用</label>
+    <label>闲时段（北京时间）</label>
+    <input type="time" class="m-idle-start" value="${esc(e.idle_start||"02:00")}"> 至
+    <input type="time" class="m-idle-end" value="${esc(e.idle_end||"08:00")}">
+    <button class="btn m-del" type="button">删除</button></div>`;
+}
+function collectModels() {
+  return [...document.querySelectorAll(".model-row")].map(r => ({
+    id: r.querySelector(".m-id").value.trim(),
+    provider: r.querySelector(".m-provider").value,
+    model: r.querySelector(".m-model").value.trim(),
+    kind: r.querySelector(".m-kind").value,
+    enabled: r.querySelector(".m-enabled").checked,
+    busy_enabled: r.querySelector(".m-busy").checked,
+    idle_enabled: r.querySelector(".m-idle").checked,
+    idle_start: r.querySelector(".m-idle-start").value || "02:00",
+    idle_end: r.querySelector(".m-idle-end").value || "08:00",
+  })).filter(e => e.model);
+}
+function refreshRoleSelects() {
+  const entries = collectModels();
+  [["set-generation.entry","chat","generation.entry"],["set-review.entry","chat","review.entry"],
+   ["set-embedding.entry","embedding","embedding.entry"],["set-rerank.entry","rerank","rerank.entry"]]
+  .forEach(([id, kind, key]) => {
+    const cur = settings[key] || "";
+    $(id).innerHTML = `<option value="">（沿用旧配置）</option>` +
+      entries.filter(e => e.kind === kind)
+        .map(e => `<option value="${esc(e.id)}"${e.id===cur?" selected":""}>${esc(e.id)} · ${esc(e.provider)} / ${esc(e.model)}</option>`).join("");
+  });
+}
 async function loadSettings() {
   settings = await api("/api/v1/admin/settings");
   const providers = [["qwen", "千问", "dashscope.api_key", "llm.qwen.model"], ["hunyuan", "腾讯混元", "hunyuan.api_key", "llm.hunyuan.model"], ["siliconflow", "硅基流动", "siliconflow.api_key", "llm.siliconflow.model"], ["zhipu", "智谱 GLM", "zhipu.api_key", "llm.zhipu.model"], ["deepinfra", "DeepInfra", "deepinfra.api_key", "llm.deepinfra.model"]];
@@ -566,6 +619,11 @@ async function loadSettings() {
     setVal(`set-${key}`, key); setVal(`set-${model}`, model); setVal(`set-llm.${id}.enabled`, `llm.${id}.enabled`, true);
   });
   setVal("set-llm.default_provider", "llm.default_provider");
+  let modelEntries = [];
+  try { modelEntries = JSON.parse(settings["llm.models_json"] || "[]"); } catch (e) { modelEntries = []; }
+  $("model-registry").innerHTML = modelEntries.map(modelRow).join("");
+  refreshRoleSelects();
+  setVal("set-llm.idle_batch_limit", "llm.idle_batch_limit");
   setVal("set-review.enabled", "review.enabled", true);
   setVal("set-review.provider", "review.provider");
   setVal("set-review.model", "review.model");
@@ -732,6 +790,16 @@ document.querySelectorAll("[data-save]").forEach(btn => btn.addEventListener("cl
       });
       keys.push(["set-llm.default_provider", "llm.default_provider"]);
       await saveSettings(keys);
+    } else if (tab === "models") {
+      settings = await api("/api/v1/admin/settings", { method: "POST", body: JSON.stringify({ settings: {
+        "llm.models_json": JSON.stringify(collectModels()),
+        "generation.entry": $("set-generation.entry").value,
+        "review.entry": $("set-review.entry").value,
+        "embedding.entry": $("set-embedding.entry").value,
+        "rerank.entry": $("set-rerank.entry").value,
+        "llm.idle_batch_limit": $("set-llm.idle_batch_limit").value,
+      }})});
+      toast("已保存");
     } else if (tab === "review") {
       await saveSettings([["set-review.enabled", "review.enabled", true], ["set-review.provider", "review.provider"], ["set-review.model", "review.model"], ["set-review.timeout_seconds", "review.timeout_seconds"]]);
     } else if (tab === "embedding") {
@@ -745,6 +813,17 @@ document.querySelectorAll("[data-save]").forEach(btn => btn.addEventListener("cl
   } catch (e) { toast("保存失败：" + e.message); }
 }));
 
+$("add-model-btn").addEventListener("click", () => {
+  $("model-registry").insertAdjacentHTML("beforeend", modelRow());
+});
+document.addEventListener("click", e => {
+  if (e.target.classList && e.target.classList.contains("m-del")) {
+    e.target.closest(".model-row").remove(); refreshRoleSelects();
+  }
+});
+document.addEventListener("change", e => {
+  if (e.target.closest && e.target.closest(".model-row")) refreshRoleSelects();
+});
 document.querySelectorAll("#tabs button").forEach(b => b.addEventListener("click", () => {
   document.querySelectorAll("#tabs button").forEach(x => x.classList.remove("active"));
   document.querySelectorAll("main section").forEach(x => x.classList.remove("active"));

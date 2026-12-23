@@ -29,6 +29,7 @@ own; the admin must present the key each time.
 """
 import hashlib
 import hmac
+import json
 import logging
 import os
 import secrets
@@ -434,7 +435,28 @@ def _validate_settings(values: dict) -> dict[str, str]:
                 continue
             cleaned[key] = val.strip()
             continue
-        if key == "embedding.provider":
+        if key == "llm.models_json":
+            from . import model_registry
+            try:
+                entries = model_registry.validate_entries(raw)
+            except model_registry.RegistryError as e:
+                raise ApiError(400, "invalid_models_json", str(e))
+            cleaned[key] = (json.dumps(entries, ensure_ascii=False)
+                            if entries else "")
+        elif key in ("generation.entry", "review.entry",
+                     "embedding.entry", "rerank.entry"):
+            cleaned[key] = str(raw).strip() if raw is not None else ""
+        elif key == "llm.idle_batch_limit":
+            try:
+                n = int(raw)
+            except (TypeError, ValueError):
+                raise ApiError(400, "invalid_idle_batch_limit",
+                               "idle batch limit must be an integer")
+            if not 1 <= n <= 500:
+                raise ApiError(400, "invalid_idle_batch_limit",
+                               "idle batch limit must be 1-500")
+            cleaned[key] = str(n)
+        elif key == "embedding.provider":
             val = str(raw).strip() if raw is not None else ""
             if val and val not in ("siliconflow", "deepinfra", "qwen"):
                 raise ApiError(
@@ -503,6 +525,50 @@ def _validate_settings(values: dict) -> dict[str, str]:
             cleaned[key] = "1" if raw in (True, 1, "1", "true", "on") else "0"
         else:
             cleaned[key] = str(raw).strip() if raw is not None else ""
+    # Cross-validate role -> entry references against the
+    # EFFECTIVE registry after this save (payload models_json if
+    # present, else stored; legacy synthesised entries when the
+    # registry is empty). Deleting/renaming an entry that a role
+    # still points at, or pointing a role at a missing/wrong-kind
+    # entry, is rejected at save time instead of failing closed
+    # at runtime.
+    role_keys = ("generation.entry", "review.entry",
+                 "embedding.entry", "rerank.entry")
+    if "llm.models_json" in cleaned or any(
+            k in cleaned for k in role_keys):
+        from . import model_registry
+        if "llm.models_json" in cleaned:
+            entries = model_registry.validate_entries(
+                cleaned["llm.models_json"])
+            if not entries:
+                entries = []  # explicit clear: legacy view returns
+                # only after save; references must be cleared too
+        else:
+            try:
+                entries = model_registry.list_entries()
+            except model_registry.RegistryError as e:
+                raise ApiError(400, "invalid_models_json", str(e))
+        by_id = {e["id"]: e for e in entries}
+        for role_key in role_keys:
+            role = role_key.split(".")[0]
+            entry_id = cleaned.get(
+                role_key,
+                database.get_setting(role_key, "") or "").strip()
+            if not entry_id:
+                continue
+            entry = by_id.get(entry_id)
+            if entry is None:
+                raise ApiError(
+                    400, "invalid_role_entry",
+                    f"{role_key} {entry_id!r} not found in "
+                    "llm.models_json; clear the assignment or "
+                    "keep the entry")
+            if entry["kind"] != model_registry.ROLE_KIND[role]:
+                raise ApiError(
+                    400, "invalid_role_entry",
+                    f"{role_key} {entry_id!r} is kind "
+                    f"{entry['kind']!r}, need "
+                    f"{model_registry.ROLE_KIND[role]!r}")
     return cleaned
 
 

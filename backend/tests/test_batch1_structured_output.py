@@ -548,7 +548,8 @@ def test_pending_attempts_cap_skips_and_stays_visible():
     assert rows[0]["source_letter_ids"] == [letter["id"]]
 
 
-def _fake_reply_result(day=None, process_fn=None):
+def _fake_reply_result(day=None, process_fn=None,
+                       generation_budget=None):
     return {"day": day or "2026-12-22", "devices": 0, "processed": 0,
             "replied": 0, "queued": 0, "failed": 0,
             "llm_unavailable": False, "error_counts": {}, "details": []}

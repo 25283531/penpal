@@ -223,8 +223,43 @@ class LLMError(Exception):
     """Provider call failed or the output never passed the filter (HTTP 502)."""
 
 
+class LLMDeferred(LLMError):
+    """The assigned generation model is outside its busy/idle
+    window (model_registry). Work is queued until the window
+    opens — never failed, never rerouted to a busy-time model.
+    Subclasses LLMError so consolidation treats it as a soft
+    provider failure and re-queues."""
+
+    def __init__(self, entry_id: str, next_available=None):
+        self.entry_id = entry_id
+        self.next_available = next_available
+        when = next_available.isoformat() if next_available else "unknown"
+        super().__init__(
+            f"generation model {entry_id} is outside its enabled "
+            f"busy/idle window; deferred until {when} (Beijing)")
+
+
+class LLMCallBudgetExhausted(LLMError):
+    """The per-pass generation API-call budget (llm.idle_batch_limit,
+    counted per actual provider request, not per letter) is spent.
+    The letter queues for a later pass — the budget is a hard cap,
+    so a correction/revision generation that would exceed it never
+    reaches the provider."""
+
+
 class LLMProviderError(ValueError):
     """Requested provider id is unknown or not configured (maps to HTTP 400)."""
+
+
+class LLMEntryDisabled(LLMProviderError):
+    """Assigned registry entry is disabled — a configuration error,
+    not a busy/idle deferral (no recovery time exists)."""
+
+    def __init__(self, entry_id: str):
+        self.entry_id = entry_id
+        super().__init__(
+            f"generation model entry {entry_id!r} is disabled; "
+            "re-enable it or assign another entry in /admin")
 
 
 def _provider_config(provider_id: str) -> dict:
@@ -433,7 +468,8 @@ def _call_with_failover(messages: list[dict], max_tokens: int,
                         preferred: str | None = None,
                         allow_failover: bool = True,
                         json_mode: bool = False,
-                        model: str | None = None) -> str:
+                        model: str | None = None,
+                        call_budget: dict | None = None) -> str:
     """Call the default provider; on HTTP error / timeout / bad body,
     automatically fail over to the next configured provider (each
     failover is counted in violation_stats as 供应商故障切换 and
@@ -453,6 +489,19 @@ def _call_with_failover(messages: list[dict], max_tokens: int,
             order = order[:1]
     errors: list[str] = []
     for i, provider_id in enumerate(order):
+        # Budget counts ACTUAL provider requests (PR23 P1): every
+        # generation attempt — first draft, hard-filter correction,
+        # semantic revision, and each failover attempt — reserves
+        # one unit immediately before the HTTP call. Deferred /
+        # disabled / unconfigured paths raise before this point and
+        # consume nothing; a request already sent (even timed out
+        # or later rejected by review) is never refunded.
+        if call_budget is not None:
+            if call_budget["used"] >= call_budget["limit"]:
+                raise LLMCallBudgetExhausted(
+                    "idle generation API-call budget exhausted "
+                    f"({call_budget['used']}/{call_budget['limit']})")
+            call_budget["used"] += 1
         try:
             return _call_provider(provider_id, messages, max_tokens,
                                   temperature, timeout=timeout,
@@ -470,10 +519,31 @@ def _call_with_failover(messages: list[dict], max_tokens: int,
     raise LLMError("; ".join(errors))
 
 
+def _generation_entry_or_defer():
+    """Assigned generation registry entry, or None (legacy).
+    Raises LLMDeferred outside its busy/idle window and
+    LLMProviderError for a broken assignment — an explicit
+    schedule is never silently bypassed via failover."""
+    from . import model_registry
+    try:
+        entry = model_registry.role_entry("generation")
+    except model_registry.RegistryError as e:
+        raise LLMProviderError(str(e)) from e
+    if entry is None:
+        return None
+    if not entry.get("enabled", True):
+        raise LLMEntryDisabled(entry["id"])
+    if not model_registry.is_available(entry):
+        raise LLMDeferred(
+            entry["id"], model_registry.next_available(entry))
+    return entry
+
+
 def chat_complete(
     system: str, user: str, max_tokens: int = 500, temperature: float = 0.7,
     json_mode: bool = False, provider: str | None = None,
     model: str | None = None, timeout: float = 60.0,
+    call_budget: dict | None = None,
 ) -> str:
     """One raw chat completion via the default provider, failing over
     to other configured providers on error. Used by the
@@ -484,12 +554,16 @@ def chat_complete(
     LLMNotConfigured / LLMError like the other helpers."""
     # An explicit provider/model (e.g. heterogeneous eval judge)
     # is honoured strictly: no failover back to the default model.
+    if provider is None and model is None:
+        entry = _generation_entry_or_defer()
+        if entry is not None:
+            provider, model = entry["provider"], entry["model"]
     return _call_with_failover(
         [{"role": "system", "content": system},
          {"role": "user", "content": user}],
         max_tokens=max_tokens, temperature=temperature, timeout=timeout,
         preferred=provider, allow_failover=provider is None,
-        json_mode=json_mode, model=model)
+        json_mode=json_mode, model=model, call_budget=call_budget)
 
 
 def _language_instruction(language: str) -> str:
@@ -582,6 +656,7 @@ def generate_reply_text(
     provider: str | None = None, max_attempts: int = 2,
     language: str | None = None, model: str | None = None,
     boundary_note: str | None = None,
+    call_budget: dict | None = None,
 ) -> str:
     """Generate one pen-pal reply in the incoming letter's language.
 
@@ -605,6 +680,10 @@ def generate_reply_text(
     from .content_filter import validate_reply
     from .semantic_review import ReviewRejected, review_reply
 
+    if provider is None and model is None:
+        entry = _generation_entry_or_defer()
+        if entry is not None:
+            provider, model = entry["provider"], entry["model"]
     lang = language or detect_language(user_letter)
     english = lang == EN
     if provider is not None:
@@ -663,7 +742,8 @@ def generate_reply_text(
             messages, max_tokens=max_tokens,
             temperature=0.8 if attempt == 0 else 0.5,
             timeout=90.0, preferred=provider,
-            allow_failover=provider is None, model=model)
+            allow_failover=provider is None, model=model,
+            call_budget=call_budget)
         ok, problems = validate_reply(text, language=lang)
         if not ok:
             messages.append({"role": "assistant", "content": text})

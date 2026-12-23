@@ -34,7 +34,8 @@ from . import consolidation_schema, crisis, database, eligibility
 from .consolidation_schema import ConsolidationSchemaError
 from .content_filter import classify_user_letter, contains_banned
 from .lang import EN, detect_language
-from .llm import LLMError, LLMNotConfigured, chat_complete
+from .llm import (LLMCallBudgetExhausted, LLMDeferred, LLMError,
+                  LLMNotConfigured, LLMProviderError, chat_complete)
 
 # Relationship stages: (minimum user letters sent, stage name,
 # minimum depth score). Count alone never upgrades past 熟悉:
@@ -1237,7 +1238,9 @@ def _structured_consolidation_job(device_id: str, character_id: str,
                               summary_replace_lineage: bool = False,
                               source_summary_id: str | None = None,
                               validated_result: dict | None = None,
-                              apply_summary: bool = True) -> dict:
+                              apply_summary: bool = True,
+                              call_budget: dict | None = None,
+                              queue_on_budget: bool = True) -> dict:
     """One structured-output consolidation job (定稿 §3.2).
 
     Strict schema validation replaces brace-truncation salvage:
@@ -1258,6 +1261,7 @@ def _structured_consolidation_job(device_id: str, character_id: str,
     job_id = consolidation_schema.job_id_for(key)
     outcome = {"added": 0, "insight": False, "persona_updated": False,
                "pending": False, "idempotent_replay": False,
+               "deferred": False,
                "job_id": job_id, "idempotency_key": key}
     if database.get_consolidation_applied(key) is not None:
         outcome["idempotent_replay"] = True
@@ -1313,7 +1317,26 @@ def _structured_consolidation_job(device_id: str, character_id: str,
             language=language, old_summary=old_summary)
         try:
             raw = chat_complete(system, user, max_tokens=800,
-                                temperature=0.15, json_mode=True)
+                                temperature=0.15, json_mode=True,
+                                call_budget=call_budget)
+        except LLMCallBudgetExhausted:
+            # Shared idle budget spent (PR23 P1): queue durably for
+            # a later pass; the pending consumer treats a renewed
+            # exhaustion as deferred and burns no attempts.
+            outcome["deferred"] = True
+            if not queue_on_budget:
+                # Already a pending row: leave it untouched so
+                # attempts never burn toward the cap (deferred).
+                return outcome
+            return _queue_pending(
+                "", "idle generation budget exhausted; "
+                    "consolidation queued for a later pass")
+        except (LLMDeferred, LLMProviderError):
+            # Busy/idle schedule or broken/disabled generation
+            # entry: no model call happened — defer without
+            # queueing/burning pending attempts.
+            outcome["deferred"] = True
+            return outcome
         except (LLMNotConfigured, LLMError):
             return outcome
         try:
@@ -1325,7 +1348,18 @@ def _structured_consolidation_job(device_id: str, character_id: str,
                     system,
                     user + consolidation_schema.correction_prompt(
                         first_error.errors, language=language),
-                    max_tokens=800, temperature=0.15, json_mode=True)
+                    max_tokens=800, temperature=0.15, json_mode=True,
+                    call_budget=call_budget)
+            except LLMCallBudgetExhausted:
+                outcome["deferred"] = True
+                if not queue_on_budget:
+                    return outcome
+                return _queue_pending(
+                    raw, "idle generation budget exhausted before "
+                         "correction retry; queued for a later pass")
+            except (LLMDeferred, LLMProviderError):
+                outcome["deferred"] = True
+                return outcome
             except (LLMNotConfigured, LLMError) as provider_error:
                 return _queue_pending(
                     raw,
@@ -1405,7 +1439,9 @@ def _structured_consolidation(device_id: str, character_id: str,
                               snapshot: dict | None = None,
                               summary_replace_lineage: bool = False,
                               source_summary_id: str | None = None,
-                              validated_result: dict | None = None) -> dict:
+                              validated_result: dict | None = None,
+                              call_budget: dict | None = None,
+                              queue_on_budget: bool = True) -> dict:
     letters = events.get("letters") or []
     total_chars = sum(len(lt.get("text") or "") for lt in letters)
     if validated_result is not None or len(letters) <= 1 \
@@ -1415,7 +1451,9 @@ def _structured_consolidation(device_id: str, character_id: str,
             language, snapshot=snapshot,
             summary_replace_lineage=summary_replace_lineage,
             source_summary_id=source_summary_id,
-            validated_result=validated_result)
+            validated_result=validated_result,
+            call_budget=call_budget,
+            queue_on_budget=queue_on_budget)
     groups: list[list[dict]] = []
     current: list[dict] = []
     current_chars = 0
@@ -1472,7 +1510,8 @@ def _structured_consolidation(device_id: str, character_id: str,
             snapshot=segment_snapshot,
             summary_replace_lineage=segment_replace,
             source_summary_id=segment_summary_id,
-            apply_summary=last)
+            apply_summary=last, call_budget=call_budget,
+            queue_on_budget=queue_on_budget)
         aggregate["added"] += out.get("added", 0)
         aggregate["insight"] = aggregate["insight"] \
             or bool(out.get("insight"))
@@ -1481,6 +1520,8 @@ def _structured_consolidation(device_id: str, character_id: str,
             or bool(out.get("persona_updated"))
         aggregate["pending"] = aggregate["pending"] \
             or bool(out.get("pending"))
+        aggregate["deferred"] = aggregate.get("deferred", False) \
+            or bool(out.get("deferred"))
         aggregate["idempotent_replay"] = \
             aggregate["idempotent_replay"] \
             and bool(out.get("idempotent_replay"))
@@ -1519,7 +1560,8 @@ def _bump_consolidation_pending(row: dict, error_reason: str) -> None:
 
 
 def process_consolidation_pending(
-        limit: int = CONSOLIDATION_PENDING_DEFAULT_LIMIT) -> dict:
+        limit: int = CONSOLIDATION_PENDING_DEFAULT_LIMIT,
+        call_budget: dict | None = None) -> dict:
     """Real consumer for the consolidation_pending queue.
 
     Each queued job is rebuilt from its recorded source_letter_ids
@@ -1623,7 +1665,8 @@ def process_consolidation_pending(
                 old_summary, language, snapshot=snapshot,
                 summary_replace_lineage=summary_replace_lineage,
                 source_summary_id=source_summary_id,
-                validated_result=row.get("validated_result"))
+                validated_result=row.get("validated_result"),
+                call_budget=call_budget, queue_on_budget=False)
             counts["memories_added"] += out.get("added", 0)
             if out["idempotent_replay"] or \
                     database.get_consolidation_applied(
@@ -1633,6 +1676,12 @@ def process_consolidation_pending(
                 database.resolve_consolidation_pending(
                     row["idempotency_key"])
                 counts["resolved"] += 1
+            elif out.get("deferred"):
+                # Schedule window closed / entry disabled: leave
+                # the row untouched — attempts must not burn
+                # toward the cap while no model call can happen.
+                counts["processed"] -= 1
+                counts["skipped"] += 1
             elif out["pending"]:
                 # _queue_pending already bumped attempts on the
                 # (possibly subset) key; a subset row supersedes
@@ -1658,7 +1707,9 @@ def process_consolidation_pending(
     return counts
 
 
-def run_consolidation(device_id: str, character_id: str, force: bool = False) -> dict:
+def run_consolidation(device_id: str, character_id: str,
+                      force: bool = False,
+                      call_budget: dict | None = None) -> dict:
     """One consolidation run for a (device, character) pair. Never raises."""
     if not _evolution_enabled():
         return {"status": "disabled"}
@@ -1735,7 +1786,8 @@ def run_consolidation(device_id: str, character_id: str, force: bool = False) ->
                 device_id, character_id, events, memories,
                 old_summary, language, snapshot=snapshot,
                 summary_replace_lineage=summary_replace_lineage,
-                source_summary_id=source_summary_id)
+                source_summary_id=source_summary_id,
+                call_budget=call_budget)
             added = out["added"]
             insight = out["insight"]
             persona_updated = out["persona_updated"]

@@ -455,7 +455,7 @@ def test_flagged_letter_gets_boundary_note_in_replies():
     captured = {}
 
     def fake_generate(char, text, context=None, language=None,
-                      boundary_note=None):
+                      boundary_note=None, **kw):
         captured["boundary_note"] = boundary_note
         return "我是 Maggie，我们只以知己方式通信。聊聊你最近的生活吧。"
 

@@ -177,6 +177,35 @@ def resolve_review_target(generation_provider: str | None,
         raise ReviewUnavailable(
             "semantic review is disabled by operator setting; "
             "dynamic replies are paused, not sent unreviewed")
+    from . import model_registry
+    try:
+        entry = model_registry.role_entry("review")
+    except model_registry.RegistryError as e:
+        raise ReviewUnavailable(str(e)) from e
+    if entry is not None:
+        cfg = _provider_config(entry["provider"])
+        if not cfg["enabled"] or not cfg["api_key"]:
+            raise ReviewUnavailable(
+                f"review entry {entry['id']!r} provider "
+                f"{entry['provider']!r} is not configured; "
+                "refusing to fall back silently")
+        if not entry.get("enabled", True):
+            raise ReviewUnavailable(
+                f"review entry {entry['id']!r} is disabled; "
+                "dynamic replies pause (configuration error, "
+                "not a schedule deferral)")
+        if not model_registry.is_available(entry):
+            raise ReviewUnavailable(
+                f"review entry {entry['id']!r} is outside its "
+                "busy/idle window; dynamic replies pause "
+                "(fail-closed, never unreviewed)")
+        model = entry["model"]
+        mode = ("heterogeneous"
+                if entry["provider"] != generation_provider
+                else "same_provider_diff_model"
+                if model != generation_model else "same_source_degraded")
+        return {"provider": entry["provider"], "model": model,
+                "mode": mode}
     explicit = (database.get_setting("review.provider", "") or "").strip()
     review_model = (database.get_setting("review.model", "") or "").strip()
     if explicit:

@@ -39,7 +39,7 @@ import threading
 from datetime import datetime, timezone
 
 from . import database, embeddings, evolution
-from .replies import process_all_due_replies
+from .replies import _idle_generation_budget, process_all_due_replies
 
 logger = logging.getLogger("penpal.scheduler")
 
@@ -72,8 +72,17 @@ def run_scheduled_pass(day: str | None = None, process_fn=None) -> dict:
     """
     started_at = datetime.now(timezone.utc).isoformat()
     error = None
+    budget = None
     try:
-        result = process_all_due_replies(day=day, process_fn=process_fn)
+        # One shared idle generation-call budget for the whole
+        # pass: reply generation AND memory consolidation
+        # (inline + pending) count against the same cap.
+        budget = (_idle_generation_budget()
+                  if process_fn is None else None)
+        extra = ({"generation_budget": budget}
+                 if process_fn is None else {})
+        result = process_all_due_replies(
+            day=day, process_fn=process_fn, **extra)
     except Exception as e:  # noqa: BLE001 — a pass must not kill the scheduler
         logger.exception("penpal scheduler pass failed")
         error = str(e)[:500]
@@ -90,7 +99,8 @@ def run_scheduled_pass(day: str | None = None, process_fn=None) -> dict:
     try:
         result["consolidation_pending"] = \
             evolution.process_consolidation_pending(
-                limit=CONSOLIDATION_PENDING_LIMIT)
+                limit=CONSOLIDATION_PENDING_LIMIT,
+                call_budget=budget)
     except Exception as e:  # noqa: BLE001 — must not kill the pass
         logger.exception("consolidation pending processing failed")
         result["consolidation_pending"] = {

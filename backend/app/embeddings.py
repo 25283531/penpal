@@ -106,6 +106,42 @@ def resolve_embedding_target() -> dict:
     if database.get_setting("embedding.enabled", "1") != "1":
         raise EmbeddingUnavailable("cloud embedding disabled in admin")
     from . import llm as _llm
+    from . import model_registry
+    try:
+        entry = model_registry.role_entry("embedding")
+    except model_registry.RegistryError as e:
+        raise EmbeddingUnavailable(str(e)) from e
+    if entry is not None:
+        if entry["provider"] not in EMBEDDING_PROVIDERS:
+            raise EmbeddingUnavailable(
+                f"embedding entry {entry['id']!r} provider "
+                f"{entry['provider']!r} has no verified embedding "
+                "endpoint in this build")
+        cfg = _llm._provider_config(entry["provider"])
+        if not (cfg["enabled"] and cfg["api_key"] and cfg["base_url"]):
+            raise EmbeddingUnavailable(
+                f"embedding entry {entry['id']!r} is not configured "
+                "(disabled or missing key)")
+        if not entry.get("enabled", True):
+            raise EmbeddingUnavailable(
+                f"embedding entry {entry['id']!r} is disabled "
+                "(configuration error, not a schedule deferral)")
+        if not model_registry.is_available(entry):
+            raise EmbeddingUnavailable(
+                f"embedding entry {entry['id']!r} is outside its "
+                "busy/idle window; keyword fallback / backfill waits")
+        try:
+            timeout = float(database.get_setting(
+                "embedding.timeout_seconds", "5") or 5)
+        except ValueError:
+            timeout = 5.0
+        return {
+            "provider": entry["provider"], "model": entry["model"],
+            "version": f"{entry['provider']}:{entry['model']}:"
+                       f"{EMBEDDING_VERSION}",
+            "dimension": EMBEDDING_DIMENSION,
+            "timeout": max(1.0, min(30.0, timeout)),
+        }
     explicit = (database.get_setting("embedding.provider", "")
                 or "").strip()
     model_override = (database.get_setting("embedding.model", "")
