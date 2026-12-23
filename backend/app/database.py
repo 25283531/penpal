@@ -864,6 +864,14 @@ def init_db() -> None:
     # lazily because eligibility imports this module for connect().
     from . import eligibility as _eligibility
     _eligibility.ensure_tables()
+    # Batch 6 character journal (定稿 §8): public objects + base
+    # state seed, and the physically separate Private Vault.
+    # Journal tables reference no user tables, so creation order
+    # against the Batch 2 migrations does not matter.
+    from . import journal as _journal
+    from . import journal_vault as _journal_vault
+    _journal.ensure_tables()
+    _journal_vault.ensure_tables()
     _migrate_columns()
     _migrate_persona_summary_versions()
     _migrate_persona_last_interaction()
@@ -1889,7 +1897,9 @@ def delete_admin_sessions_except(token: str) -> None:
 
 # ---- admin audit log (append-only) ----
 
-AUDIT_ACTIONS = {"letter_view", "letter_view_failed", "letter_export"}
+AUDIT_ACTIONS = {"letter_view", "letter_view_failed", "letter_export",
+                 "journal_event_create", "journal_event_transition",
+                 "journal_disclosure_grant"}
 
 AUDIT_COLUMNS = "id, created_at, operator, action, letter_id, reason, note, result"
 
@@ -6604,6 +6614,13 @@ def merge_device_data(source_device_id: str, target_device_id: str,
                 )
             else:
                 conn.execute("DELETE FROM referrals WHERE id = ?", (r["id"],))
+
+        # Batch 6: journal disclosure/usage + private-guard
+        # ownership follow the merged account (conflicts keep the
+        # target row so nothing already told gets repeated).
+        from . import journal as _journal
+        counts.update(_journal.merge_device_journal_data(
+            conn, source_device_id, target_device_id))
 
         conn.execute(
             "INSERT INTO device_merges (source_device_id, target_device_id,"

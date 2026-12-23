@@ -28,7 +28,7 @@ import math
 import re
 from datetime import date
 
-from . import database, eligibility, embeddings, personality
+from . import database, eligibility, embeddings, journal, personality
 from .lang import EN, detect_language
 
 MEMORY_INJECT_LIMIT = 12
@@ -377,6 +377,21 @@ def build_reply_context(device_id: str, character_id: str,
     return text
 
 
+def build_reply_context_full(device_id: str, character_id: str,
+                             query_text: str | None = None,
+                             language: str | None = None,
+                             cadence_state: str | None = None) -> dict:
+    """Context text + injected memories + journal selection.
+
+    The journal selection (Batch 6, 定稿 §8) is what replies.py
+    needs after generation to record public-event usage/disclosure
+    for this user. Assembly reads only the public journal objects
+    via app/journal.py — it has no Private Vault access."""
+    return _build_reply_context_impl(
+        device_id, character_id, query_text=query_text,
+        language=language, cadence_state=cadence_state)
+
+
 def build_reply_context_with_memories(
         device_id: str, character_id: str,
         query_text: str | None = None,
@@ -384,9 +399,19 @@ def build_reply_context_with_memories(
         cadence_state: str | None = None) -> tuple[str, list[dict]]:
     """Context text + the memories injected into it (for citation
     registration after the reply is generated)."""
+    full = _build_reply_context_impl(
+        device_id, character_id, query_text=query_text,
+        language=language, cadence_state=cadence_state)
+    return full["text"], full["memories"]
+
+
+def _build_reply_context_impl(device_id: str, character_id: str,
+                              query_text: str | None = None,
+                              language: str | None = None,
+                              cadence_state: str | None = None) -> dict:
     char = database.get_character(character_id)
     if not char:
-        return "", []
+        return {"text": "", "memories": [], "journal": None}
     thread_all = database.list_thread(device_id, character_id)
     # Unified eligibility gate (§1.1): crisis letters, crisis
     # template replies and anything pending/invalidated never enter
@@ -564,7 +589,18 @@ def build_reply_context_with_memories(
             if english else
             f"【我对对方的最新感悟】{insights[0]['text']}")
 
-    return "\n\n".join(parts), memories
+    # Batch 6 character journal (定稿 §8.4.5): stage-filtered
+    # current state + at most one unmentioned approved public
+    # event + de-themed behavior tone. Public objects only — this
+    # assembly path has no access to the Private Vault. Ari gets
+    # no journal block (no human life events).
+    journal_selection = journal.select_journal_context(
+        device_id, character_id, stage, english)
+    if journal_selection["text"]:
+        parts.append(journal_selection["text"])
+
+    return {"text": "\n\n".join(parts), "memories": memories,
+            "journal": journal_selection}
 
 
 def build_reply_context_dict(device_id: str, character_id: str,
@@ -613,4 +649,8 @@ def build_reply_context_dict(device_id: str, character_id: str,
         "recent_letters": eligible_thread[-3:],
         "memories": memories,
         "insight": next((m for m in memories if m["kind"] == "insight"), None),
+        "journal": journal.select_journal_context(
+            device_id, character_id,
+            persona["relationship_stage"],
+            detect_language(query_text) == EN),
     }

@@ -34,6 +34,7 @@ import logging
 import os
 import secrets
 import sqlite3
+from typing import Literal
 
 from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, Request, Response
@@ -964,3 +965,168 @@ def admin_update_interaction_personality(
     return {"id": updated["id"], "name": updated["name"],
             "interaction_personality":
                 updated.get("interaction_personality") or ""}
+
+
+# ---------- character journal review flow (Batch 6, 定稿 §8) ----------
+# Operator-only. The private truth is write-only through this API:
+# it is encrypted into the vault on create and NEVER echoed back —
+# lists show existence/version/status only. Audit rows carry the
+# event id and action only, never private (or public) text.
+
+class JournalBehaviorIn(BaseModel):
+    model_config = {"extra": "forbid"}
+    label: str = Field(..., max_length=64)
+    scope: str = Field(default="global", max_length=32)
+    scope_owner_id: str | None = Field(default=None, max_length=200)
+    source: str | None = Field(default=None, max_length=64)
+    starts_at: str | None = None
+    ends_at: str | None = None
+
+
+class JournalEventIn(BaseModel):
+    # extra=forbid: user-memory fields (or anything unexpected)
+    # are refused at the door — the journal must never absorb
+    # user private memory (定稿 §8.6).
+    model_config = {"extra": "forbid"}
+    character_id: str = Field(..., max_length=16)
+    public_text_zh: str = Field(default="", max_length=2000)
+    public_text_en: str = Field(default="", max_length=4000)
+    disclosed_text_zh: str = Field(default="", max_length=2000)
+    disclosed_text_en: str = Field(default="", max_length=4000)
+    private_truth: str | None = Field(default=None, max_length=8000)
+    event_type: str = Field(default="activity", max_length=32)
+    starts_at: str
+    ends_at: str | None = None
+    timezone: str = Field(default="UTC", max_length=64)
+    location_zh: str = Field(default="", max_length=200)
+    location_en: str = Field(default="", max_length=200)
+    state_after_event: dict | None = None
+    disclose_stage: str = Field(default="初识", max_length=16)
+    event_level: str = Field(default="L1", max_length=8)
+    source: str = Field(default="admin", max_length=64)
+    supersedes_event_id: str | None = None
+    related_event_id: str | None = None
+    consistency_group: str | None = Field(default=None, max_length=100)
+    behavior: JournalBehaviorIn | None = None
+
+
+class JournalTransitionIn(BaseModel):
+    model_config = {"extra": "forbid"}
+    approved_by: str | None = Field(default=None, max_length=100)
+    authorize_private_guard: bool = False
+
+
+class JournalDisclosureIn(BaseModel):
+    model_config = {"extra": "forbid"}
+    device_id: str = Field(..., max_length=200)
+    character_id: str = Field(..., max_length=16)
+    event_id: str = Field(..., max_length=100)
+    # Closed enum (review P1-2): this endpoint grants disclosed
+    # text, so "disclosed" is the only level it may record; a
+    # "public" mention record is written by the reply path only.
+    disclosure_level: Literal["disclosed"] = "disclosed"
+
+
+def _journal_audit(request: Request, action: str, event_id: str,
+                   result: str) -> None:
+    token = require_admin(request)
+    try:
+        database.record_audit_log(
+            _operator_label(token), action, None,
+            "journal", result, note=f"event:{event_id}")
+    except Exception:
+        pass  # audit is metadata-only; never block on it here
+
+
+@router.get("/journal/events")
+def admin_journal_events(request: Request,
+                         character_id: str | None = None,
+                         status: str | None = None,
+                         limit: int = 200):
+    require_admin(request)
+    from . import journal_admin
+    return journal_admin.list_events(character_id=character_id,
+                                     status=status, limit=limit)
+
+
+@router.post("/journal/events", status_code=201)
+def admin_journal_create(body: JournalEventIn, request: Request):
+    require_admin(request)
+    from . import journal, journal_admin, journal_vault
+    payload = body.model_dump(exclude_none=False)
+    if payload.get("behavior"):
+        payload["behavior"] = {
+            k: v for k, v in payload["behavior"].items()
+            if v is not None}
+    try:
+        created = journal_admin.create_event_bundle(payload)
+    except (journal.JournalError, journal_vault.VaultError) as e:
+        raise ApiError(400, "journal_event_rejected", str(e))
+    _journal_audit(request, "journal_event_create",
+                   created["event"]["event_id"], "draft")
+    return created
+
+
+@router.post("/journal/events/{event_id}/{action}")
+def admin_journal_transition(event_id: str, action: str,
+                             body: JournalTransitionIn,
+                             request: Request):
+    require_admin(request)
+    if action not in ("approve", "reject", "revoke"):
+        raise ApiError(404, "not_found", "unknown journal action")
+    from . import journal, journal_admin, journal_vault
+    status = {"approve": "approved", "reject": "rejected",
+              "revoke": "revoked"}[action]
+    try:
+        result = journal_admin.transition_event(
+            event_id, status, approved_by=body.approved_by,
+            authorize_private_guard=body.authorize_private_guard)
+    except (journal.JournalError, journal_vault.VaultError) as e:
+        raise ApiError(400, "journal_transition_rejected", str(e))
+    _journal_audit(request, "journal_event_transition",
+                   event_id, status)
+    return result
+
+
+@router.post("/journal/disclosures", status_code=201)
+def admin_journal_disclosure(body: JournalDisclosureIn,
+                             request: Request):
+    """Grant one user the disclosed text of one event version.
+    Disclosure is per device: granting A never grants B."""
+    require_admin(request)
+    from . import journal
+    event = journal.get_public_event(body.event_id)
+    if event is None or event["character_id"] != body.character_id:
+        raise ApiError(404, "journal_event_not_found",
+                       "journal event not found")
+    if event["status"] != "approved":
+        raise ApiError(400, "journal_event_not_approved",
+                       "only approved events can be disclosed")
+    try:
+        row = journal.record_disclosure(
+            body.device_id, body.character_id, body.event_id,
+            disclosed_version=event["version"],
+            disclosure_level=body.disclosure_level,
+            disclosure_source="admin")
+    except journal.JournalError as e:
+        raise ApiError(400, "journal_disclosure_rejected", str(e))
+    _journal_audit(request, "journal_disclosure_grant",
+                   body.event_id, body.disclosure_level)
+    return row
+
+
+@router.get("/journal/base-states")
+def admin_journal_base_states(request: Request):
+    require_admin(request)
+    from . import journal
+    return journal.list_base_states()
+
+
+@router.get("/journal/characters/{character_id}/current-state")
+def admin_journal_current_state(character_id: str, request: Request):
+    require_admin(request)
+    from . import journal
+    try:
+        return journal.current_state(character_id)
+    except journal.JournalError as e:
+        raise ApiError(404, "character_not_found", str(e))

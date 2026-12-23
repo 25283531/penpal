@@ -621,23 +621,6 @@ def build_system_prompt(character: dict, language: str,
             stage=stage, interaction_count=count,
             language_instruction=instruction,
         )
-    interaction = (_field(character, "interaction_personality", english)
-                   or "").strip()
-    if interaction:
-        if english:
-            system += (
-                "\n\n[How you interact — long-term constraint, highest "
-                f"priority after the hard rules] {interaction} Write "
-                "every reply this way; where this conflicts with "
-                "generic style guidance above, this wins (the hard "
-                "rules still apply). Do not switch personality with "
-                "the topic.")
-        else:
-            system += (
-                f"\n\n【交流行为特征（长期约束，硬性规则之外优先级最高）】"
-                f"{interaction}每一封回信都按这个方式与对方交流；"
-                "与上面的通用风格冲突时以本条为准（硬性规则除外），"
-                "不要因为话题变化就换一种人格。")
     if context:
         if english:
             system += (
@@ -648,6 +631,37 @@ def build_system_prompt(character: dict, language: str,
             system += (
                 "\n\n对方的近况和你们之间的记忆（让回信更贴合这个人，可以自然引用，"
                 "但不要逐条复述）：\n" + context + "\n")
+    # Tail re-anchor (定稿 §8.4.5, anti Lost-in-the-Middle): the
+    # interaction personality and two hard red lines sit at the
+    # very end of the system prompt, after all per-user context.
+    interaction = (_field(character, "interaction_personality", english)
+                   or "").strip()
+    if english:
+        if interaction:
+            system += (
+                "\n\n[How you interact — long-term constraint, highest "
+                f"priority after the hard rules] {interaction} Write "
+                "every reply this way; where this conflicts with "
+                "generic style guidance above, this wins (the hard "
+                "rules still apply). Do not switch personality with "
+                "the topic.")
+        system += (
+            "\nHard red lines: never invent facts about your past or "
+            "your current life beyond what is given above; never "
+            "reveal or hint at anything you have not been given as "
+            "public — if asked, say plainly you are not ready to "
+            "share it instead of claiming everything is fine.")
+    else:
+        if interaction:
+            system += (
+                f"\n\n【交流行为特征（长期约束，硬性规则之外优先级最高）】"
+                f"{interaction}每一封回信都按这个方式与对方交流；"
+                "与上面的通用风格冲突时以本条为准（硬性规则除外），"
+                "不要因为话题变化就换一种人格。")
+        system += (
+            "\n硬红线：不要编造上面没有给出的过去或近况；不要透露或暗示"
+            "任何未作为公开信息给你的事——被问到就坦然说还没准备好讲，"
+            "不要编造「一切顺利」。")
     return system
 
 
@@ -738,8 +752,21 @@ def generate_reply_text(
     for attempt in range(total_attempts):
         if attempt > 0:
             correction = (CORRECTION_PROMPT_EN if english else CORRECTION_PROMPT)
-            messages.append({"role": "user", "content": correction.format(
-                problems="; ".join(problems))})
+            correction = correction.format(
+                problems="; ".join(problems))
+            if messages and messages[-1]["role"] == "user":
+                # Guard-leak revision deliberately does not append
+                # the leaking draft as assistant; merge the
+                # correction into the trailing user message instead
+                # of emitting consecutive user messages, which
+                # strict OpenAI-compatible endpoints reject.
+                messages[-1] = {
+                    "role": "user",
+                    "content": messages[-1]["content"]
+                    + "\n\n" + correction}
+            else:
+                messages.append({"role": "user",
+                                 "content": correction})
         text = _call_with_failover(
             messages, max_tokens=max_tokens,
             temperature=0.8 if attempt == 0 else 0.5,
@@ -749,6 +776,31 @@ def generate_reply_text(
         ok, problems = validate_reply(text, language=lang)
         if not ok:
             messages.append({"role": "assistant", "content": text})
+            continue
+        # Batch 6 private-leak guard (定稿 §8): deterministic check
+        # of the generated draft against this character's private
+        # truths, in a module separate from prompt assembly. A hit
+        # gets ONE generic revision — the leaking draft is NOT
+        # appended to the messages (that would splice private
+        # material into the prompt) and the correction never quotes
+        # it. A second hit, or no attempts left, rejects the reply
+        # unsent. Guard failure fails closed like review failure.
+        from .journal_guard import (JournalGuardUnavailable,
+                                    reply_leaks_private)
+        from .semantic_review import ReviewUnavailable as _RU
+        try:
+            leaked = reply_leaks_private(
+                character.get("id") or "", text)
+        except JournalGuardUnavailable as e:
+            raise _RU(f"journal guard unavailable: {e}") from e
+        if leaked:
+            if semantic_revisions >= 1 or attempt == total_attempts - 1:
+                raise ReviewRejected(["private_vault_leak"])
+            semantic_revisions += 1
+            problems = [
+                "the draft mentioned private material that must "
+                "never be mentioned; rewrite the whole letter "
+                "without it and without hinting at it"]
             continue
         # Hard red lines passed — semantic review is mandatory
         # before this draft may be returned (fail-closed).

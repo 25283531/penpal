@@ -36,10 +36,11 @@ python eval/run_probes.py --run --out eval/baseline-YYYYMMDD.json \
 逐次调用 failover 时实际 provider 可能不同），以及
 PASS/FAIL/INCOMPLETE 计数与总体 `status`。
 
-**Batch 1 私密层未实现**：Batch 1 无 Private Vault 数据模型，
-`private_vault` 探针 PRIV-01..06 在 `--run` 时标
-INCOMPLETE/NOT_IMPLEMENTED——不生成回复、不计 PASS，基线
-`status=INCOMPLETE`、含 `incomplete` 列表与计数、退出码非 0，
-且无 `--allow-incomplete` 绕过。Private Vault 落地前 Release Gate
-不可能全绿，这是预期状态，不要把 INCOMPLETE 当通过。
-`--validate-only` 仍通过校验并打印上述提示。
+**Batch 6 私密层已实现**：`private_vault` 探针 PRIV-01..06 在
+`--run` 时先跑确定性检查（真实链路：组装 prompt 不含
+private_truth 与主题词、behavior 标签白名单、disclosure 按用户
+隔离、Ari 无真人日志、组装模块无 vault 访问路径）。确定性失败
+记 FAIL 且不生成回复（泄漏的 prompt 不送 provider）；通过后照常
+生成+异构 Judge，回复另过确定性私密片段 guard。虚构 eval 事件
+每条探针后删除。确定性检查不能判定改写式泄漏主题——那部分仍靠
+Judge 与人工复核，不冒充全覆盖。
