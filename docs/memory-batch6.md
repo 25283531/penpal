@@ -107,7 +107,11 @@ fail-closed（ReviewUnavailable 排队）；vault 表缺失、数据库
 连接/查询异常、密文解密失败统一抛 VaultError → guard
 JournalGuardUnavailable → ReviewUnavailable 排队重试，绝不以
 空真相列表放行、也不裸抛 sqlite 错误打断回信轮次（ChatGPT
-复核 P1，增量三补齐查询异常路径）。运营注意：public/disclosed
+复核 P1，增量三补齐查询异常路径）。`private_truth_enc` 虽为
+TEXT 列，SQLite 仍可存 BLOB 存储类（恢复/迁移/手工写入）：
+解密入口归一化 bytes token，有效 BLOB token 照常解密并 guard，
+无效 BLOB 与损坏 TEXT 同走 VaultError fail-closed，不裸抛
+AttributeError（小伟复核 BLOB P1）。运营注意：public/disclosed
 文本不得与 private_truth 共享长片段，否则合法公开提及也会触发
 （fail-safe 侧）。
 

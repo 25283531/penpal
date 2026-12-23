@@ -1019,6 +1019,56 @@ def test_vault_decrypt_error_guard_fails_closed(monkeypatch):
             conn.commit()
 
 
+def test_vault_blob_token_guard_still_checks(monkeypatch):
+    # Review P1 (BLOB): private_truth_enc is TEXT, but SQLite can
+    # hold a BLOB storage class (restore/migration/manual write).
+    # Reading it back as bytes must not crash the guard with a raw
+    # AttributeError outside the fail-closed chain: a valid BLOB
+    # token decrypts and still guards; garbage BLOB fails closed.
+    secret = "她其实已经悄悄递交了辞职信准备下个月离开这座城市"
+    token = journal_vault.encrypt_private_truth(secret)
+    event_id = "b6-blob-vault-row"
+    with database.connect() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO character_private_vault"
+            " (event_id, character_id, private_truth_enc, key_version,"
+            "  version, status, created_at, updated_at)"
+            " VALUES (?, 'US03', ?, 1, 1, 'active', ?, ?)",
+            (event_id, token.encode("ascii"),
+             NOW.isoformat(), NOW.isoformat()))
+        conn.commit()
+        kind = conn.execute(
+            "SELECT typeof(private_truth_enc)"
+            " FROM character_private_vault WHERE event_id = ?",
+            (event_id,)).fetchone()[0]
+    assert kind == "blob"
+    try:
+        assert secret in journal_vault.private_truths_for_guard("US03")
+        assert journal_guard.reply_leaks_private(
+            "US03", f"其实{secret}，你别告诉别人") is True
+        assert journal_guard.reply_leaks_private(
+            "US03", "an ordinary generated reply") is False
+        # Garbage BLOB: same fail-closed chain as corrupt TEXT.
+        with database.connect() as conn:
+            conn.execute(
+                "UPDATE character_private_vault"
+                " SET private_truth_enc = ? WHERE event_id = ?",
+                (b"\x00\xff\xfe not a token", event_id))
+            conn.commit()
+        with pytest.raises(journal_vault.VaultError):
+            journal_vault.private_truths_for_guard("US03")
+        with pytest.raises(journal_guard.JournalGuardUnavailable):
+            journal_guard.reply_leaks_private(
+                "US03", "an ordinary generated reply")
+        _assert_guard_fault_queues_reply(monkeypatch, "US03")
+    finally:
+        with database.connect() as conn:
+            conn.execute(
+                "DELETE FROM character_private_vault"
+                " WHERE event_id = ?", (event_id,))
+            conn.commit()
+
+
 def test_vault_table_missing_queues_reply(monkeypatch):
     # Missing table through the full generation path (the direct
     # VaultError/JournalGuardUnavailable case is covered above).

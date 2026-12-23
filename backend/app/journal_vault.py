@@ -75,9 +75,21 @@ def encrypt_private_truth(plaintext: str) -> str:
         plaintext.encode("utf-8")).decode("ascii")
 
 
-def decrypt_private_truth(token: str) -> str:
-    return _vault_fernet().decrypt(
-        token.encode("ascii")).decode("utf-8")
+def decrypt_private_truth(token: str | bytes) -> str:
+    # SQLite TEXT affinity does not stop a BLOB storage class: a
+    # token written by a restore/migration tool (or manual edit)
+    # can come back as bytes. Normalize instead of crashing with
+    # AttributeError outside the fail-closed chain (review P1):
+    # a valid BLOB token still decrypts and guards; anything else
+    # raises ValueError/InvalidToken for the caller to wrap.
+    if isinstance(token, (bytes, bytearray, memoryview)):
+        raw = bytes(token)
+    elif isinstance(token, str):
+        raw = token.encode("ascii")
+    else:
+        raise ValueError(
+            f"vault token has unexpected type: {type(token).__name__}")
+    return _vault_fernet().decrypt(raw).decode("utf-8")
 
 
 def ensure_tables(conn: sqlite3.Connection | None = None) -> None:
