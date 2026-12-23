@@ -319,6 +319,29 @@
         <input type="number" id="set-review.timeout_seconds" min="2" max="30">
         <br><button class="btn" data-save="review">保存语义审核配置</button>
 
+        <h3>危机意图双模型判断</h3>
+        <p class="muted">明确自伤表达直接回危机模板不外发；仅歧义敏感词的最小去标识片段并行交两家不同供应商/模型单轮独立判断，双无害才正常往来，任一判危机/不一致/故障/超时/输出无效/不足两家一律回模板（fail-closed，一票否决，无重判）。关闭本层恢复纯关键词。只留判定与聚合计数。注册表指派优先；忙闲时段外视为不可用。</p>
+        <label class="check"><input type="checkbox" id="set-crisis.intent_enabled">开启危机意图双判（默认开）</label>
+        <label>判断者一（注册表模型）</label><select id="set-crisis_judge1.entry"></select>
+        <label>判断者二（注册表模型）</label><select id="set-crisis_judge2.entry"></select>
+        <label>判断者一供应商（直填，注册表未指派时生效）</label>
+        <select id="set-crisis.judge1.provider"><option value="">自动（已配置供应商中选两家不同供应商/模型）</option>
+          <option value="qwen">千问</option><option value="hunyuan">腾讯混元</option>
+          <option value="siliconflow">硅基流动</option><option value="zhipu">智谱 GLM</option>
+          <option value="deepinfra">DeepInfra</option></select>
+        <label>判断者一模型（留空=该供应商默认模型）</label>
+        <input type="text" id="set-crisis.judge1.model">
+        <label>判断者二供应商（直填，须与一不同供应商、不同模型）</label>
+        <select id="set-crisis.judge2.provider"><option value="">自动（已配置供应商中选两家不同供应商/模型）</option>
+          <option value="qwen">千问</option><option value="hunyuan">腾讯混元</option>
+          <option value="siliconflow">硅基流动</option><option value="zhipu">智谱 GLM</option>
+          <option value="deepinfra">DeepInfra</option></select>
+        <label>判断者二模型（留空=该供应商默认模型）</label>
+        <input type="text" id="set-crisis.judge2.model">
+        <label>判断超时（秒，2–30）</label>
+        <input type="number" id="set-crisis.intent_timeout_seconds" min="2" max="30">
+        <br><button class="btn" data-save="crisis-intent">保存危机双判配置</button>
+
         <h3>记忆向量（混合召回）</h3>
         <p class="muted">记忆短文本与来信查询文本会发送给向量供应商（硅基流动 / DeepInfra 的 BAAI/bge-m3 或千问 text-embedding-v4，不带用户/设备标识；高敏感记忆不发送）。向量加密存本机，召回时内存解密评分。供应商留空=自动（硅基流动 → DeepInfra → 千问）；指定未配置供应商时回退关键词召回（不静默换家）；关闭后停止新请求、纯关键词召回。用户也可在 App 内按人物关闭云端向量，关闭默认删除已存向量。</p>
         <label class="check"><input type="checkbox" id="set-embedding.enabled">开启云端记忆向量（默认开）</label>
@@ -597,7 +620,8 @@ function collectModels() {
 function refreshRoleSelects() {
   const entries = collectModels();
   [["set-generation.entry","chat","generation.entry"],["set-review.entry","chat","review.entry"],
-   ["set-embedding.entry","embedding","embedding.entry"],["set-rerank.entry","rerank","rerank.entry"]]
+   ["set-embedding.entry","embedding","embedding.entry"],["set-rerank.entry","rerank","rerank.entry"],
+   ["set-crisis_judge1.entry","chat","crisis_judge1.entry"],["set-crisis_judge2.entry","chat","crisis_judge2.entry"]]
   .forEach(([id, kind, key]) => {
     const cur = settings[key] || "";
     $(id).innerHTML = `<option value="">（沿用旧配置）</option>` +
@@ -628,6 +652,12 @@ async function loadSettings() {
   setVal("set-review.provider", "review.provider");
   setVal("set-review.model", "review.model");
   setVal("set-review.timeout_seconds", "review.timeout_seconds");
+  setVal("set-crisis.intent_enabled", "crisis.intent_enabled", true);
+  setVal("set-crisis.judge1.provider", "crisis.judge1.provider");
+  setVal("set-crisis.judge1.model", "crisis.judge1.model");
+  setVal("set-crisis.judge2.provider", "crisis.judge2.provider");
+  setVal("set-crisis.judge2.model", "crisis.judge2.model");
+  setVal("set-crisis.intent_timeout_seconds", "crisis.intent_timeout_seconds");
   setVal("set-embedding.enabled", "embedding.enabled", true);
   setVal("set-embedding.provider", "embedding.provider");
   setVal("set-embedding.model", "embedding.model");
@@ -802,6 +832,18 @@ document.querySelectorAll("[data-save]").forEach(btn => btn.addEventListener("cl
       toast("已保存");
     } else if (tab === "review") {
       await saveSettings([["set-review.enabled", "review.enabled", true], ["set-review.provider", "review.provider"], ["set-review.model", "review.model"], ["set-review.timeout_seconds", "review.timeout_seconds"]]);
+    } else if (tab === "crisis-intent") {
+      settings = await api("/api/v1/admin/settings", { method: "POST", body: JSON.stringify({ settings: {
+        "crisis.intent_enabled": $("set-crisis.intent_enabled").checked ? "1" : "0",
+        "crisis_judge1.entry": $("set-crisis_judge1.entry").value,
+        "crisis_judge2.entry": $("set-crisis_judge2.entry").value,
+        "crisis.judge1.provider": $("set-crisis.judge1.provider").value,
+        "crisis.judge1.model": $("set-crisis.judge1.model").value,
+        "crisis.judge2.provider": $("set-crisis.judge2.provider").value,
+        "crisis.judge2.model": $("set-crisis.judge2.model").value,
+        "crisis.intent_timeout_seconds": $("set-crisis.intent_timeout_seconds").value,
+      }})});
+      toast("已保存");
     } else if (tab === "embedding") {
       await saveSettings([["set-embedding.enabled", "embedding.enabled", true], ["set-embedding.provider", "embedding.provider"], ["set-embedding.model", "embedding.model"], ["set-embedding.timeout_seconds", "embedding.timeout_seconds"]]);
     } else if (tab === "smtp") {

@@ -128,6 +128,15 @@ configured on our server. The providers our server can use are
 SiliconFlow (硅基流动), Alibaba Cloud Qwen / DashScope (阿里云千问),
 Tencent Hunyuan (腾讯混元), Zhipu GLM (智谱) and DeepInfra. Your email address,
 password and date of birth are not sent to the LLM provider.</li>
+<li><strong>Crisis-intent check.</strong> Explicit self-harm
+expression receives the fixed crisis template directly and is not
+sent to any model. Only for an ambiguous sensitive word is a minimal
+de-identified snippet (the matching sentence and neighbours) sent in
+parallel to two LLM providers (different providers and models) to
+judge intent; both must judge it harmless, otherwise — including any
+disagreement or failure — you receive the crisis template. Only the
+verdict, judge names and aggregate counters are kept; no email or
+date of birth is sent.</li>
 <li><strong>Safety review of AI replies.</strong> Before an AI reply
 is delivered, the reply draft and a summary of the character's
 fixed setting are sent to an LLM provider — one of the same
@@ -245,7 +254,7 @@ reflected in the app's privacy summary.</p>
 订阅状态及安全日志（IP 与时间）。生成回信时，信件、相关记忆与
 昵称会发送给服务器配置的大模型服务商（硅基流动、阿里云千问、
 腾讯混元、智谱、DeepInfra 之一）；邮箱、密码、出生日期不会发给大模型服务商。
-回信交付前，回信草稿与人物定稿摘要会发送给上述大模型服务商之一（可能与生成回信的服务商或模型不同）做自动安全审核（身份/关系边界、编造经历、专业建议边界）；你的来信、记忆、邮箱与出生日期不会发给审核服务商，审核结果只保留聚合计数、不存草稿与审核理由，审核无法完成时回信暂停重试、绝不未经审核发送。为召回相关记忆，记忆短文本与来信文本可能不带邮箱、设备编号与人物标识，发送给向量服务商（硅基流动 / DeepInfra BAAI/bge-m3 或阿里云千问 text-embedding-v4）生成数字向量；向量加密存于本服务器、仅用于为该人物排序你的记忆。高敏感记忆与来信（健康、情绪、家庭矛盾、危机相关）不发送向量化，该次召回走关键词匹配。你可在 App 内按人物关闭云端向量：关闭后停止新请求、回退关键词召回，已存向量默认删除（你明确选择保留除外）。删除记忆或注销账号会删除本服务器的向量，但无法撤回服务商已处理的数据，其保留按服务商条款。
+明确自伤表达直接回固定危机模板、不发送给任何模型；仅歧义敏感词时，命中句及邻句的最小去标识片段会并行发送给上述服务商中的两家（不同供应商、不同模型）判断意图，两家都判无害才正常往来，任一判危机、不一致或判断无法完成则回危机模板与热线。只留判定结果、判断模型名与聚合计数，邮箱与出生日期不发送。回信交付前，回信草稿与人物定稿摘要会发送给上述大模型服务商之一（可能与生成回信的服务商或模型不同）做自动安全审核（身份/关系边界、编造经历、专业建议边界）；你的来信、记忆、邮箱与出生日期不会发给审核服务商，审核结果只保留聚合计数、不存草稿与审核理由，审核无法完成时回信暂停重试、绝不未经审核发送。为召回相关记忆，记忆短文本与来信文本可能不带邮箱、设备编号与人物标识，发送给向量服务商（硅基流动 / DeepInfra BAAI/bge-m3 或阿里云千问 text-embedding-v4）生成数字向量；向量加密存于本服务器、仅用于为该人物排序你的记忆。高敏感记忆与来信（健康、情绪、家庭矛盾、危机相关）不发送向量化，该次召回走关键词匹配。你可在 App 内按人物关闭云端向量：关闭后停止新请求、回退关键词召回，已存向量默认删除（你明确选择保留除外）。删除记忆或注销账号会删除本服务器的向量，但无法撤回服务商已处理的数据，其保留按服务商条款。
 验证码邮件经邮件服务商（目前为 Resend）发送。传输加密，信件与
 记忆在服务端加密保存，管理员日常只能看汇总数字，解密查看须用
 密钥文件并强制记审计日志。我们不出售数据、不投放广告。结束关系

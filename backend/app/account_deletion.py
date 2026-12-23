@@ -207,6 +207,13 @@ def _hard_delete_account(device_id: str, email: str) -> dict[str, int]:
                     f"DELETE FROM review_attempts WHERE letter_id IN ({marks})",
                     letter_ids)
                 counts["review_attempts"] = cur.rowcount
+            if _table_exists(conn, "crisis_intent_verdicts") \
+                    and letter_ids:
+                marks = ",".join("?" * len(letter_ids))
+                cur = conn.execute(
+                    "DELETE FROM crisis_intent_verdicts"
+                    f" WHERE letter_id IN ({marks})", letter_ids)
+                counts["crisis_intent_verdicts"] = cur.rowcount
             for table in _MEMORY_CHILD_TABLES:
                 if _table_exists(conn, table):
                     cur = conn.execute(

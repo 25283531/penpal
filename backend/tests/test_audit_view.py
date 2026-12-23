@@ -332,7 +332,7 @@ def test_cli_view_writes_same_audit_log(monkeypatch, capsys):
     monkeypatch.setenv("PENPAL_ADMIN_PASSWORD", ADMIN_PASSWORD)
     rc = audit_view.main(["--letter-id", str(letter["id"]),
                           "--reason", "用户申诉", "--operator", "tester",
-                          "--decryption-key", _test_key()])
+                          f"--decryption-key={_test_key()}"])
     assert rc == 0
     out = capsys.readouterr().out
     assert "AUDIT-CLI-55dd-原文" in out
@@ -377,7 +377,7 @@ def test_cli_wrong_key_refused_and_audited(monkeypatch, capsys):
     monkeypatch.setenv("PENPAL_ADMIN_PASSWORD", ADMIN_PASSWORD)
     rc = audit_view.main(["--letter-id", str(letter["id"]),
                           "--reason", "执法检查",
-                          "--decryption-key", _wrong_key()])
+                          f"--decryption-key={_wrong_key()}"])
     assert rc == 2
     out = capsys.readouterr().out
     assert "AUDIT-CLI-99cc-原文" not in out
@@ -391,7 +391,7 @@ def test_cli_other_reason_without_note_refused_no_audit(monkeypatch, capsys):
     monkeypatch.setenv("PENPAL_ADMIN_PASSWORD", ADMIN_PASSWORD)
     rc = audit_view.main(["--letter-id", str(letter["id"]),
                           "--reason", "其他",
-                          "--decryption-key", _test_key()])
+                          f"--decryption-key={_test_key()}"])
     assert rc == 2
     assert len(database.list_audit_logs(letter_id=letter["id"])) == before
 

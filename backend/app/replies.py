@@ -18,7 +18,7 @@ without a real generated reply.
 import logging
 from datetime import date, datetime, timezone
 
-from . import crisis, database, eligibility, evolution
+from . import crisis, crisis_intent, database, eligibility, evolution
 from .content_filter import (
     boundary_instruction, classify_user_letter, validate_reply)
 from .context import build_reply_context_with_memories, cited_memory_ids
@@ -249,7 +249,10 @@ def process_due_replies(device_id: str, day: str | None = None,
         # device). Also covers crisis letters queued before this
         # protocol shipped. Consolidation is skipped below so the
         # crisis content is not distilled into persona memory.
-        is_crisis = crisis.detect_crisis(letter["text"])
+        # Dual-model intent adjudication (persisted verdict reused;
+        # legacy queued letters adjudicated now). Fail-closed:
+        # judge failure -> crisis template, never free generation.
+        is_crisis = crisis_intent.assess_letter(letter)
         if is_crisis:
             reply = deliver_crisis_reply(device_id, letter, char["name"])
             if reply is None:

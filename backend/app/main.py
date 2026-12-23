@@ -59,7 +59,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, FileResponse, HTMLResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 
-from . import (account_deletion, admin, billing, crisis, database,
+from . import (account_deletion, admin, billing, crisis,
+               crisis_intent, database,
                email_auth, evolution, public_pages, scheduler, tombstones)
 from .auth import (
     get_current_device, get_optional_device, issue_token, verify_token,
@@ -1334,11 +1335,15 @@ def get_character(character_id: str, lang: str | None = None,
 
 @app.post("/api/v1/letters", status_code=status.HTTP_201_CREATED)
 def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
-    # Crisis detection runs BEFORE every business-rule rejection:
-    # if this letter is refused (anonymous, unanswered letter, daily
-    # cap, locked character, slot limit), the error response still
-    # carries crisis_resources so help information reaches the user.
-    is_crisis = crisis.detect_crisis(body.text)
+    # Sensitive-phrase gate runs BEFORE every business-rule
+    # rejection: if this letter is refused (anonymous, unanswered
+    # letter, daily cap, locked character, slot limit), the error
+    # response still carries crisis_resources so help information
+    # reaches the user. The dual-model intent adjudication runs
+    # only after all business rules pass (below), so a refused
+    # letter's text is never sent to the judges.
+    keyword_hit = crisis.detect_crisis(body.text)
+    is_crisis = keyword_hit
     crisis_extra = (
         {"crisis_resources": crisis.crisis_resources(
             language=detect_language(body.text))} if is_crisis else None
@@ -1399,6 +1404,15 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
             raise ApiError(409, "active_character_limit", str(e), extra=crisis_extra) from e
 
     is_first = database.count_user_letters(device_id, character_id) == 0
+    # Dual-model crisis-intent adjudication: a sensitive-phrase hit
+    # is judged in parallel by two judges on different providers /
+    # models in ONE parallel round; only both-harmless clears it
+    # (one-veto, no reason-exchange round). Any failure is crisis
+    # (fail-closed template below).
+    intent_result = None
+    if keyword_hit:
+        intent_result = crisis_intent.assess(body.text.strip())
+        is_crisis = intent_result.crisis
     # Crisis protocol: explicit self-harm / suicidal expression gets
     # the fixed template reply SYNCHRONOUSLY below (no waiting for
     # the hourly scheduler), and the resources are also returned in
@@ -1411,6 +1425,11 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
     letter = database.create_user_letter(
         device_id, character_id, body.text.strip(), due.isoformat(), is_first,
     )
+    if intent_result is not None:
+        try:
+            crisis_intent.record_verdict(letter["id"], intent_result)
+        except Exception:
+            logger.exception("crisis intent verdict persist failed")
     # Written to = open forever (never re-locks when a subscription
     # ends). Record the grant explicitly as well as deriving it from
     # letter history, so the source is auditable.

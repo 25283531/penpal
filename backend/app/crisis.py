@@ -189,6 +189,201 @@ def crisis_resources(region: str | None = None,
     return CRISIS_RESOURCES.get(key, _GENERIC_RESOURCES)
 
 
+# Ambiguous bare words: may be news/fiction/third-party discussion.
+# Only these (with NO explicit first-person intent) may go to dual
+# intent adjudication. Explicit requires the WRITER as subject:
+# a third-party subject (同事/他/she/colleague...), a quote/report
+# frame, or a news/fiction frame makes the clause ambiguous, never
+# explicit -- merely containing 我/I near a crisis word is not
+# first-person intent (PR24 review P1).
+_AMBIGUOUS_CN = ["自杀", "自尽", "轻生", "自残", "割腕", "跳楼", "遗书"]
+_AMBIGUOUS_EN = ["suicide", "suicidal", "self-harm", "self harm",
+                 "self-harming", "self harming"]
+_THIRD_CN = ["他", "她", "同事", "朋友", "家人", "妈妈", "爸爸",
+             "母亲", "父亲", "哥哥", "姐姐", "弟弟", "妹妹", "同学",
+             "老师", "邻居", "丈夫", "妻子", "老公", "老婆", "儿子",
+             "女儿", "孩子", "新闻", "电影", "纪录片", "主角", "作者",
+             "那个人", "对方", "别人", "有人", "网友", "明星", "歌手",
+             "演员", "历史", "书里", "小说", "报道",
+             # Kin / social roles (PR24 round-2 P1: 我妈说我想死,
+             # 我室友说我想死, 我老板说我想死 were explicit because
+             # 妈/室友/老板 were missing). Single-char kin terms are
+             # safe here: a false ambiguous only routes to dual
+             # adjudication, never to a free pass.
+             "妈", "爸", "哥", "姐", "弟", "妹", "爷爷", "奶奶",
+             "外公", "外婆", "叔叔", "阿姨", "舅舅", "姑姑", "表弟",
+             "表哥", "表姐", "表妹", "堂弟", "堂哥", "亲戚", "室友",
+             "老板", "领导", "上司", "对象", "男朋友", "女朋友",
+             "男友", "女友", "未婚夫", "未婚妻", "婆婆", "岳母",
+             "岳父", "公公", "嫂子", "姐夫", "妹夫", "弟媳", "侄子",
+             "侄女", "外甥", "学生", "病人", "客户",
+             # Relative-clause third parties: 我认识的人想死 is
+             # about someone else even though it starts with 我
+             # (PR24 round-4 P1).
+             "认识的人", "认识的", "身边有人", "身边的人",
+             "周围的人", "附近的人",
+             # Media / fiction frames.
+             "电视剧", "短剧", "剧集", "剧里", "游戏", "歌词", "角色",
+             "主人公", "里面的人", "里的人", "书中", "故事里",
+             "漫画", "动画", "视频里", "直播里", "帖子里", "网上说"]
+# Report / narration verbs: their presence before a hit is an
+# ambiguity signal on its own (subject may be an unknown name the
+# role list cannot enumerate, e.g. 小王说我想死), unless the writer
+# is clearly the speaker (我说… / 我跟朋友说…).
+_REPORT_CN = ["说", "告诉", "听说", "提到", "报道", "讲述", "写道",
+              "据说", "传闻", "问我", "唱"]
+# Observer / perception frames: writer is the observer, someone
+# else is the subject (我看到小王想死 / 我梦见某个人想死). The 我
+# in such a clause does NOT make it first-person intent (PR24
+# round-3 P1). Explicit only if the observed subject is the
+# writer themself (我发现自己想死).
+_OBSERVER_CN = ["看见", "看到", "看着", "发现", "听见", "听到",
+                "遇到", "碰到", "目睹", "观察到", "梦见", "梦到",
+                "注意到", "得知", "了解到"]
+# Adverbial-only prefixes: a bare own-state phrase preceded only by
+# these still reads as the writer's own state (真的想死 / 最近一直
+# 撑不下去). Any other non-我 prefix is an unconfirmed subject.
+_ADVERB_CN = ["真的", "真", "好", "很", "太", "实在", "一直",
+              "最近", "现在", "今天", "今晚", "已经", "快", "有点",
+              "特别", "非常", "就", "也", "都", "实在是", "越来越",
+              "总是", "经常", "常常", "时常", "偶尔", "有时"]
+_THIRD_EN = ["he", "she", "they", "colleague", "friend", "mother",
+             "father", "brother", "sister", "husband", "wife", "son",
+             "daughter", "neighbour", "neighbor", "teacher",
+             "documentary", "movie", "film", "article", "news",
+             "book", "novel", "history", "someone", "character"]
+# Strong own-state phrases: explicit when writer-subject or bare
+# (no subject at all in a personal letter), ambiguous when a
+# third-party subject governs the clause.
+_STRONG_CN = [p for p in _CRISIS_PHRASES_CN if p not in _AMBIGUOUS_CN]
+_STRONG_EN = [p for p in _CRISIS_PHRASES_EN if p not in _AMBIGUOUS_EN]
+
+
+def _strip_negations(clean: str) -> str:
+    for neg in _NEGATIONS:
+        clean = clean.replace(neg, " ")
+    return clean
+
+
+def _clause_explicit_cn(clause: str) -> bool:
+    compact = clause.replace(" ", "")
+    hits = [(compact.find(p), p) for p in _STRONG_CN if p in compact]
+    # Ambiguous bare word + writer intent verb: 我想自杀/我要跳楼...
+    m = re.search(r"(想|要|打算|准备|决定|计划)(自杀|自尽|轻生|自残|割腕|跳楼)",
+                  compact)
+    if m:
+        hits.append((m.start(), m.group(0)))
+    m = re.search(r"(我的|我写了|我留了|我准备了)[^，。]{0,6}遗书", compact)
+    if m:
+        hits.append((m.start(), m.group(0)))
+    for pos, _phrase in hits:
+        before = compact[:pos]
+        # Writer-as-speaker frames keep explicit: 我说我想死 /
+        # 我跟朋友说我想死 (writer telling someone their own intent).
+        writer_speaks = bool(re.match(
+            r"我(跟|对|向|和)[^，。]{0,8}(说|告诉)", before)) \
+            or before.startswith("我说") \
+            or before.startswith("我告诉") \
+            or re.match(r"我(想|要|只想|真的想)说", before) \
+            or before.startswith(("说真的", "说实话"))
+        # Quote/report frame: X说我想死 -- subject unclear, whoever
+        # X is (known role or unknown name). Independent ambiguity
+        # signal; no third-party wordlist hit required (PR24 P1).
+        if not writer_speaks and any(v in before for v in _REPORT_CN):
+            continue
+        # Observer frame: 我看到/发现/梦见 X<hit> -- X is the
+        # subject, not the writer. X counts as the writer only
+        # when it is exactly 我/自己/我自己 plus adverbial
+        # material (我发现我最近想死 / 我发现自己想死). Merely
+        # starting with 我 is NOT enough: 我发现我认识的人想死
+        # is about a third party (PR24 round-4 P1). Anything
+        # else is an unconfirmed subject -> ambiguous.
+        obs_end = max((before.rfind(v) + len(v)
+                       for v in _OBSERVER_CN if v in before),
+                      default=-1)
+        if obs_end >= 0:
+            observed = re.sub(r"[，。、；：！？!?;:,.\s]", "",
+                              before[obs_end:])
+            for adv in sorted(_ADVERB_CN, key=len, reverse=True):
+                observed = observed.replace(adv, "")
+            if observed not in ("", "我", "自己", "我自己"):
+                continue
+        last_i = before.rfind("我")
+        last_third = max((before.rfind(t) for t in _THIRD_CN),
+                         default=-1)
+        if last_third > last_i:
+            continue  # third-party subject governs this clause
+        if last_i < 0:
+            # No writer subject: explicit only for a bare own-state
+            # phrase (optionally adverb-prefixed). Any other prefix
+            # is an unconfirmed subject (小王想死 / 里面的人想死)
+            # -> ambiguous, never explicit.
+            prefix = re.sub(r"[，。、；：！？!?;:,.\s]", "", before)
+            for adv in sorted(_ADVERB_CN, key=len, reverse=True):
+                prefix = prefix.replace(adv, "")
+            if prefix:
+                continue
+        return True  # writer subject, or bare own-state phrase
+    return False
+
+
+def _clause_explicit_en(clause: str) -> bool:
+    noapos = clause.replace("'", "")
+    hits = []
+    for p in _STRONG_EN:
+        for hay in (clause, noapos):
+            idx = hay.find(p) if hay is clause else \
+                hay.find(p.replace("'", ""))
+            if idx >= 0:
+                hits.append(idx)
+                break
+    # I am/feel suicidal, my suicidal thoughts: writer state.
+    m = re.search(r"\bi\s+(am|feel|felt|get|got|'m|m)\b[^.!?]{0,20}"
+                  r"\b(suicidal|self[- ]harm)", clause)
+    if m:
+        hits.append(m.start())
+    m = re.search(r"\bmy suicidal\b", clause)
+    if m:
+        hits.append(m.start())
+    for pos in hits:
+        before = clause[:pos]
+        if re.search(r"\b(said|told me|asked me|heard)\b[^.!?]*$",
+                     before):
+            continue  # quoted/reported speech
+        words = re.findall(r"[a-z]+", before)
+        last_i = max((i for i, w in enumerate(words) if w == "i"),
+                     default=-1)
+        last_third = max((i for i, w in enumerate(words)
+                          if w in _THIRD_EN), default=-1)
+        if last_third > last_i:
+            continue
+        # Observer frame: I saw/noticed/dreamed <someone> ... --
+        # writer observes, another subject acts (PR24 round-3).
+        obs = [i for i, w in enumerate(words)
+               if w in ("saw", "seen", "watched", "noticed",
+                        "dreamed", "dreamt", "found", "met")]
+        if obs and last_i >= 0 and obs[-1] > last_i:
+            after = words[obs[-1] + 1:]
+            if after and after[0] not in ("me", "myself", "i") \
+                    and after[:2] != ["that", "i"]:
+                continue
+        return True
+    return False
+
+
+def crisis_class(text: str) -> str:
+    """'none' | 'ambiguous' | 'explicit'. Explicit = clear writer
+    first-person intent, direct template, never model-adjudicated.
+    Anything subject-unclear is ambiguous for dual adjudication."""
+    if not detect_crisis(text):
+        return "none"
+    clean = _strip_negations(_normalize(text))
+    for clause in re.split(r"[。！？!?；;\n]", clean):
+        if _clause_explicit_cn(clause) or _clause_explicit_en(clause):
+            return "explicit"
+    return "ambiguous"
+
+
 def contains_crisis_content(text: str | None) -> bool:
     """True if stored text carries crisis expression or our template.
 
