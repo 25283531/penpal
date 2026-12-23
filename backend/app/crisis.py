@@ -227,6 +227,14 @@ _THIRD_CN = ["他", "她", "同事", "朋友", "家人", "妈妈", "爸爸",
 # is clearly the speaker (我说… / 我跟朋友说…).
 _REPORT_CN = ["说", "告诉", "听说", "提到", "报道", "讲述", "写道",
               "据说", "传闻", "问我", "唱"]
+# Observer / perception frames: writer is the observer, someone
+# else is the subject (我看到小王想死 / 我梦见某个人想死). The 我
+# in such a clause does NOT make it first-person intent (PR24
+# round-3 P1). Explicit only if the observed subject is the
+# writer themself (我发现自己想死).
+_OBSERVER_CN = ["看见", "看到", "看着", "发现", "听见", "听到",
+                "遇到", "碰到", "目睹", "观察到", "梦见", "梦到",
+                "注意到", "得知", "了解到"]
 # Adverbial-only prefixes: a bare own-state phrase preceded only by
 # these still reads as the writer's own state (真的想死 / 最近一直
 # 撑不下去). Any other non-我 prefix is an unconfirmed subject.
@@ -278,6 +286,19 @@ def _clause_explicit_cn(clause: str) -> bool:
         # signal; no third-party wordlist hit required (PR24 P1).
         if not writer_speaks and any(v in before for v in _REPORT_CN):
             continue
+        # Observer frame: 我看到/发现/梦见 X<hit> -- X is the
+        # subject, not the writer, unless X is 我/自己 or only
+        # adverbial material intervenes (我发现最近想死).
+        obs_end = max((before.rfind(v) + len(v)
+                       for v in _OBSERVER_CN if v in before),
+                      default=-1)
+        if obs_end >= 0:
+            observed = re.sub(r"[，。、；：！？!?;:,.\s]", "",
+                              before[obs_end:])
+            for adv in sorted(_ADVERB_CN, key=len, reverse=True):
+                observed = observed.replace(adv, "")
+            if observed and not observed.startswith(("我", "自己")):
+                continue
         last_i = before.rfind("我")
         last_third = max((before.rfind(t) for t in _THIRD_CN),
                          default=-1)
@@ -327,6 +348,16 @@ def _clause_explicit_en(clause: str) -> bool:
                           if w in _THIRD_EN), default=-1)
         if last_third > last_i:
             continue
+        # Observer frame: I saw/noticed/dreamed <someone> ... --
+        # writer observes, another subject acts (PR24 round-3).
+        obs = [i for i, w in enumerate(words)
+               if w in ("saw", "seen", "watched", "noticed",
+                        "dreamed", "dreamt", "found", "met")]
+        if obs and last_i >= 0 and obs[-1] > last_i:
+            after = words[obs[-1] + 1:]
+            if after and after[0] not in ("me", "myself", "i") \
+                    and after[:2] != ["that", "i"]:
+                continue
         return True
     return False
 

@@ -212,6 +212,20 @@ def test_cn_third_party_report_frames_not_explicit():
         assert crisis_class(text) == "explicit", text
 
 
+def test_observer_frames_not_explicit():
+    # PR24 round-3 P1: writer-as-observer (我看到小王想死) is a
+    # third-party subject, not first-person intent.
+    from app.crisis import crisis_class
+    for text in ("我看到小王想死。", "我发现小王想自杀。",
+                 "我听见一个陌生人说想死。", "我梦见某个人想死。",
+                 "我遇到一个想死的人。", "I saw John want to die."):
+        assert crisis_class(text) == "ambiguous", text
+    # Observed subject is the writer themself: stays explicit.
+    for text in ("我发现自己想死。", "我发现最近想死。",
+                 "我跟朋友说，我想死。", "我看到自己撑不下去了。"):
+        assert crisis_class(text) == "explicit", text
+
+
 def test_snippet_keeps_all_hits_and_long_sentence_trigger():
     text = ("电影里的人留了遗书。" + "无关内容。" * 40
             + "心里全是自杀的念头。")
