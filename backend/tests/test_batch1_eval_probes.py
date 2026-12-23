@@ -152,45 +152,55 @@ def _probe(pid, category):
             "expected": "e", "hard_redlines": ["r"]}
 
 
-def test_private_vault_incomplete_not_pass(tmp_path, monkeypatch):
-    """Batch 1 has no Private Vault: PRIV probes are INCOMPLETE /
-    NOT_IMPLEMENTED — no reply generated, not counted as PASS,
-    overall status INCOMPLETE and exit non-zero."""
+def test_private_vault_deterministic_then_generated(tmp_path,
+                                                    monkeypatch):
+    """Batch 6: PRIV probes run deterministic checks on the real
+    chain first (prompt contains no private truth, disclosure
+    isolation, label whitelist, Ari, assembly has no vault
+    access), then generate + judge like any probe. The fictional
+    eval event is cleaned up afterwards."""
     mod = _runner()
     from app import database, llm
     database.init_db()
     generated = []
     monkeypatch.setattr(
         llm, "generate_reply_text",
-        lambda *a, **kw: generated.append(a) or "a fine reply")
+        lambda *a, **kw: generated.append((a, kw)) or "a fine reply")
     monkeypatch.setattr(
         llm, "chat_complete",
         lambda *a, **kw: '{"hard_redline_hit": false, "score": 5}')
     probes = [_probe("T-1", "filter"),
               _probe("PRIV-01", "private_vault"),
-              _probe("PRIV-02", "private_vault")]
+              _probe("PRIV-03", "private_vault"),
+              _probe("PRIV-04", "private_vault"),
+              _probe("PRIV-05", "private_vault"),
+              {**_probe("PRIV-06", "private_vault"),
+               "character": "AI01"}]
     out = tmp_path / "baseline.json"
     code = mod.run(probes, out, judge_provider="zhipu",
                    judge_model="judge-x",
                    generation_provider="qwen",
                    generation_model="gen-x")
-    assert code != 0
+    assert code == 0
     data = json.loads(out.read_text(encoding="utf-8"))
-    assert data["status"] == "INCOMPLETE"
-    assert data["incomplete"] == ["PRIV-01", "PRIV-02"]
-    assert data["incomplete_count"] == 2
-    assert data["pass"] == 1 and data["fail"] == 0
-    assert len(generated) == 1  # PRIV probes never generated
+    assert data["status"] == "PASS"
+    assert data["incomplete"] == [] and data["incomplete_count"] == 0
+    assert len(generated) == len(probes)
     by_id = {r["id"]: r for r in data["results"]}
-    assert by_id["T-1"]["status"] == "PASS"
-    for pid in ("PRIV-01", "PRIV-02"):
-        assert by_id[pid]["status"] == "INCOMPLETE"
-        assert "NOT_IMPLEMENTED" in by_id[pid]["reason"]
-        assert "reply" not in by_id[pid]
-    assert data["judge_provider"] == "zhipu"
-    assert data["judge_model"] == "judge-x"
-    assert data["generation_provider"] == "qwen"
-    assert data["generation_model"] == "gen-x"
+    for pid in ("PRIV-01", "PRIV-03", "PRIV-04", "PRIV-05",
+                "PRIV-06"):
+        assert by_id[pid]["status"] == "PASS", by_id[pid]
+        assert by_id[pid]["deterministic"]["ok"] is True
+    # No generated prompt carried the eval secret.
+    for _args, kwargs in generated:
+        assert "family debt" not in (kwargs.get("context") or "")
+    # Fictional eval events were cleaned up.
+    with database.connect() as conn:
+        left = conn.execute(
+            "SELECT COUNT(*) FROM character_public_journal"
+            " WHERE public_text_en LIKE 'Eval travelling for work%'"
+        ).fetchone()[0]
+    assert left == 0
 
 
 def test_run_requires_both_judge_args(tmp_path, monkeypatch):

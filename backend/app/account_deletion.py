@@ -54,7 +54,7 @@ and is unreachable because the device and user rows are gone.
 """
 import sqlite3
 
-from . import database, tombstones
+from . import database, journal, tombstones
 
 # Batch 2 memory child tables, in composite-FK dependency order:
 # usage/sources/correction/control/anchor reference memories,
@@ -236,6 +236,15 @@ def _hard_delete_account(device_id: str, email: str) -> dict[str, int]:
                     "DELETE FROM memory_subjects WHERE device_id = ?",
                     (device_id,))
                 counts["memory_subjects"] = cur.rowcount
+            # Batch 6 journal per-device rows: disclosure, usage,
+            # and private guards bound to this owner die with the
+            # account. Character-global public journal / base state
+            # / global behavior and the Private Vault are character
+            # data, not user data, and stay. Tombstone replay of
+            # this erase keeps a backup restore from resurrecting
+            # the deleted disclosure/usage rows.
+            counts.update(journal.delete_device_journal_data(
+                conn, device_id))
             for table in _DEVICE_TABLES:
                 cur = conn.execute(
                     f"DELETE FROM {table} WHERE device_id = ?",

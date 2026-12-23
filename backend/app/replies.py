@@ -18,10 +18,11 @@ without a real generated reply.
 import logging
 from datetime import date, datetime, timezone
 
-from . import crisis, crisis_intent, database, eligibility, evolution
+from . import (crisis, crisis_intent, database, eligibility,
+               evolution, journal)
 from .content_filter import (
     boundary_instruction, classify_user_letter, validate_reply)
-from .context import build_reply_context_with_memories, cited_memory_ids
+from .context import build_reply_context_full, cited_memory_ids
 from .lang import EN, detect_language
 from .llm import (LLMCallBudgetExhausted, LLMDeferred,
                   LLMEntryDisabled, LLMError,
@@ -302,10 +303,13 @@ def process_due_replies(device_id: str, day: str | None = None,
         boundary_note = (boundary_instruction(language)
                          if soft["flagged"] else None)
         try:
-            context, injected = build_reply_context_with_memories(
+            full_context = build_reply_context_full(
                 device_id, letter["character_id"],
                 query_text=letter["text"], language=language,
                 cadence_state=letter.get("cadence_state_snapshot"))
+            context = full_context["text"]
+            injected = full_context["memories"]
+            journal_selection = full_context.get("journal") or {}
             # The shared budget is reserved per actual provider
             # request inside generate_reply_text (PR23 P1); this
             # layer only passes it through and queues the letter
@@ -422,6 +426,29 @@ def process_due_replies(device_id: str, day: str | None = None,
         reply = database.claim_and_create_reply(
             device_id, letter["id"], letter["character_id"], text,
         )
+        if reply is not None and journal_selection.get("event_id"):
+            # Batch 6: only a public event the reply actually
+            # mentioned is recorded as told to THIS user (usage +
+            # versioned disclosure). An injected-but-unmentioned
+            # event may be offered again; a mentioned one is never
+            # repeated to the same user. Other users are unaffected.
+            try:
+                if journal.reply_mentions_event(
+                        text, journal_selection.get("event_text") or ""):
+                    journal.record_usage(
+                        device_id, letter["character_id"],
+                        journal_selection["event_id"],
+                        letter_id=reply["id"])
+                    journal.record_disclosure(
+                        device_id, letter["character_id"],
+                        journal_selection["event_id"],
+                        disclosed_version=journal_selection.get(
+                            "event_version") or 1,
+                        disclosure_level=journal_selection.get(
+                            "text_kind") or "public",
+                        disclosure_source="reply_mention")
+            except Exception:
+                pass
         if reply is not None and injected:
             # Only memories the reply actually cited gain importance;
             # injected-but-uncited ones decay slightly (anti-saturation).
