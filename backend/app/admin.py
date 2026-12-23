@@ -551,7 +551,8 @@ def _validate_settings(values: dict) -> dict[str, str]:
     # entry, is rejected at save time instead of failing closed
     # at runtime.
     role_keys = ("generation.entry", "review.entry",
-                 "embedding.entry", "rerank.entry")
+                 "embedding.entry", "rerank.entry",
+                 "crisis_judge1.entry", "crisis_judge2.entry")
     if "llm.models_json" in cleaned or any(
             k in cleaned for k in role_keys):
         from . import model_registry
