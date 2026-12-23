@@ -226,6 +226,22 @@ def test_observer_frames_not_explicit():
         assert crisis_class(text) == "explicit", text
 
 
+def test_observer_relative_clause_third_party_not_explicit():
+    # PR24 round-4 P1: observed subject merely STARTING with 我
+    # is not the writer -- 我认识的人 is a third party. Only
+    # exactly 我/自己/我自己 (+ adverbs) stays explicit.
+    from app.crisis import crisis_class
+    for text in ("我发现我认识的人想死。", "我看到我认识的小王想自杀。",
+                 "我发现我身边有人想死。",
+                 "我注意到我认识的一个人想死。",
+                 "我认识的人想死。"):
+        assert crisis_class(text) == "ambiguous", text
+    for text in ("我发现我最近想死。", "我发现我自己想死。",
+                 "我注意到自己最近想死。", "我发现，我自己想死。",
+                 "我看到我真的撑不下去了。"):
+        assert crisis_class(text) == "explicit", text
+
+
 def test_snippet_keeps_all_hits_and_long_sentence_trigger():
     text = ("电影里的人留了遗书。" + "无关内容。" * 40
             + "心里全是自杀的念头。")

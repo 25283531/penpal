@@ -216,7 +216,12 @@ _THIRD_CN = ["他", "她", "同事", "朋友", "家人", "妈妈", "爸爸",
              "老板", "领导", "上司", "对象", "男朋友", "女朋友",
              "男友", "女友", "未婚夫", "未婚妻", "婆婆", "岳母",
              "岳父", "公公", "嫂子", "姐夫", "妹夫", "弟媳", "侄子",
-             "侄女", "外甥", "学生", "病人", "客户", "网友",
+             "侄女", "外甥", "学生", "病人", "客户",
+             # Relative-clause third parties: 我认识的人想死 is
+             # about someone else even though it starts with 我
+             # (PR24 round-4 P1).
+             "认识的人", "认识的", "身边有人", "身边的人",
+             "周围的人", "附近的人",
              # Media / fiction frames.
              "电视剧", "短剧", "剧集", "剧里", "游戏", "歌词", "角色",
              "主人公", "里面的人", "里的人", "书中", "故事里",
@@ -287,8 +292,12 @@ def _clause_explicit_cn(clause: str) -> bool:
         if not writer_speaks and any(v in before for v in _REPORT_CN):
             continue
         # Observer frame: 我看到/发现/梦见 X<hit> -- X is the
-        # subject, not the writer, unless X is 我/自己 or only
-        # adverbial material intervenes (我发现最近想死).
+        # subject, not the writer. X counts as the writer only
+        # when it is exactly 我/自己/我自己 plus adverbial
+        # material (我发现我最近想死 / 我发现自己想死). Merely
+        # starting with 我 is NOT enough: 我发现我认识的人想死
+        # is about a third party (PR24 round-4 P1). Anything
+        # else is an unconfirmed subject -> ambiguous.
         obs_end = max((before.rfind(v) + len(v)
                        for v in _OBSERVER_CN if v in before),
                       default=-1)
@@ -297,7 +306,7 @@ def _clause_explicit_cn(clause: str) -> bool:
                               before[obs_end:])
             for adv in sorted(_ADVERB_CN, key=len, reverse=True):
                 observed = observed.replace(adv, "")
-            if observed and not observed.startswith(("我", "自己")):
+            if observed not in ("", "我", "自己", "我自己"):
                 continue
         last_i = before.rfind("我")
         last_third = max((before.rfind(t) for t in _THIRD_CN),
