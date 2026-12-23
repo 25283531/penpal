@@ -68,6 +68,13 @@ CI (`.github/workflows/website.yml`) runs build + check on PRs touching
      root-domain URLs. This site only links to those paths.
    - API paths stay separate from website paths; no API behaviour change.
    - After the domain-zone transfer, re-verify Tunnel routes.
+   - **Pre-launch verification (required):** before the root-domain URLs
+     are submitted to Play or published anywhere, verify from outside
+     that `https://slowfriend.app/privacy` and
+     `https://slowfriend.app/delete-account` (and the `www` equivalents)
+     return HTTP 200 with the correct page content, e.g.
+     `curl -I https://slowfriend.app/privacy`. Until that check passes,
+     keep using the live `api.slowfriend.app` URLs for Play.
 4. **CTA link.** Replace "Coming soon" only when the closed-testing
    link is real.
 5. **Prices.** Add numbers only from the Play store listing.

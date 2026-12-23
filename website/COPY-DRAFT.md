@@ -32,25 +32,25 @@ CTA 未就绪只写即将开放；价格只写结构；不编造用户数/评价
 **EN** — H2: Instant messages made us fast. Letters make us honest.
 A chat bubble rewards the quick reply. A letter rewards the true one. When you know the answer will take days, you stop performing and start saying what you actually mean.
 Slowfriend keeps that rhythm on purpose: write, wait, receive. The waiting is not a delay to apologise for — it is the part that makes the reply feel like it travelled to you.
-Rhythm: Write (one long letter, up to about 1,200 words; no threads, no typing dots) → Wait (first reply in about an hour) → Receive (then every three days free, daily for members; never instant, by design).
+Rhythm: Write (one long letter, up to 6,000 characters, about 1,200 words; no threads, no typing dots) → Wait (first reply in about an hour) → Receive (then every three days free, daily for members; never instant, by design).
 
 **中文** — H2：即时消息让我们变快。信，让我们说真话。
 聊天框奖励回复得快的人。信奖励说真话的人。当你知道答案要等几天，你就不再表演，开始说你真正想说的。
 Slowfriend 故意保留这个节奏：写—等—回。等待不是需要道歉的延迟——正是它让回信感觉像专程寄到你手里。
-节奏：写（一封长信，最多 2000 字；没有话题串，没有“对方正在输入”）→ 等（首封回信约 1 小时）→ 收（此后免费每 3 天、会员每天；永不即时，这是刻意的设计）。
+节奏：写（一封长信，最多 2000 个非空白字符；没有话题串，没有“对方正在输入”）→ 等（首封回信约 1 小时）→ 收（此后免费每 3 天、会员每天；永不即时，这是刻意的设计）。
 
 ## Pen pals / 笔友们
 
 **EN** — H2: Twenty-one correspondents, none of them human.
 Twenty fictional adults from seven regions, plus Ari — an AI companion who does not pretend otherwise. Every card is labelled, because a slow letter deserves an honest envelope.
 Card labels: 20 × "AI virtual character"; Ari: "Ari · an AI companion, not a human pen pal".
-Note: Portraits are AI-generated images of fictional people. Photo files join this page in the release build; the stamps above are placeholders, not portraits.
+Note: Portraits are AI-generated images of fictional people, shown on the cards above.
 （21 人姓名/年龄/职业/城市/motto 见 `src/data/characters.json` 快照，源自 characters.py @ e5bad8d。）
 
 **中文** — H2：二十一位通信者，没有一位是真人。
 二十位来自七个地区的虚构成年人，外加 Ari——一位不假装自己是人类的 AI 知己。每张卡片都有标注，因为慢信值得一个诚实的信封。
 卡片标注：20 位「AI 虚拟人物」；Ari：「Ari · 纯 AI 知己（非人类笔友）」。
-注：人物照片为虚构人物的 AI 生成图，将在正式构建时加入本页；上方邮票为占位图，不是人物照片。
+注：人物照片为虚构人物的 AI 生成图，已在上方人物卡中展示。
 
 ## How it works / 如何工作
 
