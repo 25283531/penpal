@@ -49,9 +49,13 @@ overridden by review/crisis/consolidation/embedding entry points.
 Unattributed traffic (eval judge, admin probes) lands under
 ``system:unattributed`` so the wallet total has no blind spot.
 
-Batch 1A is accounting only: no caps, no reservations, no
-degradation (1B/2). A ledger write failure never breaks the model
-call; it is counted in violation_stats for the admin health view.
+Batch 1A is accounting only. Batch 1B adds aggregates and the
+reserve/settle mechanism, but does NOT wire caps into live call
+paths (that is Batch 2): record() maintains daily/letter/site
+aggregates in the same transaction as the ledger row, and
+reserve()/settle()/release()/reclaim_expired() are available for
+Batch 2 to gate optional/failover calls. A ledger write failure
+never breaks the model call; it is counted in violation_stats.
 """
 import contextlib
 import contextvars
@@ -60,7 +64,7 @@ import math
 import re
 import sqlite3
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from . import database
 
@@ -117,6 +121,91 @@ CREATE INDEX IF NOT EXISTS idx_token_usage_principal_day
 CREATE INDEX IF NOT EXISTS idx_token_usage_letter
     ON token_usage_ledger (letter_id);
 """
+
+# Batch 1B aggregates + reservations. Daily/letter totals are the
+# cap口径 (crisis_exempt excluded, kept in its own column);
+# reserved_tokens is in-flight only, never in total. Site daily
+# carries NO personal identifier: account deletion removes the
+# personal rows and never decrements the site total, so a spammer
+# cannot erase the wallet bill by deleting the account.
+# estimated cost is split verified/uncertain: estimated=1 rows
+# (heuristic split) land in cost_estimated, never presented as a
+# verified bill (three-reviewer P2).
+AGG_DDL = """
+CREATE TABLE IF NOT EXISTS token_usage_daily (
+    principal_key TEXT NOT NULL,
+    day TEXT NOT NULL,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    reserved_tokens INTEGER NOT NULL DEFAULT 0,
+    crisis_exempt_tokens INTEGER NOT NULL DEFAULT 0,
+    optional_tokens INTEGER NOT NULL DEFAULT 0,
+    estimated_tokens INTEGER NOT NULL DEFAULT 0,
+    letters INTEGER NOT NULL DEFAULT 0,
+    degraded_count INTEGER NOT NULL DEFAULT 0,
+    cost_verified REAL NOT NULL DEFAULT 0,
+    cost_estimated REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (principal_key, day)
+);
+CREATE TABLE IF NOT EXISTS letter_usage_budget (
+    letter_id INTEGER PRIMARY KEY,
+    principal_key TEXT NOT NULL,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    reserved_tokens INTEGER NOT NULL DEFAULT 0,
+    crisis_exempt_tokens INTEGER NOT NULL DEFAULT 0,
+    degraded_count INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS token_usage_reservation (
+    reservation_id TEXT PRIMARY KEY,
+    principal_key TEXT NOT NULL,
+    device_id TEXT,
+    letter_id INTEGER,
+    day TEXT NOT NULL,
+    chain TEXT NOT NULL,
+    provider TEXT,
+    model TEXT,
+    tier_cap INTEGER,
+    reserved_input_tokens INTEGER NOT NULL,
+    reserved_output_tokens INTEGER NOT NULL,
+    reserved_total_tokens INTEGER NOT NULL,
+    actual_total_tokens INTEGER,
+    status TEXT NOT NULL DEFAULT 'reserved',
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    settled_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_token_usage_reservation_status
+    ON token_usage_reservation (status, expires_at);
+CREATE TABLE IF NOT EXISTS token_usage_site_daily (
+    day TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    chain TEXT NOT NULL,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    requests INTEGER NOT NULL DEFAULT 0,
+    estimated_count INTEGER NOT NULL DEFAULT 0,
+    estimated_cost REAL NOT NULL DEFAULT 0,
+    cost_verified REAL NOT NULL DEFAULT 0,
+    cost_estimated REAL NOT NULL DEFAULT 0,
+    currency TEXT,
+    PRIMARY KEY (day, provider, model, chain)
+);
+"""
+
+OPTIONAL_CHAINS = ("consolidation", "embedding")
+# Longest provider HTTP timeout in llm.py is 90s; a reservation
+# must outlive it plus settle slack, or reclaim could charge a
+# still-in-flight request (reviewer P2).
+MAX_HTTP_TIMEOUT_SECONDS = 90
+MIN_RESERVATION_TTL_SECONDS = MAX_HTTP_TIMEOUT_SECONDS + 300
+
+
+class UsageAccountingError(RuntimeError):
+    """Reservation accounting failed (DB error). Batch 2 treats
+    this as counting-failure: optional/failover paused, required
+    calls unaffected. Distinct from a cap refusal (None)."""
 
 _ctx: contextvars.ContextVar[dict] = contextvars.ContextVar(
     "usage_attribution", default={})
@@ -282,6 +371,7 @@ def record(request_id: str, *, provider: str, model: str | None,
            chain_default: str, input_text: str, max_tokens: int,
            usage: object = None, output_text: str = "",
            status: str = "success", http_status: int | None = None,
+           reservation_id: str | None = None,
            ) -> bool:
     """Write the single ledger row for one HTTP attempt.
 
@@ -355,40 +445,171 @@ def record(request_id: str, *, provider: str, model: str | None,
         cost, currency = _cost(provider, model, input_tokens,
                                output_tokens)
         now = datetime.now(timezone.utc)
-        params = (request_id, _principal_key(device_id), device_id,
-                  letter_id, now.strftime("%Y-%m-%d"), chain,
+        principal = _principal_key(device_id)
+        day = now.strftime("%Y-%m-%d")
+        params = (request_id, principal, device_id,
+                  letter_id, day, chain,
                   provider, model, input_tokens, output_tokens, total,
                   provider_total, estimated, status, cost, currency,
                   PRICING_VERSION,
                   now.isoformat())
         with database.connect() as conn:
+            _ensure_agg_tables(conn)
+            # Ledger row + aggregates (+ reservation settle) in ONE
+            # short transaction: aggregates can never drift from
+            # the ledger, and a duplicate request_id adds nothing.
+            conn.execute("BEGIN IMMEDIATE")
             try:
-                cur = _insert(conn, params)
-            except sqlite3.OperationalError as exc:
-                if "provider_total_tokens" in str(exc):
-                    # Ledger table predates the column and init_db
-                    # migration has not run yet in this process.
-                    try:
-                        conn.execute(
-                            "ALTER TABLE token_usage_ledger"
-                            " ADD COLUMN provider_total_tokens INTEGER")
-                    except sqlite3.OperationalError as alter_exc:
-                        # Concurrent process added it first:
-                        # duplicate column is success, retry insert.
-                        if "duplicate column" not in str(alter_exc):
-                            raise
+                row = None
+                if reservation_id:
+                    row = conn.execute(
+                        "SELECT * FROM token_usage_reservation"
+                        " WHERE reservation_id=?",
+                        (reservation_id,)).fetchone()
+                if row is not None:
+                    # Reservation row is the settlement attribution
+                    # for ALL statuses (reserved/estimated_timeout/
+                    # settled/released): merge or UTC-midnight
+                    # during the HTTP call must not split deduct
+                    # vs actual across principals/days (ChatGPT
+                    # 1B P1-01). Actual provider/model/chain stay
+                    # (failover may differ from the reservation).
+                    principal = row["principal_key"]
+                    day = row["day"]
+                    letter_id = row["letter_id"]
+                    device_id = row["device_id"]
+                    params = (request_id, principal, device_id,
+                              letter_id, day, chain,
+                              provider, model, input_tokens,
+                              output_tokens, total,
+                              provider_total, estimated, status,
+                              cost, currency, PRICING_VERSION,
+                              now.isoformat())
+                try:
                     cur = _insert(conn, params)
-                    return cur.rowcount > 0
-                if "no such table" not in str(exc):
-                    raise
-                # Table is created by database.init_db(); only a
-                # not-yet-initialized DB (tests, first boot race)
-                # needs the DDL. Running it on every record() put
-                # an implicit commit + write-lock churn on the hot
-                # path (Gemini PR28 P2-1).
-                conn.executescript(LEDGER_DDL)
-                cur = _insert(conn, params)
-            return cur.rowcount > 0
+                except sqlite3.OperationalError as exc:
+                    conn.execute("ROLLBACK")
+                    if "provider_total_tokens" in str(exc):
+                        try:
+                            conn.execute(
+                                "ALTER TABLE token_usage_ledger"
+                                " ADD COLUMN provider_total_tokens"
+                                " INTEGER")
+                        except sqlite3.OperationalError as alter_exc:
+                            if "duplicate column" not in str(
+                                    alter_exc):
+                                raise
+                    elif "no such table" in str(exc):
+                        conn.executescript(LEDGER_DDL)
+                    else:
+                        raise
+                    conn.execute("BEGIN IMMEDIATE")
+                    cur = _insert(conn, params)
+                if cur.rowcount == 0:
+                    conn.execute("ROLLBACK")
+                    return False
+                # letters counts a letter once, on its first ledger
+                # row — retries/cross-day reruns never recount.
+                letters_delta = 0
+                if letter_id is not None:
+                    n = conn.execute(
+                        "SELECT COUNT(*) FROM token_usage_ledger"
+                        " WHERE letter_id=?", (letter_id,)).fetchone()[0]
+                    letters_delta = 1 if n == 1 else 0
+                if reservation_id:
+                    if row is not None and row["status"] == "reserved":
+                        _deduct_reserved(
+                            conn, row["principal_key"], row["day"],
+                            row["letter_id"],
+                            row["reserved_total_tokens"])
+                        conn.execute(
+                            "UPDATE token_usage_reservation SET"
+                            " status='settled', actual_total_tokens=?,"
+                            " settled_at=? WHERE reservation_id=?",
+                            (total, now.isoformat(), reservation_id))
+                    elif row is not None and \
+                            row["status"] == "estimated_timeout":
+                        # Reclaim already charged the reserved
+                        # amount under the RESERVATION's original
+                        # principal/day/letter/chain/provider/model;
+                        # the delta must land on that same
+                        # attribution, not the late call's — across
+                        # UTC midnight or an anonymous merge the
+                        # late attribution would strand reserved on
+                        # the old row and book a negative delta on
+                        # the new one (Gemini/ChatGPT 1B P1).
+                        conn.execute(
+                            "UPDATE token_usage_reservation SET"
+                            " status='settled', actual_total_tokens=?,"
+                            " settled_at=? WHERE reservation_id=?",
+                            (total, now.isoformat(), reservation_id))
+                        _agg_add(
+                            conn, principal_key=row["principal_key"],
+                            day=row["day"],
+                            letter_id=row["letter_id"],
+                            chain=row["chain"],
+                            total_delta=total
+                            - row["reserved_total_tokens"],
+                            input_delta=input_tokens
+                            - row["reserved_input_tokens"],
+                            output_delta=output_tokens
+                            - row["reserved_output_tokens"],
+                            estimated=estimated, cost=cost,
+                            currency=currency,
+                            provider=row["provider"],
+                            model=row["model"], request_delta=1,
+                            estimated_delta=(
+                                total if estimated else 0)
+                            - row["reserved_total_tokens"],
+                            estimated_count_delta=(
+                                1 if estimated else 0) - 1)
+                        if letters_delta:
+                            _agg_add(
+                                conn, principal_key=principal,
+                                day=day, letter_id=None, chain=chain,
+                                total_delta=0,
+                                letters_delta=letters_delta)
+                        conn.execute("COMMIT")
+                        return True
+                    elif row is not None and \
+                            row["status"] == "settled":
+                        # Already aggregated by settle(); this
+                        # ledger row must not recount (Gemini P2).
+                        if letters_delta:
+                            _agg_add(
+                                conn, principal_key=principal,
+                                day=day, letter_id=None, chain=chain,
+                                total_delta=0,
+                                letters_delta=letters_delta)
+                        conn.execute("COMMIT")
+                        return True
+                    elif row is not None and \
+                            row["status"] == "released":
+                        # Released on not-sent evidence, yet a
+                        # ledger row arrived: nothing was ever
+                        # charged, so fall through and charge the
+                        # full total once (no double count).
+                        pass
+                _agg_add(conn, principal_key=principal, day=day,
+                         letter_id=letter_id, chain=chain,
+                         total_delta=total, input_delta=input_tokens,
+                         output_delta=output_tokens,
+                         estimated=estimated, cost=cost,
+                         currency=currency, provider=provider,
+                         model=model, request_delta=1,
+                         letters_delta=letters_delta)
+                conn.execute("COMMIT")
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    conn.execute("ROLLBACK")
+                raise
+        if principal.startswith("unresolved:"):
+            # Independent bucket + alert counter; never silently
+            # folded into a personal cap (reviewer P2).
+            with contextlib.suppress(Exception):
+                database.record_violation(
+                    "usage_unresolved_principal")
+        return True
     except Exception:
         logger.exception("usage ledger write failed (provider=%s)",
                          provider)
@@ -397,3 +618,470 @@ def record(request_id: str, *, provider: str, model: str | None,
         except Exception:
             pass
         return False
+
+
+# ------------------------------------------------------------------
+# Batch 1B: aggregates + reserve/settle mechanism (no live caps)
+# ------------------------------------------------------------------
+
+def _ensure_agg_tables(conn) -> None:
+    names = {r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN"
+        " ('token_usage_daily','letter_usage_budget',"
+        "  'token_usage_reservation','token_usage_site_daily')")}
+    if len(names) < 4:
+        # executescript implicitly commits; callers invoke this
+        # BEFORE BEGIN IMMEDIATE, never inside a transaction.
+        conn.executescript(AGG_DDL)
+
+
+def ensure_tables() -> None:
+    with database.connect() as conn:
+        _ensure_agg_tables(conn)
+
+
+def _agg_add(conn, *, principal_key, day, letter_id, chain,
+             total_delta, input_delta=0, output_delta=0,
+             estimated=0, cost=None, currency=None, provider=None,
+             model=None, request_delta=0, letters_delta=0,
+             degraded_delta=0, estimated_delta=None,
+             estimated_count_delta=None):
+    """Add (or, with negative deltas, adjust) aggregates. Caller
+    owns the transaction. Crisis counts site-wide and in its own
+    column, never in the cap total. unresolved:/system: buckets
+    aggregate under their own principal_key — visible, alertable,
+    never merged into a personal cap."""
+    crisis = chain == "crisis_exempt"
+    cap_delta = 0 if crisis else total_delta
+    crisis_delta = total_delta if crisis else 0
+    optional_delta = total_delta if (
+        chain in OPTIONAL_CHAINS and not crisis) else 0
+    # estimated_delta overrides the naive total_delta rule for
+    # late-settle corrections: reclaim already booked the reserved
+    # amount as estimated, so the correction must land estimated_
+    # tokens at (actual if estimated else 0), not just add delta.
+    est_delta = estimated_delta if estimated_delta is not None \
+        else (total_delta if estimated else 0)
+    cost_v = cost if (cost is not None and not estimated) else 0.0
+    cost_e = cost if (cost is not None and estimated) else 0.0
+    conn.execute(
+        "INSERT INTO token_usage_daily (principal_key, day,"
+        " total_tokens, crisis_exempt_tokens, optional_tokens,"
+        " estimated_tokens, letters, degraded_count, cost_verified,"
+        " cost_estimated) VALUES (?,?,?,?,?,?,?,?,?,?)"
+        " ON CONFLICT(principal_key, day) DO UPDATE SET"
+        " total_tokens=total_tokens+excluded.total_tokens,"
+        " crisis_exempt_tokens=crisis_exempt_tokens"
+        "  +excluded.crisis_exempt_tokens,"
+        " optional_tokens=optional_tokens+excluded.optional_tokens,"
+        " estimated_tokens=estimated_tokens+excluded.estimated_tokens,"
+        " letters=letters+excluded.letters,"
+        " degraded_count=degraded_count+excluded.degraded_count,"
+        " cost_verified=cost_verified+excluded.cost_verified,"
+        " cost_estimated=cost_estimated+excluded.cost_estimated",
+        (principal_key, day, cap_delta, crisis_delta, optional_delta,
+         est_delta, letters_delta, degraded_delta, cost_v, cost_e))
+    if letter_id is not None:
+        conn.execute(
+            "INSERT INTO letter_usage_budget (letter_id,"
+            " principal_key, total_tokens, crisis_exempt_tokens,"
+            " degraded_count, updated_at) VALUES (?,?,?,?,?,?)"
+            " ON CONFLICT(letter_id) DO UPDATE SET"
+            " principal_key=excluded.principal_key,"
+            " total_tokens=total_tokens+excluded.total_tokens,"
+            " crisis_exempt_tokens=crisis_exempt_tokens"
+            "  +excluded.crisis_exempt_tokens,"
+            " degraded_count=degraded_count+excluded.degraded_count,"
+            " updated_at=excluded.updated_at",
+            (letter_id, principal_key, cap_delta, crisis_delta,
+             degraded_delta, datetime.now(timezone.utc).isoformat()))
+    if provider is not None:
+        conn.execute(
+            "INSERT INTO token_usage_site_daily (day, provider,"
+            " model, chain, input_tokens, output_tokens,"
+            " total_tokens, requests, estimated_count,"
+            " estimated_cost, cost_verified, cost_estimated,"
+            " currency) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
+            " ON CONFLICT(day, provider, model, chain) DO UPDATE SET"
+            " input_tokens=input_tokens+excluded.input_tokens,"
+            " output_tokens=output_tokens+excluded.output_tokens,"
+            " total_tokens=total_tokens+excluded.total_tokens,"
+            " requests=requests+excluded.requests,"
+            " estimated_count=estimated_count+excluded.estimated_count,"
+            " estimated_cost=estimated_cost+excluded.estimated_cost,"
+            " cost_verified=cost_verified+excluded.cost_verified,"
+            " cost_estimated=cost_estimated+excluded.cost_estimated",
+            (day, provider, model or "", chain, input_delta,
+             output_delta, total_delta, request_delta,
+             estimated_count_delta
+             if estimated_count_delta is not None
+             else (1 if (estimated and request_delta) else 0),
+             cost or 0.0, cost_v, cost_e, currency))
+
+
+def _deduct_reserved(conn, principal_key, day, letter_id, amount):
+    conn.execute(
+        "UPDATE token_usage_daily SET reserved_tokens="
+        " MAX(0, reserved_tokens-?) WHERE principal_key=? AND day=?",
+        (amount, principal_key, day))
+    if letter_id is not None:
+        conn.execute(
+            "UPDATE letter_usage_budget SET reserved_tokens="
+            " MAX(0, reserved_tokens-?), updated_at=?"
+            " WHERE letter_id=?",
+            (amount, datetime.now(timezone.utc).isoformat(), letter_id))
+
+
+def reserve(*, principal_key, device_id=None, letter_id=None,
+            chain, provider=None, model=None, reserve_input=0,
+            reserve_output=0, tier_cap=None, daily_cap=None,
+            ttl_seconds=900, day=None) -> str | None:
+    """Atomically reserve projected tokens against letter tier_cap
+    and daily_cap (either may be None = no cap check that side).
+    Short transaction only — caller sends HTTP after this returns,
+    settles after the response. Returns reservation_id, or None
+    on cap refusal. Raises UsageAccountingError on DB failure
+    (Batch 2: optional paused). unresolved:/system: principals
+    cannot reserve: identity unknown must not bypass a personal
+    cap, and system traffic is not cap-gated."""
+    if chain == "crisis_exempt":
+        # Crisis replies are never cap-gated; reserving one is a
+        # programming error, not a refusal the caller could mistake
+        # for "do not send" (ChatGPT 1B P1).
+        raise ValueError("crisis_exempt must not reserve")
+    if principal_key.startswith(("unresolved:", "system:")):
+        return None
+    amount = max(0, int(reserve_input)) + max(0, int(reserve_output))
+    ttl = max(int(ttl_seconds), MIN_RESERVATION_TTL_SECONDS)
+    now = datetime.now(timezone.utc)
+    day = day or now.strftime("%Y-%m-%d")
+    rid = uuid.uuid4().hex
+    try:
+        with database.connect() as conn:
+            _ensure_agg_tables(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "INSERT OR IGNORE INTO token_usage_daily"
+                    " (principal_key, day) VALUES (?,?)",
+                    (principal_key, day))
+                if letter_id is not None:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO letter_usage_budget"
+                        " (letter_id, principal_key, updated_at)"
+                        " VALUES (?,?,?)",
+                        (letter_id, principal_key, now.isoformat()))
+                # Conditional updates are the atomic cap check:
+                # concurrent reservers serialize on the write lock
+                # and exactly the ones that fit succeed.
+                if daily_cap is not None:
+                    cur = conn.execute(
+                        "UPDATE token_usage_daily SET reserved_tokens="
+                        " reserved_tokens+? WHERE principal_key=?"
+                        " AND day=? AND total_tokens+reserved_tokens+?"
+                        " <= ?",
+                        (amount, principal_key, day, amount, daily_cap))
+                    if cur.rowcount == 0:
+                        conn.execute("ROLLBACK")
+                        return None
+                else:
+                    conn.execute(
+                        "UPDATE token_usage_daily SET reserved_tokens="
+                        " reserved_tokens+? WHERE principal_key=?"
+                        " AND day=?", (amount, principal_key, day))
+                if letter_id is not None:
+                    if tier_cap is not None:
+                        cur = conn.execute(
+                            "UPDATE letter_usage_budget SET"
+                            " reserved_tokens=reserved_tokens+?,"
+                            " updated_at=? WHERE letter_id=? AND"
+                            " total_tokens+reserved_tokens+? <= ?",
+                            (amount, now.isoformat(), letter_id,
+                             amount, tier_cap))
+                        if cur.rowcount == 0:
+                            conn.execute("ROLLBACK")
+                            return None
+                    else:
+                        conn.execute(
+                            "UPDATE letter_usage_budget SET"
+                            " reserved_tokens=reserved_tokens+?,"
+                            " updated_at=? WHERE letter_id=?",
+                            (amount, now.isoformat(), letter_id))
+                conn.execute(
+                    "INSERT INTO token_usage_reservation"
+                    " (reservation_id, principal_key, device_id,"
+                    "  letter_id, day, chain, provider, model,"
+                    "  tier_cap, reserved_input_tokens,"
+                    "  reserved_output_tokens, reserved_total_tokens,"
+                    "  status, created_at, expires_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'reserved',?,?)",
+                    (rid, principal_key, device_id, letter_id, day,
+                     chain, provider, model, tier_cap,
+                     max(0, int(reserve_input)),
+                     max(0, int(reserve_output)), amount,
+                     now.isoformat(),
+                     (now + timedelta(seconds=ttl)).isoformat()))
+                conn.execute("COMMIT")
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    conn.execute("ROLLBACK")
+                raise
+    except UsageAccountingError:
+        raise
+    except Exception as exc:
+        raise UsageAccountingError(str(exc)) from exc
+    return rid
+
+
+def _settle_in_txn(conn, row, actual_total, actual_input,
+                   actual_output, estimated, cost, currency):
+    """Settle a reservation row inside caller's transaction.
+    Returns True if this call transitioned it. Expired-race rule:
+    a reservation already reclaimed as estimated_timeout had its
+    reserved amount charged to totals; a late settle adjusts by
+    (actual - reserved) only — reserved is never deducted twice
+    and actual usage always lands in full."""
+    status = row["status"]
+    if status in ("settled", "released"):
+        return False
+    now = datetime.now(timezone.utc).isoformat()
+    if status == "reserved":
+        # Even past expires_at: reclaim has not run, so settle
+        # normally rather than double-charging via reclaim later
+        # (status flip here makes reclaim skip it).
+        _deduct_reserved(conn, row["principal_key"], row["day"],
+                         row["letter_id"], row["reserved_total_tokens"])
+        _agg_add(conn, principal_key=row["principal_key"],
+                 day=row["day"], letter_id=row["letter_id"],
+                 chain=row["chain"], total_delta=actual_total,
+                 # None split = unknown: retain the reserved
+                 # projection, never book unknown as 0.
+                 input_delta=row["reserved_input_tokens"]
+                 if actual_input is None else actual_input,
+                 output_delta=row["reserved_output_tokens"]
+                 if actual_output is None else actual_output,
+                 estimated=estimated, cost=cost, currency=currency,
+                 provider=row["provider"], model=row["model"])
+    elif status == "estimated_timeout":
+        delta = actual_total - row["reserved_total_tokens"]
+        _agg_add(conn, principal_key=row["principal_key"],
+                 day=row["day"], letter_id=row["letter_id"],
+                 chain=row["chain"], total_delta=delta,
+                 input_delta=0 if actual_input is None
+                 else actual_input - row["reserved_input_tokens"],
+                 output_delta=0 if actual_output is None
+                 else actual_output - row["reserved_output_tokens"],
+                 estimated=estimated, cost=cost, currency=currency,
+                 provider=row["provider"], model=row["model"],
+                 estimated_delta=(actual_total if estimated else 0)
+                 - row["reserved_total_tokens"],
+                 estimated_count_delta=(1 if estimated else 0) - 1)
+    else:
+        return False
+    conn.execute(
+        "UPDATE token_usage_reservation SET status='settled',"
+        " actual_total_tokens=?, settled_at=? WHERE reservation_id=?",
+        (actual_total, now, row["reservation_id"]))
+    return True
+
+
+def settle(reservation_id, actual_total, *, actual_input=None,
+           actual_output=None, estimated=0, cost=None,
+           currency=None) -> bool:
+    """Settle without a ledger row (standalone mechanism use).
+    When the HTTP exit records the ledger row, pass
+    reservation_id to record() instead — it settles in the same
+    transaction and aggregates count once. Idempotent."""
+    with database.connect() as conn:
+        _ensure_agg_tables(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                "SELECT * FROM token_usage_reservation"
+                " WHERE reservation_id=?", (reservation_id,)).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK")
+                return False
+            done = _settle_in_txn(conn, row, int(actual_total),
+                                  actual_input, actual_output,
+                                  estimated, cost, currency)
+            conn.execute("COMMIT")
+            return done
+        except BaseException:
+            with contextlib.suppress(Exception):
+                conn.execute("ROLLBACK")
+            raise
+
+
+def release(reservation_id, *, not_sent=False) -> bool:
+    """Release a reservation ONLY with not-sent evidence (local
+    pre-check failed / connect-before-send / provider-confirmed
+    not billed). Ambiguous failures settle with the conservative
+    estimate instead — never release on a guess."""
+    if not not_sent:
+        return False
+    with database.connect() as conn:
+        _ensure_agg_tables(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                "SELECT * FROM token_usage_reservation"
+                " WHERE reservation_id=?", (reservation_id,)).fetchone()
+            if row is None or row["status"] != "reserved":
+                conn.execute("ROLLBACK")
+                return False
+            _deduct_reserved(conn, row["principal_key"], row["day"],
+                             row["letter_id"],
+                             row["reserved_total_tokens"])
+            conn.execute(
+                "UPDATE token_usage_reservation SET"
+                " status='released', settled_at=?"
+                " WHERE reservation_id=?",
+                (datetime.now(timezone.utc).isoformat(),
+                 reservation_id))
+            conn.execute("COMMIT")
+            return True
+        except BaseException:
+            with contextlib.suppress(Exception):
+                conn.execute("ROLLBACK")
+            raise
+
+
+def reclaim_expired(now=None) -> int:
+    """Orphan recovery: expired reserved rows (crash between
+    reserve and settle; request may have been sent and billed)
+    are conservatively settled at the reserved amount as
+    estimated_timeout — never released, so crashing cannot
+    bypass the cap, and never left occupying reserved forever.
+    Run at startup and each scheduler pass. A late settle()
+    afterwards adjusts to actual (see _settle_in_txn)."""
+    now = now or datetime.now(timezone.utc)
+    count = 0
+    with database.connect() as conn:
+        _ensure_agg_tables(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            rows = conn.execute(
+                "SELECT * FROM token_usage_reservation"
+                " WHERE status='reserved' AND expires_at < ?",
+                (now.isoformat(),)).fetchall()
+            for row in rows:
+                _deduct_reserved(conn, row["principal_key"],
+                                 row["day"], row["letter_id"],
+                                 row["reserved_total_tokens"])
+                _agg_add(conn, principal_key=row["principal_key"],
+                         day=row["day"], letter_id=row["letter_id"],
+                         chain=row["chain"],
+                         total_delta=row["reserved_total_tokens"],
+                         input_delta=row["reserved_input_tokens"],
+                         output_delta=row["reserved_output_tokens"],
+                         estimated=1, provider=row["provider"],
+                         model=row["model"],
+                         # Provisional estimated request; late
+                         # exact settle rolls this back (-1).
+                         estimated_count_delta=1)
+                conn.execute(
+                    "UPDATE token_usage_reservation SET"
+                    " status='estimated_timeout', settled_at=?"
+                    " WHERE reservation_id=?",
+                    (now.isoformat(), row["reservation_id"]))
+                count += 1
+            conn.execute("COMMIT")
+        except BaseException:
+            with contextlib.suppress(Exception):
+                conn.execute("ROLLBACK")
+            raise
+    return count
+
+
+def merge_principal_in_txn(conn, source_device_id, target_device_id):
+    """Anonymous->account merge inside merge_device_data's
+    transaction: settled aggregates AND unsettled reservations
+    move to the target principal; ledger rows re-attribute.
+    Idempotent (source rows are gone after the first run).
+    Site daily is identifier-free and untouched."""
+    _ensure_agg_tables(conn)
+    target = _principal_key_for(conn, target_device_id)
+    sources = [s for s in (f"dev:{source_device_id}",
+                           f"acct:{source_device_id}",
+                           f"unresolved:{source_device_id}")
+               if s != target]
+    if not sources:
+        return
+    marks = ",".join("?" * len(sources))
+    for row in conn.execute(
+            f"SELECT * FROM token_usage_daily WHERE principal_key"
+            f" IN ({marks})", sources).fetchall():
+        conn.execute(
+            "INSERT INTO token_usage_daily (principal_key, day,"
+            " total_tokens, reserved_tokens, crisis_exempt_tokens,"
+            " optional_tokens, estimated_tokens, letters,"
+            " degraded_count, cost_verified, cost_estimated)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?)"
+            " ON CONFLICT(principal_key, day) DO UPDATE SET"
+            " total_tokens=total_tokens+excluded.total_tokens,"
+            " reserved_tokens=reserved_tokens+excluded.reserved_tokens,"
+            " crisis_exempt_tokens=crisis_exempt_tokens"
+            "  +excluded.crisis_exempt_tokens,"
+            " optional_tokens=optional_tokens+excluded.optional_tokens,"
+            " estimated_tokens=estimated_tokens"
+            "  +excluded.estimated_tokens,"
+            " letters=letters+excluded.letters,"
+            " degraded_count=degraded_count+excluded.degraded_count,"
+            " cost_verified=cost_verified+excluded.cost_verified,"
+            " cost_estimated=cost_estimated+excluded.cost_estimated",
+            (target, row["day"], row["total_tokens"],
+             row["reserved_tokens"], row["crisis_exempt_tokens"],
+             row["optional_tokens"], row["estimated_tokens"],
+             row["letters"], row["degraded_count"],
+             row["cost_verified"], row["cost_estimated"]))
+    conn.execute(
+        f"DELETE FROM token_usage_daily WHERE principal_key"
+        f" IN ({marks})", sources)
+    conn.execute(
+        f"UPDATE token_usage_reservation SET principal_key=?,"
+        f" device_id=? WHERE principal_key IN ({marks})",
+        (target, target_device_id, *sources))
+    conn.execute(
+        f"UPDATE letter_usage_budget SET principal_key=?"
+        f" WHERE principal_key IN ({marks})", (target, *sources))
+    if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table'"
+            " AND name='token_usage_ledger'").fetchone():
+        conn.execute(
+            "UPDATE token_usage_ledger SET principal_key=?,"
+            " device_id=? WHERE device_id=?",
+            (target, target_device_id, source_device_id))
+
+
+def _principal_key_for(conn, device_id):
+    row = conn.execute("SELECT 1 FROM users WHERE device_id=?",
+                       (device_id,)).fetchone()
+    return f"acct:{device_id}" if row else f"dev:{device_id}"
+
+
+def delete_principal_in_txn(conn, device_id) -> dict:
+    """Account deletion: personal ledger/aggregates/reservations
+    die with the account; identifier-free site daily is NOT
+    decremented (wallet total cannot be erased by deletion)."""
+    _ensure_agg_tables(conn)
+    principals = [f"acct:{device_id}", f"dev:{device_id}",
+                  f"unresolved:{device_id}"]
+    marks = ",".join("?" * len(principals))
+    counts = {}
+    for table, where, params in (
+            ("token_usage_ledger", "device_id=?", (device_id,)),
+            ("token_usage_daily",
+             f"principal_key IN ({marks})", tuple(principals)),
+            ("token_usage_reservation",
+             f"principal_key IN ({marks}) OR device_id=?",
+             (*principals, device_id)),
+            ("letter_usage_budget",
+             f"principal_key IN ({marks})", tuple(principals))):
+        if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table'"
+                " AND name=?", (table,)).fetchone():
+            cur = conn.execute(
+                f"DELETE FROM {table} WHERE {where}", params)
+            counts[table] = cur.rowcount
+    return counts

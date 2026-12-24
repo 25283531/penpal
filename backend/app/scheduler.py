@@ -92,6 +92,13 @@ def run_scheduled_pass(day: str | None = None, process_fn=None) -> dict:
             "failed": 0, "llm_unavailable": False, "error_counts": {},
             "details": [],
         }
+    # Wallet 1B: reclaim orphan reservations each pass.
+    try:
+        from . import usage_ledger as _usage_ledger
+        result["usage_reservations_reclaimed"] = \
+            _usage_ledger.reclaim_expired()
+    except Exception:
+        logger.exception("usage reservation reclaim failed")
     # Drain the consolidation_pending queue every pass: jobs whose
     # structured output failed validation / publish are retried
     # here instead of waiting for a future letter. A failure in

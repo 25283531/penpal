@@ -245,6 +245,11 @@ def _hard_delete_account(device_id: str, email: str) -> dict[str, int]:
             # the deleted disclosure/usage rows.
             counts.update(journal.delete_device_journal_data(
                 conn, device_id))
+            # Wallet 1B: personal usage rows die with the account;
+            # identifier-free site daily is not decremented.
+            from . import usage_ledger as _usage_ledger
+            counts.update(_usage_ledger.delete_principal_in_txn(
+                conn, device_id))
             for table in _DEVICE_TABLES:
                 cur = conn.execute(
                     f"DELETE FROM {table} WHERE device_id = ?",
