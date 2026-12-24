@@ -460,6 +460,31 @@ def record(request_id: str, *, provider: str, model: str | None,
             # the ledger, and a duplicate request_id adds nothing.
             conn.execute("BEGIN IMMEDIATE")
             try:
+                row = None
+                if reservation_id:
+                    row = conn.execute(
+                        "SELECT * FROM token_usage_reservation"
+                        " WHERE reservation_id=?",
+                        (reservation_id,)).fetchone()
+                if row is not None:
+                    # Reservation row is the settlement attribution
+                    # for ALL statuses (reserved/estimated_timeout/
+                    # settled/released): merge or UTC-midnight
+                    # during the HTTP call must not split deduct
+                    # vs actual across principals/days (ChatGPT
+                    # 1B P1-01). Actual provider/model/chain stay
+                    # (failover may differ from the reservation).
+                    principal = row["principal_key"]
+                    day = row["day"]
+                    letter_id = row["letter_id"]
+                    device_id = row["device_id"]
+                    params = (request_id, principal, device_id,
+                              letter_id, day, chain,
+                              provider, model, input_tokens,
+                              output_tokens, total,
+                              provider_total, estimated, status,
+                              cost, currency, PRICING_VERSION,
+                              now.isoformat())
                 try:
                     cur = _insert(conn, params)
                 except sqlite3.OperationalError as exc:
@@ -492,10 +517,6 @@ def record(request_id: str, *, provider: str, model: str | None,
                         " WHERE letter_id=?", (letter_id,)).fetchone()[0]
                     letters_delta = 1 if n == 1 else 0
                 if reservation_id:
-                    row = conn.execute(
-                        "SELECT * FROM token_usage_reservation"
-                        " WHERE reservation_id=?",
-                        (reservation_id,)).fetchone()
                     if row is not None and row["status"] == "reserved":
                         _deduct_reserved(
                             conn, row["principal_key"], row["day"],
@@ -539,10 +560,10 @@ def record(request_id: str, *, provider: str, model: str | None,
                             model=row["model"], request_delta=1,
                             estimated_delta=(
                                 total if estimated else 0)
-                            - row["reserved_total_tokens"])
+                            - row["reserved_total_tokens"],
+                            estimated_count_delta=(
+                                1 if estimated else 0) - 1)
                         if letters_delta:
-                            # Letter count belongs to the actual
-                            # new ledger row's day/principal.
                             _agg_add(
                                 conn, principal_key=principal,
                                 day=day, letter_id=None, chain=chain,
@@ -623,7 +644,8 @@ def _agg_add(conn, *, principal_key, day, letter_id, chain,
              total_delta, input_delta=0, output_delta=0,
              estimated=0, cost=None, currency=None, provider=None,
              model=None, request_delta=0, letters_delta=0,
-             degraded_delta=0, estimated_delta=None):
+             degraded_delta=0, estimated_delta=None,
+             estimated_count_delta=None):
     """Add (or, with negative deltas, adjust) aggregates. Caller
     owns the transaction. Crisis counts site-wide and in its own
     column, never in the cap total. unresolved:/system: buckets
@@ -691,7 +713,9 @@ def _agg_add(conn, *, principal_key, day, letter_id, chain,
             " cost_estimated=cost_estimated+excluded.cost_estimated",
             (day, provider, model or "", chain, input_delta,
              output_delta, total_delta, request_delta,
-             1 if (estimated and request_delta) else 0,
+             estimated_count_delta
+             if estimated_count_delta is not None
+             else (1 if (estimated and request_delta) else 0),
              cost or 0.0, cost_v, cost_e, currency))
 
 
@@ -830,8 +854,12 @@ def _settle_in_txn(conn, row, actual_total, actual_input,
         _agg_add(conn, principal_key=row["principal_key"],
                  day=row["day"], letter_id=row["letter_id"],
                  chain=row["chain"], total_delta=actual_total,
-                 input_delta=actual_input or 0,
-                 output_delta=actual_output or 0,
+                 # None split = unknown: retain the reserved
+                 # projection, never book unknown as 0.
+                 input_delta=row["reserved_input_tokens"]
+                 if actual_input is None else actual_input,
+                 output_delta=row["reserved_output_tokens"]
+                 if actual_output is None else actual_output,
                  estimated=estimated, cost=cost, currency=currency,
                  provider=row["provider"], model=row["model"])
     elif status == "estimated_timeout":
@@ -839,14 +867,15 @@ def _settle_in_txn(conn, row, actual_total, actual_input,
         _agg_add(conn, principal_key=row["principal_key"],
                  day=row["day"], letter_id=row["letter_id"],
                  chain=row["chain"], total_delta=delta,
-                 input_delta=(actual_input or 0)
-                 - row["reserved_input_tokens"],
-                 output_delta=(actual_output or 0)
-                 - row["reserved_output_tokens"],
+                 input_delta=0 if actual_input is None
+                 else actual_input - row["reserved_input_tokens"],
+                 output_delta=0 if actual_output is None
+                 else actual_output - row["reserved_output_tokens"],
                  estimated=estimated, cost=cost, currency=currency,
                  provider=row["provider"], model=row["model"],
                  estimated_delta=(actual_total if estimated else 0)
-                 - row["reserved_total_tokens"])
+                 - row["reserved_total_tokens"],
+                 estimated_count_delta=(1 if estimated else 0) - 1)
     else:
         return False
     conn.execute(
@@ -947,7 +976,10 @@ def reclaim_expired(now=None) -> int:
                          input_delta=row["reserved_input_tokens"],
                          output_delta=row["reserved_output_tokens"],
                          estimated=1, provider=row["provider"],
-                         model=row["model"])
+                         model=row["model"],
+                         # Provisional estimated request; late
+                         # exact settle rolls this back (-1).
+                         estimated_count_delta=1)
                 conn.execute(
                     "UPDATE token_usage_reservation SET"
                     " status='estimated_timeout', settled_at=?"

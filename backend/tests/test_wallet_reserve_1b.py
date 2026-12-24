@@ -283,3 +283,70 @@ def test_crisis_exempt_cannot_reserve():
                    reserve_input=10, daily_cap=1000)
     assert _q("SELECT * FROM token_usage_reservation")==[]
     assert _q("SELECT * FROM token_usage_daily")==[]
+
+def _mk_src_tgt():
+    with database.connect() as conn:
+        conn.execute("INSERT INTO devices (device_id, created_at)"
+                     " VALUES ('w1b-src','2026-01-01')")
+        conn.execute("INSERT INTO devices (device_id, created_at)"
+                     " VALUES ('w1b-tgt','2026-01-01')")
+        conn.execute("INSERT INTO users (email, password_hash, device_id,"
+                     " created_at) VALUES ('w1b@x.com','x','w1b-tgt',"
+                     " '2026-01-01')")
+
+def test_merge_during_http_reserved_then_record():
+    # ChatGPT P1-01: reserve -> merge (still reserved, no reclaim)
+    # -> late record with old device attribution.
+    _mk_src_tgt()
+    rid=ul.reserve(principal_key="dev:w1b-src", device_id="w1b-src",
+                   letter_id=1, chain="consolidation",
+                   provider="siliconflow", model="BAAI/bge-m3",
+                   reserve_input=60, reserve_output=40, daily_cap=1000)
+    database.merge_device_data("w1b-src","w1b-tgt",retire_source=True)
+    assert _record(device="w1b-src", reservation_id=rid)
+    rows=_q("SELECT * FROM token_usage_daily")
+    assert len(rows)==1 and rows[0]["principal_key"]=="acct:w1b-tgt"
+    assert rows[0]["total_tokens"]==15 and rows[0]["reserved_tokens"]==0
+    assert rows[0]["letters"]==1
+    led=_q("SELECT * FROM token_usage_ledger")[0]
+    assert led["principal_key"]=="acct:w1b-tgt"
+    assert led["device_id"]=="w1b-tgt"
+    lb=_q("SELECT * FROM letter_usage_budget")[0]
+    assert lb["principal_key"]=="acct:w1b-tgt" and lb["total_tokens"]==15
+
+def test_site_estimated_count_rollback_late_exact():
+    rid=ul.reserve(principal_key="dev:w1b-dev", letter_id=1,
+                   chain="consolidation", provider="siliconflow",
+                   model="BAAI/bge-m3", reserve_input=60,
+                   reserve_output=40, daily_cap=1000)
+    _expire(rid)
+    site=_q("SELECT * FROM token_usage_site_daily")[0]
+    assert site["estimated_count"]==1
+    assert _record(reservation_id=rid)  # exact usage
+    site=_q("SELECT * FROM token_usage_site_daily")[0]
+    assert site["estimated_count"]==0 and site["requests"]==1
+    assert site["total_tokens"]==15
+
+def test_site_estimated_count_kept_late_estimated():
+    rid=ul.reserve(principal_key="dev:w1b-dev", letter_id=1,
+                   chain="consolidation", provider="siliconflow",
+                   model="BAAI/bge-m3", reserve_input=60,
+                   reserve_output=40, daily_cap=1000)
+    _expire(rid)
+    assert ul.settle(rid, 130, actual_input=80, actual_output=50,
+                     estimated=1)
+    site=_q("SELECT * FROM token_usage_site_daily")[0]
+    assert site["estimated_count"]==1 and site["total_tokens"]==130
+
+def test_settle_none_split_no_negative():
+    rid=ul.reserve(principal_key="dev:w1b-dev", letter_id=1,
+                   chain="consolidation", provider="siliconflow",
+                   model="BAAI/bge-m3", reserve_input=60,
+                   reserve_output=40, daily_cap=1000)
+    _expire(rid)
+    assert ul.settle(rid, 130)  # split unknown
+    site=_q("SELECT * FROM token_usage_site_daily")[0]
+    assert site["input_tokens"]==60 and site["output_tokens"]==40
+    assert site["total_tokens"]==130 and site["estimated_count"]==0
+    d=_q("SELECT * FROM token_usage_daily")[0]
+    assert d["total_tokens"]==130 and d["estimated_tokens"]==0
