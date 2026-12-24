@@ -8,7 +8,19 @@ retries/failover cannot escape accounting. Rows carry numbers and
 identifiers only: never letter text, prompts, or model output.
 
 Accounting rules (wallet scheme §4, frozen):
-- Provider ``usage`` wins when present (estimated=0).
+- Provider ``usage`` wins when present (estimated=0). The
+  provider-reported ``total_tokens`` is preserved verbatim in
+  ``provider_total_tokens`` and ``total_tokens`` (the budget
+  figure) prefers it over the input+output split sum: a chat
+  response reporting only a total must not lose that accurate
+  total to a character heuristic. When one split side plus the
+  total are reported, the other side is derived arithmetically
+  (exact, estimated stays 0). When the split cannot be derived
+  (total-only, or total smaller than a reported side, or split
+  sum disagreeing with the total), the split is heuristic /
+  inconsistent and the row carries estimated=1 — which also
+  marks estimated_cost as uncertain, since it is priced from
+  that split, not from the provider total.
 - No usage -> character heuristic (CJK 1 char = 1 token, other
   text 4 chars = 1 token, rounded up). This is an approximation,
   not an upper bound: real tokenizers can count either side of
@@ -90,6 +102,7 @@ CREATE TABLE IF NOT EXISTS token_usage_ledger (
     input_tokens INTEGER NOT NULL,
     output_tokens INTEGER NOT NULL,
     total_tokens INTEGER NOT NULL,
+    provider_total_tokens INTEGER,
     estimated INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL,
     estimated_cost REAL,
@@ -208,14 +221,15 @@ def _cost(provider: str, model: str | None, input_tokens: int,
 
 
 def _usage_parts(usage: object, *, embedding: bool = False
-                 ) -> tuple[int | None, int | None]:
-    """(input, output) with None for a side the provider did not
-    report. A missing side is never silently zero for chat: the
-    caller fills it with the character heuristic and marks the
-    row estimated. Embeddings genuinely have zero output, so a
-    lone input/total there is complete."""
+                 ) -> tuple[int | None, int | None, int | None]:
+    """(input, output, provider_total), None for anything the
+    provider did not report. A missing side is never silently
+    zero for chat: the caller derives it from provider_total
+    when possible, else fills it with the character heuristic
+    and marks the row estimated. Embeddings genuinely have
+    zero output, so a lone input/total there is complete."""
     if not isinstance(usage, dict):
-        return None, None
+        return None, None, None
     def _int(*keys):
         for k in keys:
             v = usage.get(k)
@@ -228,17 +242,18 @@ def _usage_parts(usage: object, *, embedding: bool = False
         return None
     inp = _int("prompt_tokens", "input_tokens")
     out = _int("completion_tokens", "output_tokens")
-    if inp is None and out is None:
-        total = _int("total_tokens")
-        # Lone total: input-only only for embeddings; for chat
-        # splitting it as input would price output tokens at the
-        # input rate, so both sides stay unknown -> heuristic.
-        if total is not None and embedding:
-            return total, 0
-        return None, None
-    if embedding and out is None:
-        out = 0
-    return inp, out
+    total = _int("total_tokens")
+    if embedding:
+        # Output is genuinely zero; a lone total is the input.
+        if inp is None and total is not None:
+            inp = total
+        if out is None:
+            out = 0
+    # Chat lone total: both sides stay unknown (splitting it as
+    # input would price output at the input rate); the caller
+    # keeps total as the budget figure and heuristic-fills the
+    # split under estimated=1.
+    return inp, out, total
 
 
 def normalize_usage(usage: object, *,
@@ -246,7 +261,7 @@ def normalize_usage(usage: object, *,
                     ) -> tuple[int, int] | None:
     """Complete (input, output) from an OpenAI-compatible usage
     object, or None when absent/incomplete/unusable."""
-    inp, out = _usage_parts(usage, embedding=total_as_input)
+    inp, out, _total = _usage_parts(usage, embedding=total_as_input)
     if inp is None or out is None:
         return None
     return inp, out
@@ -257,10 +272,10 @@ def _insert(conn, params):
         "INSERT OR IGNORE INTO token_usage_ledger"
         " (request_id, principal_key, device_id, letter_id,"
         "  day, chain, provider, model, input_tokens,"
-        "  output_tokens, total_tokens, estimated, status,"
-        "  estimated_cost, currency, pricing_version,"
-        "  created_at)"
-        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", params)
+        "  output_tokens, total_tokens, provider_total_tokens,"
+        "  estimated, status, estimated_cost, currency,"
+        "  pricing_version, created_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", params)
 
 
 def record(request_id: str, *, provider: str, model: str | None,
@@ -282,6 +297,7 @@ def record(request_id: str, *, provider: str, model: str | None,
         device_id = ctx.get("device_id")
         letter_id = ctx.get("letter_id")
 
+        provider_total = None
         if status == "not_sent":
             input_tokens = output_tokens = 0
             estimated = 0
@@ -291,10 +307,22 @@ def record(request_id: str, *, provider: str, model: str | None,
             estimated = 0
             status = "http_error_refunded"
         else:
-            inp, out = _usage_parts(
+            inp, out, provider_total = _usage_parts(
                 usage, embedding=(chain == "embedding")) \
-                if status in ("success", "bad_body") else (None, None)
+                if status in ("success", "bad_body") \
+                else (None, None, None)
             estimated = 0
+            # One reported side + reported total: the other side
+            # is exact arithmetic, not an estimate. A total
+            # smaller than the reported side is inconsistent —
+            # fall through to the heuristic and flag estimated.
+            if provider_total is not None:
+                if inp is None and out is not None \
+                        and provider_total >= out:
+                    inp = provider_total - out
+                elif out is None and inp is not None \
+                        and provider_total >= inp:
+                    out = provider_total - inp
             if inp is None:
                 inp = estimate_tokens(input_text)
                 estimated = 1
@@ -308,19 +336,38 @@ def record(request_id: str, *, provider: str, model: str | None,
                     else max(0, int(max_tokens))
                 estimated = 1
             input_tokens, output_tokens = inp, out
-        total = input_tokens + output_tokens
+            if provider_total is not None and \
+                    input_tokens + output_tokens != provider_total:
+                # Split disagrees with the provider's own total
+                # (total-only heuristic split, or inconsistent
+                # report): keep the raw total, flag the split —
+                # and therefore estimated_cost — as uncertain.
+                estimated = 1
+        # Budget figure prefers the provider's accurate total
+        # over a possibly-heuristic split sum.
+        total = provider_total if provider_total is not None \
+            else input_tokens + output_tokens
         cost, currency = _cost(provider, model, input_tokens,
                                output_tokens)
         now = datetime.now(timezone.utc)
         params = (request_id, _principal_key(device_id), device_id,
                   letter_id, now.strftime("%Y-%m-%d"), chain,
                   provider, model, input_tokens, output_tokens, total,
-                  estimated, status, cost, currency, PRICING_VERSION,
+                  provider_total, estimated, status, cost, currency,
+                  PRICING_VERSION,
                   now.isoformat())
         with database.connect() as conn:
             try:
                 cur = _insert(conn, params)
             except sqlite3.OperationalError as exc:
+                if "provider_total_tokens" in str(exc):
+                    # Ledger table predates the column and init_db
+                    # migration has not run yet in this process.
+                    conn.execute(
+                        "ALTER TABLE token_usage_ledger"
+                        " ADD COLUMN provider_total_tokens INTEGER")
+                    cur = _insert(conn, params)
+                    return cur.rowcount > 0
                 if "no such table" not in str(exc):
                     raise
                 # Table is created by database.init_db(); only a

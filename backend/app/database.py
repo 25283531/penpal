@@ -749,6 +749,7 @@ CREATE TABLE IF NOT EXISTS token_usage_ledger (
     input_tokens INTEGER NOT NULL,
     output_tokens INTEGER NOT NULL,
     total_tokens INTEGER NOT NULL,
+    provider_total_tokens INTEGER,
     estimated INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL,
     estimated_cost REAL,
@@ -999,6 +1000,9 @@ def _migrate_columns() -> None:
         ],
         "memory_settings": [
             ("embedding_enabled", "INTEGER NOT NULL DEFAULT 1"),
+        ],
+        "token_usage_ledger": [
+            ("provider_total_tokens", "INTEGER"),
         ],
         "subscriptions": [
             ("last_notification_uuid", "TEXT"),

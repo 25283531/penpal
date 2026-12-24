@@ -336,8 +336,9 @@ def test_total_only_usage_chat_not_priced_as_input():
     # Embedding: output is genuinely zero, input-only is right.
     assert usage_ledger.normalize_usage(
         {"total_tokens": 100}, total_as_input=True) == (100, 0)
-    # End to end: chat success with total-only usage falls back
-    # to the character estimate, marked estimated.
+    # End to end: chat total-only keeps the provider's accurate
+    # total as the budget figure; only the split is heuristic
+    # and marked estimated (cost therefore uncertain).
     usage_ledger.record(
         usage_ledger.new_request_id(), provider="deepinfra",
         model="deepseek-ai/DeepSeek-V3", chain_default="generation",
@@ -346,6 +347,81 @@ def test_total_only_usage_chat_not_priced_as_input():
     (row,) = _rows()
     assert row["estimated"] == 1
     assert row["input_tokens"] == 4 and row["output_tokens"] == 2
+    assert row["provider_total_tokens"] == 100000
+    assert row["total_tokens"] == 100000
+
+
+def _record_usage(usage, chain_default="generation"):
+    usage_ledger.record(
+        usage_ledger.new_request_id(), provider="deepinfra",
+        model="deepseek-ai/DeepSeek-V3", chain_default=chain_default,
+        input_text="你好世界", max_tokens=900,
+        usage=usage, output_text="你好")
+    return _rows()[-1]
+
+
+def test_provider_total_input_plus_total_derives_output():
+    row = _record_usage({"prompt_tokens": 100, "total_tokens": 1000})
+    assert row["input_tokens"] == 100
+    assert row["output_tokens"] == 900  # exact arithmetic
+    assert row["provider_total_tokens"] == 1000
+    assert row["total_tokens"] == 1000 and row["estimated"] == 0
+
+
+def test_provider_total_output_plus_total_derives_input():
+    row = _record_usage({"completion_tokens": 50, "total_tokens": 1000})
+    assert row["input_tokens"] == 950
+    assert row["output_tokens"] == 50
+    assert row["provider_total_tokens"] == 1000
+    assert row["total_tokens"] == 1000 and row["estimated"] == 0
+
+
+def test_provider_total_complete_consistent():
+    row = _record_usage({"prompt_tokens": 100,
+                         "completion_tokens": 50,
+                         "total_tokens": 150})
+    assert row["input_tokens"] == 100 and row["output_tokens"] == 50
+    assert row["provider_total_tokens"] == 150
+    assert row["total_tokens"] == 150 and row["estimated"] == 0
+
+
+def test_provider_total_inconsistent_kept_raw_flagged():
+    # Split sums to 150 but provider says 1000: raw total wins
+    # for budget, split kept as reported, estimated flags the
+    # inconsistency (and cost uncertainty).
+    row = _record_usage({"prompt_tokens": 100,
+                         "completion_tokens": 50,
+                         "total_tokens": 1000})
+    assert row["input_tokens"] == 100 and row["output_tokens"] == 50
+    assert row["provider_total_tokens"] == 1000
+    assert row["total_tokens"] == 1000 and row["estimated"] == 1
+
+
+def test_provider_total_smaller_than_side_not_derived():
+    row = _record_usage({"prompt_tokens": 100, "total_tokens": 80})
+    assert row["input_tokens"] == 100
+    assert row["output_tokens"] == 2  # heuristic, not negative
+    assert row["provider_total_tokens"] == 80
+    assert row["total_tokens"] == 80 and row["estimated"] == 1
+
+
+def test_embedding_total_only_is_input():
+    row = _record_usage({"total_tokens": 77},
+                        chain_default="embedding")
+    assert row["input_tokens"] == 77 and row["output_tokens"] == 0
+    assert row["provider_total_tokens"] == 77
+    assert row["total_tokens"] == 77 and row["estimated"] == 0
+
+
+def test_provider_total_column_migrates_existing_table():
+    with database.connect() as conn:
+        conn.execute(
+            "ALTER TABLE token_usage_ledger"
+            " DROP COLUMN provider_total_tokens")
+    database._migrate_columns()
+    row = _record_usage({"prompt_tokens": 1, "completion_tokens": 1,
+                         "total_tokens": 2})
+    assert row["provider_total_tokens"] == 2
 
 
 def test_record_creates_table_when_missing():
