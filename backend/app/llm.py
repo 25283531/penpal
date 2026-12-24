@@ -365,7 +365,8 @@ class _ProviderCallFailed(Exception):
 def _call_provider(provider_id: str, messages: list[dict],
                    max_tokens: int, temperature: float,
                    timeout: float = 90.0, json_mode: bool = False,
-                   model: str | None = None) -> str:
+                   model: str | None = None,
+                   wallet_kind: str | None = None) -> str:
     cfg = _provider_config(provider_id)
     url = f"{cfg['base_url'].rstrip('/')}/chat/completions"
     headers = {
@@ -380,6 +381,19 @@ def _call_provider(provider_id: str, messages: list[dict],
     request_id = usage_ledger.new_request_id()
     input_text = "\n".join(str(m.get("content") or "")
                            for m in messages)
+    # Wallet Batch 2: optional chain / failover attempt is
+    # pre-checked + reserved BEFORE any HTTP; a pause raises
+    # OptionalCallPaused and nothing is sent or recorded.
+    # Required first-provider and crisis calls pass wallet_kind
+    # None and are never gated.
+    reservation_id = None
+    if wallet_kind is not None:
+        chain = usage_ledger.current_attribution().get("chain") \
+            or "generation"
+        reservation_id = usage_ledger.gate_optional(
+            kind=wallet_kind, chain=chain, provider=provider_id,
+            model=effective_model, input_text=input_text,
+            max_tokens=max_tokens)
     def _record(status, usage=None, output_text="",
                 http_status=None):
         usage_ledger.record(
@@ -387,7 +401,8 @@ def _call_provider(provider_id: str, messages: list[dict],
             model=effective_model, chain_default="generation",
             input_text=input_text, max_tokens=max_tokens,
             usage=usage, output_text=output_text, status=status,
-            http_status=http_status)
+            http_status=http_status,
+            reservation_id=reservation_id)
     try:
         with httpx.Client(timeout=timeout, trust_env=False) as client:
             payload = {"model": effective_model,
@@ -450,12 +465,18 @@ def call_embeddings(provider_id: str, model: str, texts: list[str],
         payload["dimensions"] = dimension
     request_id = usage_ledger.new_request_id()
     input_text = "\n".join(texts)
+    # Embedding (query + backfill) is optional: 50k tier + daily
+    # line; pause -> caller keyword-fallbacks / skips backfill.
+    reservation_id = usage_ledger.gate_optional(
+        kind="embedding", chain="embedding", provider=provider_id,
+        model=model, input_text=input_text, max_tokens=0)
     def _record(status, usage=None, http_status=None):
         usage_ledger.record(
             request_id, provider=provider_id, model=model,
             chain_default="embedding", input_text=input_text,
             max_tokens=0, usage=usage, status=status,
-            http_status=http_status)
+            http_status=http_status,
+            reservation_id=reservation_id)
     try:
         with httpx.Client(timeout=timeout, trust_env=False) as client:
             resp = client.post(url, headers=headers, json=payload)
@@ -558,10 +579,31 @@ def _call_with_failover(messages: list[dict], max_tokens: int,
                     "idle generation API-call budget exhausted "
                     f"({call_budget['used']}/{call_budget['limit']})")
             call_budget["used"] += 1
+        # Wallet Batch 2 classification: consolidation chain is
+        # optional on every attempt; generation/review first
+        # provider is required, second provider on is failover
+        # (60k tier); crisis_exempt is never gated.
+        _chain = usage_ledger.current_attribution().get("chain")
+        if _chain == "crisis_exempt":
+            wallet_kind = None
+        elif _chain == "consolidation":
+            wallet_kind = "consolidation"
+        elif i > 0:
+            wallet_kind = "failover"
+        else:
+            wallet_kind = None
         try:
             return _call_provider(provider_id, messages, max_tokens,
                                   temperature, timeout=timeout,
-                                  json_mode=json_mode, model=model)
+                                  json_mode=json_mode, model=model,
+                                  wallet_kind=wallet_kind)
+        except usage_ledger.OptionalCallPaused:
+            # Cap / counting pause: do not try further providers
+            # (that would be exactly the failover amplification
+            # the gate exists to stop). Propagate so optional
+            # callers degrade; required first-provider calls
+            # never reach here.
+            raise
         except _ProviderCallFailed as e:
             errors.append(str(e))
             if i + 1 < len(order):

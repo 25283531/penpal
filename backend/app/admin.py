@@ -515,6 +515,14 @@ def _validate_settings(values: dict) -> dict[str, str]:
             if val not in PROVIDER_NAMES:
                 raise ApiError(400, "unknown_llm_provider", f"unknown LLM provider: {val}")
             cleaned[key] = val
+        elif key == "wallet.enabled":
+            if raw in (True, 1, "1", "true", "on"):
+                cleaned[key] = "1"
+            elif raw in (False, 0, "0", "false", "off"):
+                cleaned[key] = "0"
+            else:
+                raise ApiError(400, "invalid_wallet_enabled",
+                               "wallet.enabled must be boolean")
         elif key in ("memory.evolution_enabled",
                      "memory.reflection_enabled") or key.endswith(".enabled"):
             cleaned[key] = "1" if raw in (True, 1, "1", "true", "on") else "0"
@@ -536,6 +544,18 @@ def _validate_settings(values: dict) -> dict[str, str]:
             if not 1 <= n <= 730:
                 raise ApiError(400, "invalid_cadence_days",
                                "cadence thresholds must be 1-730 days")
+            cleaned[key] = str(n)
+        elif key in ("wallet.tier_consolidation",
+                     "wallet.tier_embedding",
+                     "wallet.tier_failover", "wallet.daily_cap"):
+            try:
+                n = int(raw)
+            except (TypeError, ValueError):
+                raise ApiError(400, "invalid_wallet_cap",
+                               "wallet cap must be an integer")
+            if not 1000 <= n <= 100_000_000:
+                raise ApiError(400, "invalid_wallet_cap",
+                               "wallet cap must be 1000-100000000")
             cleaned[key] = str(n)
         elif key == "smtp.port":
             try:

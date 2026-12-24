@@ -1493,10 +1493,21 @@ def _structured_consolidation_job(device_id: str, character_id: str,
         try:
             with usage_ledger.usage_context(
                     chain="consolidation", device_id=device_id,
-                    letter_id=None):
+                    letter_id=max(source_letter_ids)
+                    if source_letter_ids else None):
                 raw = chat_complete(system, user, max_tokens=800,
                                     temperature=0.15, json_mode=True,
                                     call_budget=call_budget)
+        except usage_ledger.OptionalCallPaused:
+            # Wallet cap / counting pause (Batch 2): defer like
+            # the idle budget — queue pending, burn no attempts,
+            # letter is never lost.
+            outcome["deferred"] = True
+            if not queue_on_budget:
+                return outcome
+            return _queue_pending(
+                "", "wallet optional cap paused; consolidation "
+                    "queued for a later pass")
         except LLMCallBudgetExhausted:
             # Shared idle budget spent (PR23 P1): queue durably for
             # a later pass; the pending consumer treats a renewed
@@ -1524,13 +1535,21 @@ def _structured_consolidation_job(device_id: str, character_id: str,
             try:
                 with usage_ledger.usage_context(
                         chain="consolidation", device_id=device_id,
-                        letter_id=None):
+                        letter_id=max(source_letter_ids)
+                        if source_letter_ids else None):
                     raw = chat_complete(
                         system,
                         user + consolidation_schema.correction_prompt(
                             first_error.errors, language=language),
                         max_tokens=800, temperature=0.15,
                         json_mode=True, call_budget=call_budget)
+            except usage_ledger.OptionalCallPaused:
+                outcome["deferred"] = True
+                if not queue_on_budget:
+                    return outcome
+                return _queue_pending(
+                    raw, "wallet optional cap paused before "
+                         "correction retry; queued for a later pass")
             except LLMCallBudgetExhausted:
                 outcome["deferred"] = True
                 if not queue_on_budget:

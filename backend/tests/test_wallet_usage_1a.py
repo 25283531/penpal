@@ -174,6 +174,7 @@ def test_http_error_conservative_no_refund(status):
 
 # ④ first provider fails, second succeeds: both billed, two rows
 def test_failover_each_attempt_own_row():
+    usage_ledger.set_attribution(device_id="w1a-dev", letter_id=1)
     _configure("qwen", "deepinfra")
     database.set_setting("llm.default_provider", "qwen")
 
@@ -249,6 +250,7 @@ def test_registered_device_principal_is_acct():
 
 
 def test_embedding_usage_and_free_price():
+    usage_ledger.set_attribution(device_id="w1a-dev", letter_id=1)
     _configure("siliconflow")
     handler = lambda url, payload: Resp(200, {
         "data": [{"index": 0, "embedding": [0.1, 0.2]}],
@@ -265,6 +267,7 @@ def test_embedding_usage_and_free_price():
 
 
 def test_embedding_timeout_estimates_input_only():
+    usage_ledger.set_attribution(device_id="w1a-dev", letter_id=1)
     _configure("deepinfra")
 
     def handler(url, payload):
@@ -507,6 +510,7 @@ def test_chat_exception_classes_exactly_one_row(exc, status, total):
     (httpx.ReadError("x"), "transport_error"),
 ])
 def test_embedding_exception_classes_exactly_one_row(exc, status):
+    usage_ledger.set_attribution(device_id="w1a-dev", letter_id=1)
     _configure("siliconflow")
     def handler(url, payload):
         raise exc
@@ -532,6 +536,7 @@ def test_chat_bad_body_typeerror_exactly_one_row():
 
 
 def test_embedding_bad_body_attributeerror_exactly_one_row():
+    usage_ledger.set_attribution(device_id="w1a-dev", letter_id=1)
     _configure("siliconflow")
     # data items are strings: d.get raises AttributeError
     handler = lambda url, payload: Resp(

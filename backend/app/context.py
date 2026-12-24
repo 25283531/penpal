@@ -28,7 +28,8 @@ import math
 import re
 from datetime import date
 
-from . import database, eligibility, embeddings, journal, personality
+from . import (database, eligibility, embeddings, journal,
+               personality, usage_ledger)
 from .lang import EN, detect_language
 
 MEMORY_INJECT_LIMIT = 12
@@ -142,6 +143,7 @@ def select_memories(memories: list[dict], query_text: str,
                     limit: int = MEMORY_INJECT_LIMIT,
                     query_vector: list[float] | None = None,
                     vectors: dict[int, list[float]] | None = None,
+                    explore: bool = True,
                     ) -> list[dict]:
     """Pick the memories to inject (定稿 §4 quotas): anchor
     residence first (lifecycle-valid, hard cap 5, token budget),
@@ -199,8 +201,11 @@ def select_memories(memories: list[dict], query_text: str,
         take(m)
     # Exploration slots: newest never-recalled, so fresh memories
     # can enter instead of the oldest top set occupying it forever.
+    # Wallet Batch 2: exploration slots are optional injection;
+    # past the 50k letter tier / daily line (or counting
+    # failure) they are skipped, ranked recall is unaffected.
     explore_pool = [m for m in pool
-                    if not m.get("recall_count")
+                    if explore and not m.get("recall_count")
                     and m["id"] not in seen]
     explore_pool.sort(key=lambda m: str(m.get("created_at") or ""),
                       reverse=True)
@@ -544,7 +549,11 @@ def _build_reply_context_impl(device_id: str, character_id: str,
             device_id, character_id, query_text)
         memories = select_memories(
             pool, query_text, query_vector=query_vector,
-            vectors=vectors)
+            vectors=vectors,
+            explore=usage_ledger.exploration_allowed(
+                device_id,
+                usage_ledger.current_attribution().get(
+                    "letter_id")))
         if memories:
             lines = []
             for m in memories:
@@ -624,7 +633,11 @@ def build_reply_context_dict(device_id: str, character_id: str,
             device_id, character_id, query_text)
         memories = select_memories(
             pool, query_text, query_vector=query_vector,
-            vectors=vectors)
+            vectors=vectors,
+            explore=usage_ledger.exploration_allowed(
+                device_id,
+                usage_ledger.current_attribution().get(
+                    "letter_id")))
     summary = _eligible_summary(device_id, character_id, persona["summary"])
     char = database.get_character(character_id) or {}
     return {
