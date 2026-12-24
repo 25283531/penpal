@@ -397,10 +397,13 @@ def _call_provider(provider_id: str, messages: list[dict],
             if json_mode:
                 payload["response_format"] = {"type": "json_object"}
             resp = client.post(url, headers=headers, json=payload)
-    except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+    except (httpx.ConnectError, httpx.ConnectTimeout,
+            httpx.PoolTimeout) as e:
         _record("not_sent")
         raise _ProviderCallFailed(f"{provider_id} request failed: {e}") from e
     except httpx.TimeoutException as e:
+        # PoolTimeout is handled above as not_sent (nothing was
+        # sent); Read/WriteTimeout here may have been billed.
         _record("timeout")
         raise _ProviderCallFailed(f"{provider_id} request failed: {e}") from e
     except httpx.HTTPError as e:
@@ -413,7 +416,8 @@ def _call_provider(provider_id: str, messages: list[dict],
     try:
         body = resp.json()
         content = body["choices"][0]["message"]["content"].strip()
-    except (KeyError, IndexError, ValueError, AttributeError) as e:
+    except (KeyError, IndexError, ValueError, AttributeError,
+            TypeError) as e:
         usage = body.get("usage") if isinstance(locals().get("body"), dict) else None
         _record("bad_body", usage=usage)
         raise _ProviderCallFailed(
@@ -455,11 +459,14 @@ def call_embeddings(provider_id: str, model: str, texts: list[str],
     try:
         with httpx.Client(timeout=timeout, trust_env=False) as client:
             resp = client.post(url, headers=headers, json=payload)
-    except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+    except (httpx.ConnectError, httpx.ConnectTimeout,
+            httpx.PoolTimeout) as e:
         _record("not_sent")
         raise _ProviderCallFailed(
             f"{provider_id} embeddings request failed: {e}") from e
     except httpx.TimeoutException as e:
+        # PoolTimeout is handled above as not_sent (nothing was
+        # sent); Read/WriteTimeout here may have been billed.
         _record("timeout")
         raise _ProviderCallFailed(
             f"{provider_id} embeddings request failed: {e}") from e
@@ -477,7 +484,8 @@ def call_embeddings(provider_id: str, model: str, texts: list[str],
         data = body["data"]
         ordered = sorted(data, key=lambda d: d.get("index", 0))
         vectors = [list(d["embedding"]) for d in ordered]
-    except (KeyError, IndexError, TypeError, ValueError) as e:
+    except (KeyError, IndexError, TypeError, ValueError,
+            AttributeError) as e:
         usage = body.get("usage") if isinstance(locals().get("body"), dict) else None
         _record("bad_body", usage=usage)
         raise _ProviderCallFailed(

@@ -1492,7 +1492,8 @@ def _structured_consolidation_job(device_id: str, character_id: str,
             language=language, old_summary=old_summary)
         try:
             with usage_ledger.usage_context(
-                    chain="consolidation", device_id=device_id):
+                    chain="consolidation", device_id=device_id,
+                    letter_id=None):
                 raw = chat_complete(system, user, max_tokens=800,
                                     temperature=0.15, json_mode=True,
                                     call_budget=call_budget)
@@ -1522,7 +1523,8 @@ def _structured_consolidation_job(device_id: str, character_id: str,
         except ConsolidationSchemaError as first_error:
             try:
                 with usage_ledger.usage_context(
-                        chain="consolidation", device_id=device_id):
+                        chain="consolidation", device_id=device_id,
+                        letter_id=None):
                     raw = chat_complete(
                         system,
                         user + consolidation_schema.correction_prompt(

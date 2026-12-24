@@ -298,3 +298,180 @@ def test_estimate_tokens_conservative():
     assert usage_ledger.estimate_tokens("你好世界") == 4
     assert usage_ledger.estimate_tokens("hello world!") == 3
     assert usage_ledger.estimate_tokens("a") == 1
+
+
+# Gemini PR28 review fixes
+def test_usage_context_explicit_none_clears_outer():
+    usage_ledger.set_attribution(chain="generation",
+                                 device_id="dev-x", letter_id=7)
+    # Unpassed fields keep outer values...
+    with usage_ledger.usage_context(chain="review"):
+        assert usage_ledger._ctx.get()["device_id"] == "dev-x"
+        assert usage_ledger._ctx.get()["letter_id"] == 7
+    # ...explicit None clears them (mixed backfill must not
+    # inherit a stale device/letter and charge the wrong user).
+    with usage_ledger.usage_context(chain="embedding",
+                                    device_id=None, letter_id=None):
+        assert usage_ledger._ctx.get()["device_id"] is None
+        assert usage_ledger._ctx.get()["letter_id"] is None
+    # Outer context restored afterwards.
+    assert usage_ledger._ctx.get()["device_id"] == "dev-x"
+
+
+def test_normalize_usage_rejects_bool_and_nonfinite():
+    # bool rejected -> input side unknown -> incomplete for chat
+    assert usage_ledger.normalize_usage(
+        {"prompt_tokens": True, "completion_tokens": 5}) is None
+    assert usage_ledger.normalize_usage(
+        {"prompt_tokens": float("inf"),
+         "completion_tokens": float("nan")}) is None
+    assert usage_ledger.normalize_usage(
+        {"prompt_tokens": 10.9, "completion_tokens": 2}) == (10, 2)
+
+
+def test_total_only_usage_chat_not_priced_as_input():
+    # Chat: lone total must not be split as input-only.
+    assert usage_ledger.normalize_usage(
+        {"total_tokens": 100}) is None
+    # Embedding: output is genuinely zero, input-only is right.
+    assert usage_ledger.normalize_usage(
+        {"total_tokens": 100}, total_as_input=True) == (100, 0)
+    # End to end: chat success with total-only usage falls back
+    # to the character estimate, marked estimated.
+    usage_ledger.record(
+        usage_ledger.new_request_id(), provider="deepinfra",
+        model="deepseek-ai/DeepSeek-V3", chain_default="generation",
+        input_text="你好世界", max_tokens=900,
+        usage={"total_tokens": 100000}, output_text="你好")
+    (row,) = _rows()
+    assert row["estimated"] == 1
+    assert row["input_tokens"] == 4 and row["output_tokens"] == 2
+
+
+def test_record_creates_table_when_missing():
+    # Hot path no longer runs DDL; a not-yet-initialized DB still
+    # self-heals via the no-such-table fallback.
+    with database.connect() as conn:
+        conn.execute("DROP TABLE token_usage_ledger")
+    assert usage_ledger.record(
+        usage_ledger.new_request_id(), provider="qwen",
+        model="qwen-plus", chain_default="generation",
+        input_text="x", max_tokens=1,
+        usage={"prompt_tokens": 1, "completion_tokens": 1}) is True
+    assert len(_rows()) == 1
+
+
+# ChatGPT PR28 review fixes: exactly one row per HTTP attempt
+@pytest.mark.parametrize("exc,status,total", [
+    (httpx.ConnectError("x"), "not_sent", 0),
+    (httpx.ConnectTimeout("x"), "not_sent", 0),
+    (httpx.PoolTimeout("x"), "not_sent", 0),
+    (httpx.ReadTimeout("x"), "timeout", None),
+    (httpx.WriteTimeout("x"), "timeout", None),
+    (httpx.ReadError("x"), "transport_error", None),
+    (httpx.RemoteProtocolError("x"), "transport_error", None),
+])
+def test_chat_exception_classes_exactly_one_row(exc, status, total):
+    _configure("qwen")
+    def handler(url, payload):
+        raise exc
+    with patch.object(llm.httpx, "Client", _client_factory(handler)):
+        with pytest.raises(llm._ProviderCallFailed):
+            llm._call_provider(
+                "qwen", [{"role": "user", "content": "你好"}],
+                700, 0.7)
+    (row,) = _rows()  # exactly one row
+    assert row["status"] == status
+    if total is not None:
+        assert row["total_tokens"] == total and row["estimated"] == 0
+    else:
+        assert row["output_tokens"] == 700 and row["estimated"] == 1
+
+
+@pytest.mark.parametrize("exc,status", [
+    (httpx.PoolTimeout("x"), "not_sent"),
+    (httpx.ReadTimeout("x"), "timeout"),
+    (httpx.ReadError("x"), "transport_error"),
+])
+def test_embedding_exception_classes_exactly_one_row(exc, status):
+    _configure("siliconflow")
+    def handler(url, payload):
+        raise exc
+    with patch.object(llm.httpx, "Client", _client_factory(handler)):
+        with pytest.raises(llm._ProviderCallFailed):
+            llm.call_embeddings("siliconflow", "BAAI/bge-m3", ["文本"])
+    (row,) = _rows()
+    assert row["status"] == status and row["chain"] == "embedding"
+
+
+def test_chat_bad_body_typeerror_exactly_one_row():
+    _configure("qwen")
+    # body is a list: body["choices"] raises TypeError
+    handler = lambda url, payload: Resp(200, ["not", "a", "dict"])
+    with patch.object(llm.httpx, "Client", _client_factory(handler)):
+        with pytest.raises(llm._ProviderCallFailed):
+            llm._call_provider(
+                "qwen", [{"role": "user", "content": "你好"}],
+                700, 0.7)
+    (row,) = _rows()
+    assert row["status"] == "bad_body" and row["estimated"] == 1
+    assert row["output_tokens"] == 700
+
+
+def test_embedding_bad_body_attributeerror_exactly_one_row():
+    _configure("siliconflow")
+    # data items are strings: d.get raises AttributeError
+    handler = lambda url, payload: Resp(
+        200, {"data": ["nope"], "usage": {"prompt_tokens": 3}})
+    with patch.object(llm.httpx, "Client", _client_factory(handler)):
+        with pytest.raises(llm._ProviderCallFailed):
+            llm.call_embeddings("siliconflow", "BAAI/bge-m3", ["文本"])
+    (row,) = _rows()
+    assert row["status"] == "bad_body" and row["chain"] == "embedding"
+    assert row["input_tokens"] == 3 and row["output_tokens"] == 0
+
+
+def test_partial_usage_missing_side_estimated_not_zero():
+    # Only prompt reported: output filled by heuristic, estimated=1
+    # (cost therefore marked uncertain), known side kept exact.
+    usage_ledger.record(
+        usage_ledger.new_request_id(), provider="deepinfra",
+        model="deepseek-ai/DeepSeek-V3", chain_default="generation",
+        input_text="你好世界", max_tokens=900,
+        usage={"prompt_tokens": 100}, output_text="你好呀")
+    # Only completion reported: input filled by heuristic.
+    usage_ledger.record(
+        usage_ledger.new_request_id(), provider="deepinfra",
+        model="deepseek-ai/DeepSeek-V3", chain_default="generation",
+        input_text="你好世界", max_tokens=900,
+        usage={"completion_tokens": 50}, output_text="你好呀")
+    rows = _rows()
+    assert rows[0]["input_tokens"] == 100
+    assert rows[0]["output_tokens"] == 3
+    assert rows[0]["estimated"] == 1
+    assert rows[1]["input_tokens"] == 4
+    assert rows[1]["output_tokens"] == 50
+    assert rows[1]["estimated"] == 1
+
+
+def test_principal_lookup_failure_not_downgraded_to_dev():
+    def boom():
+        raise RuntimeError("db down")
+    with patch.object(usage_ledger.database, "connect", boom):
+        assert usage_ledger._principal_key("dev-reg-1") == \
+            "unresolved:dev-reg-1"
+
+
+def test_replies_exception_restores_outer_attribution():
+    from app import replies
+    usage_ledger.set_attribution(chain="generation",
+                                 device_id="outer-dev", letter_id=99)
+    letter = {"id": 1, "character_id": "US01"}
+    with patch.object(replies.database, "due_user_letters",
+                      return_value=[letter]), \
+            patch.object(replies.database, "character_for_llm",
+                         side_effect=RuntimeError("boom")):
+        with pytest.raises(RuntimeError):
+            replies.process_due_replies("dev-x")
+    ctx = usage_ledger._ctx.get()
+    assert ctx["device_id"] == "outer-dev" and ctx["letter_id"] == 99

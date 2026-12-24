@@ -673,7 +673,8 @@ def process_embedding_backfill(limit: int = BACKFILL_LIMIT) -> dict:
         with usage_ledger.usage_context(
                 chain="embedding",
                 device_id=_devices.pop() if len(_devices) == 1
-                else None):
+                else None,
+                letter_id=None):
             vectors = embed_texts(
                 [(m.get("text") or "")[:2000] for m in todo], target)
     except Exception:
