@@ -763,6 +763,68 @@ CREATE INDEX IF NOT EXISTS idx_token_usage_principal_day
     ON token_usage_ledger (principal_key, day);
 CREATE INDEX IF NOT EXISTS idx_token_usage_letter
     ON token_usage_ledger (letter_id);
+-- Wallet Batch 1B aggregates/reservations (app/usage_ledger.py).
+
+CREATE TABLE IF NOT EXISTS token_usage_daily (
+    principal_key TEXT NOT NULL,
+    day TEXT NOT NULL,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    reserved_tokens INTEGER NOT NULL DEFAULT 0,
+    crisis_exempt_tokens INTEGER NOT NULL DEFAULT 0,
+    optional_tokens INTEGER NOT NULL DEFAULT 0,
+    estimated_tokens INTEGER NOT NULL DEFAULT 0,
+    letters INTEGER NOT NULL DEFAULT 0,
+    degraded_count INTEGER NOT NULL DEFAULT 0,
+    cost_verified REAL NOT NULL DEFAULT 0,
+    cost_estimated REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (principal_key, day)
+);
+CREATE TABLE IF NOT EXISTS letter_usage_budget (
+    letter_id INTEGER PRIMARY KEY,
+    principal_key TEXT NOT NULL,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    reserved_tokens INTEGER NOT NULL DEFAULT 0,
+    crisis_exempt_tokens INTEGER NOT NULL DEFAULT 0,
+    degraded_count INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS token_usage_reservation (
+    reservation_id TEXT PRIMARY KEY,
+    principal_key TEXT NOT NULL,
+    device_id TEXT,
+    letter_id INTEGER,
+    day TEXT NOT NULL,
+    chain TEXT NOT NULL,
+    provider TEXT,
+    model TEXT,
+    tier_cap INTEGER,
+    reserved_input_tokens INTEGER NOT NULL,
+    reserved_output_tokens INTEGER NOT NULL,
+    reserved_total_tokens INTEGER NOT NULL,
+    actual_total_tokens INTEGER,
+    status TEXT NOT NULL DEFAULT 'reserved',
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    settled_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_token_usage_reservation_status
+    ON token_usage_reservation (status, expires_at);
+CREATE TABLE IF NOT EXISTS token_usage_site_daily (
+    day TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    chain TEXT NOT NULL,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    requests INTEGER NOT NULL DEFAULT 0,
+    estimated_count INTEGER NOT NULL DEFAULT 0,
+    estimated_cost REAL NOT NULL DEFAULT 0,
+    cost_verified REAL NOT NULL DEFAULT 0,
+    cost_estimated REAL NOT NULL DEFAULT 0,
+    currency TEXT,
+    PRIMARY KEY (day, provider, model, chain)
+);
 """
 
 # Resolve Batch 2 DDL tokens (single source: the _*_table_sql
@@ -903,6 +965,12 @@ def init_db() -> None:
     _journal.ensure_tables()
     _journal_vault.ensure_tables()
     _migrate_columns()
+    # Wallet 1B orphan reservations: a crash between reserve and
+    # settle conservatively charges the reserved amount before
+    # serving (never released, never left occupying).
+    from . import usage_ledger as _usage_ledger
+    _usage_ledger.ensure_tables()
+    _usage_ledger.reclaim_expired()
     _migrate_persona_summary_versions()
     _migrate_persona_last_interaction()
     _migrate_character_age_nullable()
@@ -6666,6 +6734,12 @@ def merge_device_data(source_device_id: str, target_device_id: str,
         from . import journal as _journal
         counts.update(_journal.merge_device_journal_data(
             conn, source_device_id, target_device_id))
+
+        # Wallet 1B: settled aggregates + unsettled reservations
+        # follow the account in this same transaction.
+        from . import usage_ledger as _usage_ledger
+        _usage_ledger.merge_principal_in_txn(
+            conn, source_device_id, target_device_id)
 
         conn.execute(
             "INSERT INTO device_merges (source_device_id, target_device_id,"
