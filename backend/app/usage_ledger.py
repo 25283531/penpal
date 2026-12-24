@@ -1127,6 +1127,14 @@ def gate_optional(*, kind, chain, provider=None, model=None,
     return rid
 
 
+def _pause_stats_only(principal_key, letter_id) -> None:
+    """Cap-blocked exploration: same aggregate stats as a
+    paused optional call, without raising."""
+    with contextlib.suppress(Exception):
+        database.record_violation("wallet_optional_paused_cap")
+    _note_degraded(principal_key, letter_id)
+
+
 def exploration_allowed(device_id, letter_id=None) -> bool:
     """Exploration slots are optional injection (50k tier):
     allowed only while letter and daily totals (incl. in-flight
@@ -1153,6 +1161,7 @@ def exploration_allowed(device_id, letter_id=None) -> bool:
                 " FROM token_usage_daily WHERE principal_key=?"
                 " AND day=?", (principal, day)).fetchone()
             if row is not None and row["used"] >= caps["daily_cap"]:
+                _pause_stats_only(principal, letter_id)
                 return False
             if letter_id is not None:
                 row = conn.execute(
@@ -1161,6 +1170,7 @@ def exploration_allowed(device_id, letter_id=None) -> bool:
                     (letter_id,)).fetchone()
                 if row is not None and \
                         row["used"] >= caps["tier_embedding"]:
+                    _pause_stats_only(principal, letter_id)
                     return False
         return True
     except Exception:

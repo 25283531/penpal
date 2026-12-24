@@ -367,6 +367,15 @@ def process_due_replies(device_id: str, day: str | None = None,
                     "review_exhausted": state["exhausted"],
                     "next_retry_at": state["next_retry_at"]})
                 continue
+            except usage_ledger.OptionalCallPaused as e:
+                # Failover wallet pause stops THIS letter only;
+                # later letters (incl. crisis) still process.
+                result["queued"] += 1
+                result["details"].append({
+                    "letter_id": letter["id"],
+                    "status": "queued_schedule",
+                    "code": "wallet_paused", "reason": e.reason})
+                continue
             except LLMCallBudgetExhausted:
                 # Budget spent by earlier letters (or by this letter's
                 # own correction/revision attempts): queue for a later

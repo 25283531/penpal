@@ -100,7 +100,7 @@ login attempts and verification-code sends (rate limiting and
 abuse prevention), and hashes of verification codes and captchas.</li>
 <li><strong>Model usage records</strong>: for each model call
 we record the provider and model identifiers and the input /
-output token counts (estimated for some failed requests),
+output token counts (estimated for some requests),
 linked to your device/account identifier for quota control.
 Detailed records are kept for 90 days; deleting your account
 removes the linked details and account-level aggregates, and
@@ -258,7 +258,7 @@ reflected in the app's privacy summary.</p>
 <a href="mailto:{CONTACT_EMAIL}">{CONTACT_EMAIL}</a>。人物均为 AI
 生成的虚拟人物，是知己不是恋人；仅限年满 18 周岁用户。我们收集
 邮箱、出生日期（仅核对年龄、加密保存、不原样展示）、虚拟世界
-昵称、国家/省份、信件与 AI 回信、由信件提炼的记忆、设备编号、
+昵称、国家/省份、信件（中文 2000 / 英文 6000 非空白字符）与 AI 回信、由信件提炼的记忆、设备编号、模型用量记录（服务商/模型与 token 数，部分估算，关联账号控额度，明细保留 90 天，删号清关联明细与聚合、仅留无标识总量）、
 订阅状态及安全日志（IP 与时间）。生成回信时，信件、相关记忆与
 昵称会发送给服务器配置的大模型服务商（硅基流动、阿里云千问、
 腾讯混元、智谱、DeepInfra 之一）；邮箱、密码、出生日期不会发给大模型服务商。

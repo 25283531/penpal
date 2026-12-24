@@ -317,6 +317,10 @@ def test_privacy_letter_length_and_usage_disclosure():
     assert "2,000 non-space characters in Chinese or 6,000" \
         in public_pages.privacy_page_html()
     assert "Model usage records" in public_pages.privacy_page_html()
+    html = public_pages.privacy_page_html()
+    assert "estimated for some requests" in html
+    assert "中文 2000 / 英文 6000 非空白字符" in html  # 中文摘要同步
+    assert "模型用量记录" in html and "90 天" in html
     raw = (pathlib.Path(__file__).resolve().parents[2]
            / "app/app/src/main/res/raw/privacy_policy.txt")
     for text in (raw.read_text(encoding="utf-8"),
@@ -324,3 +328,120 @@ def test_privacy_letter_length_and_usage_disclosure():
         assert "中2000/英6000非空白字符" in text
         assert "用量记录" in text and "90天" in text
         assert "≤2000字" not in text
+
+
+# --- Gemini/ChatGPT round: pause propagation + attribution ------
+
+def test_backfill_pause_not_swallowed_no_backoff():
+    from app import embeddings
+    _configure("siliconflow")
+    database.set_setting("embedding.enabled", "1")
+    database.set_setting("embedding.provider", "")
+    device = "w2-backfill-dev"
+    letter = database.create_user_letter(
+        device, "US01", "来信", "2020-01-01T00:00:00+00:00", False)
+    m = database.create_memory(
+        device, "US01", "note", "用户养了一只猫", confidence="high",
+        source_letter_ids=[letter["id"]])
+    _seed_letter_total(letter["id"], 50000, device)
+    calls = []
+    vec = [0.0] * 1024; vec[0] = 1.0
+    body = {"data": [{"index": i, "embedding": vec}
+                     for i in range(64)],
+            "usage": {"prompt_tokens": 5, "total_tokens": 5}}
+    handler = lambda url, payload: calls.append(url) or Resp(200, body)
+    before = _violations().get("wallet_optional_paused_cap", 0)
+    with patch.object(llm.httpx, "Client", _client(handler)):
+        result = embeddings.process_embedding_backfill(limit=500)
+    assert result["skipped_wallet_paused"] >= 1
+    # Exactly one pre-check: pause is not retried 3x.
+    assert _violations().get(
+        "wallet_optional_paused_cap", 0) - before == 1
+    # Our group paused before HTTP (other devices' groups in a
+    # full-suite run may legitimately call the handler).
+    with database.connect() as conn:
+        row = conn.execute(
+            "SELECT attempts FROM memory_embeddings"
+            " WHERE revision_id=?",
+            (m["current_revision_id"],)).fetchone()
+    assert row is None or row["attempts"] == 0
+
+
+def test_backfill_split_by_source_letter():
+    from app import embeddings
+    _configure("siliconflow")
+    database.set_setting("embedding.enabled", "1")
+    database.set_setting("embedding.provider", "")
+    device = "w2-split-dev"
+    l1 = database.create_user_letter(
+        device, "US01", "一", "2020-01-01T00:00:00+00:00", False)
+    l2 = database.create_user_letter(
+        device, "US01", "二", "2020-01-01T00:00:00+00:00", False)
+    database.create_memory(device, "US01", "note", "甲记忆",
+                           confidence="high",
+                           source_letter_ids=[l1["id"]])
+    database.create_memory(device, "US01", "note", "乙记忆",
+                           confidence="high",
+                           source_letter_ids=[l2["id"]])
+    _seed_letter_total(l1["id"], 50000, device)  # only l1 at tier
+    vec = [0.0] * 1024; vec[0] = 1.0
+    body = {"data": [{"index": 0, "embedding": vec}],
+            "usage": {"prompt_tokens": 5, "total_tokens": 5}}
+    handler = lambda url, payload: Resp(200, body)
+    with patch.object(llm.httpx, "Client", _client(handler)):
+        result = embeddings.process_embedding_backfill(limit=500)
+    assert result["skipped_wallet_paused"] >= 1
+    assert result["generated"] >= 1  # l2 group still embeds
+
+
+def test_embed_query_pause_silent_fallback():
+    from app import embeddings
+    _configure("siliconflow")
+    _seed_letter_total(20, 50000)
+    ul.set_attribution(chain="embedding", device_id=DEV, letter_id=20)
+    before = _violations().get(embeddings.COUNT_QUERY_FAILED, 0)
+    assert embeddings.embed_query("查询文本") == (None, None)
+    assert _violations().get(
+        embeddings.COUNT_QUERY_FAILED, 0) == before
+
+
+def test_failover_pause_queues_one_letter_continues():
+    from app import replies
+    device = "w2-replies-dev"
+    l1 = database.create_user_letter(
+        device, "US01", "第一封", "2020-01-01T00:00:00+00:00", False)
+    l2 = database.create_user_letter(
+        device, "US01", "第二封", "2020-01-01T00:00:00+00:00", False)
+    calls = {"n": 0}
+    def fake(*a, **kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ul.OptionalCallPaused("cap")
+        return "回信内容，慢慢聊。"
+    with patch.object(replies, "generate_reply_text", side_effect=fake):
+        result = replies.process_due_replies(device)
+    assert result["queued"] == 1 and result["replied"] == 1
+    codes = {d["letter_id"]: d.get("code") for d in result["details"]}
+    assert codes[l1["id"]] == "wallet_paused"
+
+
+def test_wallet_enabled_malformed_400():
+    from app import admin
+    with pytest.raises(admin.ApiError) as e:
+        admin._validate_settings({"wallet.enabled": "junk"})
+    assert e.value.status_code == 400
+    assert admin._validate_settings(
+        {"wallet.enabled": "off"})["wallet.enabled"] == "0"
+    assert admin._validate_settings(
+        {"wallet.enabled": True})["wallet.enabled"] == "1"
+
+
+def test_exploration_cap_records_stats():
+    _seed_letter_total(30, 50000)
+    assert not ul.exploration_allowed(DEV, 30)
+    assert _violations()["wallet_optional_paused_cap"] >= 1
+    with database.connect() as conn:
+        row = conn.execute(
+            "SELECT degraded_count FROM letter_usage_budget"
+            " WHERE letter_id=30").fetchone()
+    assert row["degraded_count"] >= 1

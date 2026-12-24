@@ -335,6 +335,8 @@ def embed_texts(texts: list[str], target: dict | None = None,
                     timeout=target["timeout"],
                     dimension=target["dimension"])
             break
+        except usage_ledger.OptionalCallPaused:
+            raise  # wallet pause: never retry, never provider failure
         except Exception as e:  # provider HTTP/timeout/bad body
             last_error = e
     else:
@@ -375,6 +377,8 @@ def embed_query(text: str, target: dict | None = None,
             float(target.get("timeout") or 5), 5.0)
         return normalize(embed_texts(
             [text[:4000]], query_target, max_retries=0)[0]), target
+    except usage_ledger.OptionalCallPaused:
+        return None, None  # silent keyword fallback, not a fault
     except Exception:
         _count(COUNT_QUERY_FAILED)
         return None, None
@@ -601,6 +605,9 @@ def process_embedding_backfill(limit: int = BACKFILL_LIMIT) -> dict:
             " r.kind, r.text, r.entity, r.fact_key, r.confidence,"
             " r.status, r.valid_until,"
             " COALESCE(s.embedding_enabled, 1) AS embedding_enabled,"
+            " (SELECT MAX(ms.source_letter_id) FROM memory_sources ms"
+            "  WHERE ms.revision_id = m.current_revision_id)"
+            "  AS source_letter_id,"
             " e.attempts AS emb_attempts"
             " FROM memories m"
             " JOIN memory_revisions r"
@@ -669,14 +676,20 @@ def process_embedding_backfill(limit: int = BACKFILL_LIMIT) -> dict:
     # server, no identifiers attached. A wallet pause skips the
     # device group WITHOUT burning attempts/backoff — it is not
     # a provider failure and retries next pass / next day.
-    groups: dict[str, list[dict]] = {}
+    # Split by source letter too: the 50k tier is per letter, so
+    # a memory is gated against (and charged to) its latest
+    # source letter; source-less memories form a device bucket
+    # (letter_id=None, daily line only).
+    groups: dict[tuple, list[dict]] = {}
     for memory in todo:
-        groups.setdefault(memory["device_id"], []).append(memory)
-    for device_id, group in groups.items():
+        groups.setdefault(
+            (memory["device_id"], memory.get("source_letter_id")),
+            []).append(memory)
+    for (device_id, source_letter_id), group in groups.items():
         try:
             with usage_ledger.usage_context(
                     chain="embedding", device_id=device_id,
-                    letter_id=None):
+                    letter_id=source_letter_id):
                 vectors = embed_texts(
                     [(m.get("text") or "")[:2000] for m in group],
                     target)

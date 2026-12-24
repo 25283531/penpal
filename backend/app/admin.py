@@ -515,6 +515,14 @@ def _validate_settings(values: dict) -> dict[str, str]:
             if val not in PROVIDER_NAMES:
                 raise ApiError(400, "unknown_llm_provider", f"unknown LLM provider: {val}")
             cleaned[key] = val
+        elif key == "wallet.enabled":
+            if raw in (True, 1, "1", "true", "on"):
+                cleaned[key] = "1"
+            elif raw in (False, 0, "0", "false", "off"):
+                cleaned[key] = "0"
+            else:
+                raise ApiError(400, "invalid_wallet_enabled",
+                               "wallet.enabled must be boolean")
         elif key in ("memory.evolution_enabled",
                      "memory.reflection_enabled") or key.endswith(".enabled"):
             cleaned[key] = "1" if raw in (True, 1, "1", "true", "on") else "0"
