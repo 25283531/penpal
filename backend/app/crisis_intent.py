@@ -8,6 +8,7 @@ No two real providers -> layer does not enable. Reasons neither
 requested nor stored. Harmless verdict does NOT admit letter to
 memory/vectorisation (keyword gates unchanged).
 """
+import contextvars
 import json
 import logging
 import time
@@ -15,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeou
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-from . import crisis, database
+from . import crisis, database, usage_ledger
 
 logger = logging.getLogger(__name__)
 
@@ -187,10 +188,12 @@ def _judge_once(target: dict, payload: dict,
         timeout = min(timeout, deadline - time.monotonic())
         if timeout <= 0:
             raise TimeoutError("crisis intent deadline exceeded")
-    raw = chat_complete(_SYSTEM, json.dumps(payload, ensure_ascii=False),
-        max_tokens=100, temperature=0.0, json_mode=True,
-        provider=target["provider"], model=target["model"],
-        timeout=timeout)
+    with usage_ledger.usage_context(chain="crisis_exempt"):
+        raw = chat_complete(
+            _SYSTEM, json.dumps(payload, ensure_ascii=False),
+            max_tokens=100, temperature=0.0, json_mode=True,
+            provider=target["provider"], model=target["model"],
+            timeout=timeout)
     return _parse(raw)
 
 
@@ -287,7 +290,11 @@ def _judge_round(judges: list[dict], payload: dict) -> list[dict]:
     deadline = time.monotonic() + _timeout_seconds()
     pool = ThreadPoolExecutor(max_workers=2)
     try:
-        futures = [pool.submit(_judge_once, j, payload, deadline)
+        # Wallet 1A: propagate letter/device attribution into the
+        # judge threads (contextvars do not cross threads alone);
+        # each judge still overrides chain=crisis_exempt itself.
+        futures = [pool.submit(contextvars.copy_context().run,
+                               _judge_once, j, payload, deadline)
                    for j in judges]
         results = []
         for f in futures:

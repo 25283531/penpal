@@ -21,7 +21,7 @@ import logging
 
 import httpx
 
-from . import database, personality
+from . import database, personality, usage_ledger
 from .lang import EN, ZH_HANT, detect_language, language_name
 
 logger = logging.getLogger(__name__)
@@ -372,27 +372,58 @@ def _call_provider(provider_id: str, messages: list[dict],
         "Authorization": f"Bearer {cfg['api_key']}",
         "Content-Type": "application/json",
     }
+    effective_model = model or cfg["model"]
+    # Wallet 1A: exactly one ledger row per HTTP attempt, written
+    # here at the exit so retries/failover each account for
+    # themselves. Input text is used only to estimate token count
+    # when the provider returns no usage; it is never stored.
+    request_id = usage_ledger.new_request_id()
+    input_text = "\n".join(str(m.get("content") or "")
+                           for m in messages)
+    def _record(status, usage=None, output_text="",
+                http_status=None):
+        usage_ledger.record(
+            request_id, provider=provider_id,
+            model=effective_model, chain_default="generation",
+            input_text=input_text, max_tokens=max_tokens,
+            usage=usage, output_text=output_text, status=status,
+            http_status=http_status)
     try:
         with httpx.Client(timeout=timeout, trust_env=False) as client:
-            payload = {"model": model or cfg["model"],
+            payload = {"model": effective_model,
                        "messages": messages,
                        "temperature": temperature,
                        "max_tokens": max_tokens}
             if json_mode:
-                # OpenAI-compatible structured-output hint; callers
-                # still schema-validate (never trust the hint).
                 payload["response_format"] = {"type": "json_object"}
             resp = client.post(url, headers=headers, json=payload)
+    except (httpx.ConnectError, httpx.ConnectTimeout,
+            httpx.PoolTimeout) as e:
+        _record("not_sent")
+        raise _ProviderCallFailed(f"{provider_id} request failed: {e}") from e
+    except httpx.TimeoutException as e:
+        # PoolTimeout is handled above as not_sent (nothing was
+        # sent); Read/WriteTimeout here may have been billed.
+        _record("timeout")
+        raise _ProviderCallFailed(f"{provider_id} request failed: {e}") from e
     except httpx.HTTPError as e:
+        _record("transport_error")
         raise _ProviderCallFailed(f"{provider_id} request failed: {e}") from e
     if resp.status_code != 200:
+        _record("http_error", http_status=resp.status_code)
         raise _ProviderCallFailed(
             f"{provider_id} API returned HTTP {resp.status_code}: {resp.text[:300]}")
     try:
-        return resp.json()["choices"][0]["message"]["content"].strip()
-    except (KeyError, IndexError, ValueError) as e:
+        body = resp.json()
+        content = body["choices"][0]["message"]["content"].strip()
+    except (KeyError, IndexError, ValueError, AttributeError,
+            TypeError) as e:
+        usage = body.get("usage") if isinstance(locals().get("body"), dict) else None
+        _record("bad_body", usage=usage)
         raise _ProviderCallFailed(
             f"unexpected {provider_id} response: {resp.text[:300]}") from e
+    _record("success", usage=body.get("usage"), output_text=content)
+    return content
 
 
 def call_embeddings(provider_id: str, model: str, texts: list[str],
@@ -405,7 +436,8 @@ def call_embeddings(provider_id: str, model: str, texts: list[str],
     _ProviderCallFailed on HTTP error / timeout / bad body — the
     caller owns bounded retries and keyword fallback. The payload
     carries only the texts and model: no user/device identifiers.
-    """
+    Wallet 1A: one ledger row per attempt (chain=embedding,
+    output tokens are genuinely zero)."""
     cfg = _provider_config(provider_id)
     url = f"{cfg['base_url'].rstrip('/')}/embeddings"
     headers = {
@@ -415,28 +447,52 @@ def call_embeddings(provider_id: str, model: str, texts: list[str],
     payload: dict = {"model": model, "input": texts,
                      "encoding_format": "float"}
     if dimension and provider_id == "qwen":
-        # DashScope text-embedding-v3/v4 accept an explicit
-        # dimension; bge-m3 is fixed at 1024 and rejects extras
-        # on some gateways, so it is only sent where documented.
         payload["dimensions"] = dimension
+    request_id = usage_ledger.new_request_id()
+    input_text = "\n".join(texts)
+    def _record(status, usage=None, http_status=None):
+        usage_ledger.record(
+            request_id, provider=provider_id, model=model,
+            chain_default="embedding", input_text=input_text,
+            max_tokens=0, usage=usage, status=status,
+            http_status=http_status)
     try:
         with httpx.Client(timeout=timeout, trust_env=False) as client:
             resp = client.post(url, headers=headers, json=payload)
+    except (httpx.ConnectError, httpx.ConnectTimeout,
+            httpx.PoolTimeout) as e:
+        _record("not_sent")
+        raise _ProviderCallFailed(
+            f"{provider_id} embeddings request failed: {e}") from e
+    except httpx.TimeoutException as e:
+        # PoolTimeout is handled above as not_sent (nothing was
+        # sent); Read/WriteTimeout here may have been billed.
+        _record("timeout")
+        raise _ProviderCallFailed(
+            f"{provider_id} embeddings request failed: {e}") from e
     except httpx.HTTPError as e:
+        _record("transport_error")
         raise _ProviderCallFailed(
             f"{provider_id} embeddings request failed: {e}") from e
     if resp.status_code != 200:
+        _record("http_error", http_status=resp.status_code)
         raise _ProviderCallFailed(
             f"{provider_id} embeddings API returned HTTP "
             f"{resp.status_code}: {resp.text[:300]}")
     try:
-        data = resp.json()["data"]
+        body = resp.json()
+        data = body["data"]
         ordered = sorted(data, key=lambda d: d.get("index", 0))
-        return [list(d["embedding"]) for d in ordered]
-    except (KeyError, IndexError, TypeError, ValueError) as e:
+        vectors = [list(d["embedding"]) for d in ordered]
+    except (KeyError, IndexError, TypeError, ValueError,
+            AttributeError) as e:
+        usage = body.get("usage") if isinstance(locals().get("body"), dict) else None
+        _record("bad_body", usage=usage)
         raise _ProviderCallFailed(
             f"unexpected {provider_id} embeddings response: "
             f"{resp.text[:300]}") from e
+    _record("success", usage=body.get("usage"))
+    return vectors
 
 
 def _require_explicit_provider(provider_id: str,

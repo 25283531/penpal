@@ -733,6 +733,36 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_subscriptions_original_txn
     WHERE original_transaction_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_subscriptions_device
     ON subscriptions (device_id);
+-- Wallet-defense Batch 1A usage ledger (app/usage_ledger.py):
+-- one row per actual provider HTTP attempt, numbers/identifiers
+-- only, never text. request_id UNIQUE = one request one row.
+CREATE TABLE IF NOT EXISTS token_usage_ledger (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_id TEXT NOT NULL UNIQUE,
+    principal_key TEXT NOT NULL,
+    device_id TEXT,
+    letter_id INTEGER,
+    day TEXT NOT NULL,
+    chain TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT,
+    input_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    total_tokens INTEGER NOT NULL,
+    provider_total_tokens INTEGER,
+    estimated INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    estimated_cost REAL,
+    currency TEXT,
+    pricing_version TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_token_usage_day
+    ON token_usage_ledger (day);
+CREATE INDEX IF NOT EXISTS idx_token_usage_principal_day
+    ON token_usage_ledger (principal_key, day);
+CREATE INDEX IF NOT EXISTS idx_token_usage_letter
+    ON token_usage_ledger (letter_id);
 """
 
 # Resolve Batch 2 DDL tokens (single source: the _*_table_sql
@@ -971,6 +1001,9 @@ def _migrate_columns() -> None:
         "memory_settings": [
             ("embedding_enabled", "INTEGER NOT NULL DEFAULT 1"),
         ],
+        "token_usage_ledger": [
+            ("provider_total_tokens", "INTEGER"),
+        ],
         "subscriptions": [
             ("last_notification_uuid", "TEXT"),
             ("last_notification_signed_date", "INTEGER"),
@@ -981,7 +1014,19 @@ def _migrate_columns() -> None:
             existing = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
             for name, coltype in cols:
                 if name not in existing:
-                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {coltype}")
+                    try:
+                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {coltype}")
+                    except sqlite3.OperationalError as exc:
+                        # Concurrent process added it between the
+                        # PRAGMA check and the ALTER: duplicate
+                        # column is success if the column is now
+                        # present, anything else still raises.
+                        if "duplicate column" not in str(exc):
+                            raise
+                        now = {r[1] for r in conn.execute(
+                            f"PRAGMA table_info({table})").fetchall()}
+                        if name not in now:
+                            raise
 
 
 def _migrate_persona_summary_versions() -> None:

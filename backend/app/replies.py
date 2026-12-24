@@ -19,6 +19,7 @@ import logging
 from datetime import date, datetime, timezone
 
 from . import (crisis, crisis_intent, database, eligibility,
+               usage_ledger,
                evolution, journal)
 from .content_filter import (
     boundary_instruction, classify_user_letter, validate_reply)
@@ -235,248 +236,263 @@ def process_due_replies(device_id: str, day: str | None = None,
     # per-call budget; scheduler passes share one global budget.
     budget = (generation_budget if generation_budget is not None
               else _idle_generation_budget())
-    for letter in due:
-        result["processed"] += 1
-        char = database.character_for_llm(letter["character_id"], device_id)
-        if not char:
-            result["failed"] += 1
-            result["details"].append({"letter_id": letter["id"], "status": "character_not_found",
-                                      "code": "character_not_found"})
-            continue
-        # Crisis protocol: explicit self-harm / suicidal expression
-        # NEVER goes through free-form LLM generation. Fixed
-        # human-reviewed template (empathy + regional hotlines),
-        # recorded only as an aggregate counter (no text, no
-        # device). Also covers crisis letters queued before this
-        # protocol shipped. Consolidation is skipped below so the
-        # crisis content is not distilled into persona memory.
-        # Dual-model intent adjudication (persisted verdict reused;
-        # legacy queued letters adjudicated now). Fail-closed:
-        # judge failure -> crisis template, never free generation.
-        is_crisis = crisis_intent.assess_letter(letter)
-        if is_crisis:
-            reply = deliver_crisis_reply(device_id, letter, char["name"])
-            if reply is None:
+    # try/finally with token restore: an uncaught error mid-loop
+    # must not leave this letter's attribution in the thread
+    # contextvars for the next task to inherit, and restoring
+    # (vs clearing) preserves any outer caller's attribution.
+    _attr_token = usage_ledger.snapshot_attribution()
+    try:
+        for letter in due:
+            # Wallet 1A attribution: every model call for this letter
+            # (crisis adjudication, query embedding, generation,
+            # review) inherits device+letter; chain is overridden by
+            # the review/crisis/embedding entry points.
+            usage_ledger.set_attribution(chain="generation",
+                                         device_id=device_id,
+                                         letter_id=letter["id"])
+            result["processed"] += 1
+            char = database.character_for_llm(letter["character_id"], device_id)
+            if not char:
+                result["failed"] += 1
+                result["details"].append({"letter_id": letter["id"], "status": "character_not_found",
+                                          "code": "character_not_found"})
+                continue
+            # Crisis protocol: explicit self-harm / suicidal expression
+            # NEVER goes through free-form LLM generation. Fixed
+            # human-reviewed template (empathy + regional hotlines),
+            # recorded only as an aggregate counter (no text, no
+            # device). Also covers crisis letters queued before this
+            # protocol shipped. Consolidation is skipped below so the
+            # crisis content is not distilled into persona memory.
+            # Dual-model intent adjudication (persisted verdict reused;
+            # legacy queued letters adjudicated now). Fail-closed:
+            # judge failure -> crisis template, never free generation.
+            is_crisis = crisis_intent.assess_letter(letter)
+            if is_crisis:
+                reply = deliver_crisis_reply(device_id, letter, char["name"])
+                if reply is None:
+                    result["details"].append({
+                        "letter_id": letter["id"], "status": "already_replied",
+                        "code": "crisis_referral",
+                    })
+                    continue
+                result["replied"] += 1
                 result["details"].append({
-                    "letter_id": letter["id"], "status": "already_replied",
-                    "code": "crisis_referral",
+                    "letter_id": letter["id"], "reply_id": reply["id"],
+                    "status": "replied", "code": "crisis_referral",
                 })
                 continue
-            result["replied"] += 1
-            result["details"].append({
-                "letter_id": letter["id"], "reply_id": reply["id"],
-                "status": "replied", "code": "crisis_referral",
-            })
-            continue
-        if budget is not None and budget["used"] >= budget["limit"]:
-            result["queued"] += 1
-            result["details"].append({
-                "letter_id": letter["id"],
-                "status": "queued_schedule",
-                "code": "idle_batch_limit"})
-            continue
-        # ReviewRejected backoff: regeneration is expensive and a
-        # repeatedly-rejected letter must not burn 2 generations +
-        # 2 reviews every pass. Crisis above already bypassed this
-        # gate (static template always sends). `today` is the
-        # pass clock (injectable in tests).
-        attempt_state = database.review_attempt_state(letter["id"])
-        next_retry_at = (attempt_state or {}).get("next_retry_at")
-        if next_retry_at:
-            bound = (today + "T23:59:59+00:00"
-                     if len(today) == 10 else today)
-            if next_retry_at > bound:
+            if budget is not None and budget["used"] >= budget["limit"]:
                 result["queued"] += 1
                 result["details"].append({
                     "letter_id": letter["id"],
-                    "status": "queued_review",
-                    "code": "semantic_review_backoff",
-                    "review_attempts": attempt_state["attempts"],
-                    "next_retry_at": next_retry_at})
+                    "status": "queued_schedule",
+                    "code": "idle_batch_limit"})
                 continue
-        language = detect_language(letter["text"])
-        # §5.2 soft grading: explicit/abusive incoming letter gets
-        # a temporary boundary instruction (and never enters memory
-        # consolidation — evolution filters it). The letter itself
-        # is never blocked and no judgement is shown to the user.
-        soft = classify_user_letter(letter["text"])
-        boundary_note = (boundary_instruction(language)
-                         if soft["flagged"] else None)
-        try:
-            full_context = build_reply_context_full(
-                device_id, letter["character_id"],
-                query_text=letter["text"], language=language,
-                cadence_state=letter.get("cadence_state_snapshot"))
-            context = full_context["text"]
-            injected = full_context["memories"]
-            journal_selection = full_context.get("journal") or {}
-            # The shared budget is reserved per actual provider
-            # request inside generate_reply_text (PR23 P1); this
-            # layer only passes it through and queues the letter
-            # when it runs out mid-generation.
-            text = generate_reply_text(char, letter["text"], context=context,
-                                       language=language,
-                                       boundary_note=boundary_note,
-                                       call_budget=budget)
-        except ReviewUnavailable as e:
-            # Fail-closed (定稿 §5.1.4): classifier timeout/failure
-            # pauses sending. The letter stays in_transit and is
-            # retried next pass; attempts accumulate and exhaustion
-            # raises a one-time aggregate alert. Unreviewed dynamic
-            # content is never sent; no static apology template is
-            # substituted automatically because that would consume
-            # the letter and deny the user a real reply once the
-            # classifier recovers.
-            state = database.record_review_unavailable(letter["id"])
-            result["queued"] += 1
-            result["details"].append({
-                "letter_id": letter["id"], "status": "queued_review",
-                "code": "semantic_review_unavailable",
-                "review_attempts": state["attempts"],
-                "review_exhausted": state["exhausted"],
-                "error": str(e)[:200]})
-            continue
-        except ReviewRejected as e:
-            # Still hitting semantic review after the one revision:
-            # not sent. Letter stays in_transit; counted with
-            # exponential backoff (next_retry_at) so regeneration
-            # is not repeated every scheduler pass, and toward the
-            # same one-time exhaustion alert as unavailable.
-            state = database.record_review_rejected(letter["id"])
-            database.record_violation(semantic_review.COUNT_REJECTED)
-            result["queued"] += 1
-            result["details"].append({
-                "letter_id": letter["id"], "status": "queued_review",
-                "code": "semantic_review_rejected",
-                "categories": e.categories,
-                "review_attempts": state["attempts"],
-                "review_exhausted": state["exhausted"],
-                "next_retry_at": state["next_retry_at"]})
-            continue
-        except LLMCallBudgetExhausted:
-            # Budget spent by earlier letters (or by this letter's
-            # own correction/revision attempts): queue for a later
-            # pass inside the idle window, never exceed the cap.
-            result["queued"] += 1
-            result["details"].append({
-                "letter_id": letter["id"],
-                "status": "queued_schedule",
-                "code": "idle_batch_limit"})
-            continue
-        except LLMDeferred as e:
-            # Busy/idle schedule: queue until the model's window
-            # opens. Not a failure, no attempt counting, and no
-            # reroute to a busy-time model (cost intent).
-            result["queued"] += 1
-            result["details"].append({
-                "letter_id": letter["id"],
-                "status": "queued_schedule",
-                "code": "model_schedule_deferred",
-                "entry": e.entry_id,
-                "next_available": (e.next_available.isoformat()
-                                   if e.next_available else None)})
-            continue
-        except LLMNotConfigured:
-            result["queued"] += 1
-            result["llm_unavailable"] = True
-            result["details"].append({"letter_id": letter["id"], "status": "queued_no_llm",
-                                      "code": "llm_not_configured"})
-            continue
-        except LLMEntryDisabled as e:
-            # Disabled assigned entry = configuration error, not a
-            # schedule deferral: surface it distinctly + aggregate
-            # alert counter; letter stays queued for re-enable.
+            # ReviewRejected backoff: regeneration is expensive and a
+            # repeatedly-rejected letter must not burn 2 generations +
+            # 2 reviews every pass. Crisis above already bypassed this
+            # gate (static template always sends). `today` is the
+            # pass clock (injectable in tests).
+            attempt_state = database.review_attempt_state(letter["id"])
+            next_retry_at = (attempt_state or {}).get("next_retry_at")
+            if next_retry_at:
+                bound = (today + "T23:59:59+00:00"
+                         if len(today) == 10 else today)
+                if next_retry_at > bound:
+                    result["queued"] += 1
+                    result["details"].append({
+                        "letter_id": letter["id"],
+                        "status": "queued_review",
+                        "code": "semantic_review_backoff",
+                        "review_attempts": attempt_state["attempts"],
+                        "next_retry_at": next_retry_at})
+                    continue
+            language = detect_language(letter["text"])
+            # §5.2 soft grading: explicit/abusive incoming letter gets
+            # a temporary boundary instruction (and never enters memory
+            # consolidation — evolution filters it). The letter itself
+            # is never blocked and no judgement is shown to the user.
+            soft = classify_user_letter(letter["text"])
+            boundary_note = (boundary_instruction(language)
+                             if soft["flagged"] else None)
             try:
-                database.record_violation("生成模型条目已禁用")
-            except Exception:
-                pass
-            result["queued"] += 1
-            result["llm_unavailable"] = True
-            result["details"].append({
-                "letter_id": letter["id"], "status": "queued_no_llm",
-                "code": "model_entry_disabled", "entry": e.entry_id,
-                "error": str(e)[:200]})
-            continue
-        except LLMProviderError as e:
-            # Broken role entry / provider config: fail this letter
-            # only — never abort the pass (a crisis letter later in
-            # the list must still get its static template).
-            try:
-                database.record_violation("生成模型配置错误")
-            except Exception:
-                pass
-            result["queued"] += 1
-            result["llm_unavailable"] = True
-            result["details"].append({
-                "letter_id": letter["id"], "status": "queued_no_llm",
-                "code": "model_entry_invalid", "error": str(e)[:200]})
-            continue
-        except LLMError as e:
-            result["failed"] += 1
-            code = ("content_filter_failed" if "content filter" in str(e)
-                    else "reply_generation_failed")
-            result["details"].append({"letter_id": letter["id"], "status": "failed",
-                                      "code": code, "error": str(e)[:200]})
-            continue
-        # Claim + reply insert in one transaction: a concurrent
-        # processor that already claimed this letter wins (this
-        # generated text is discarded), and a failure after claiming
-        # rolls back so the letter stays in_transit for retry.
-        # The claim also records character_read_at (see database.py).
-        reply = database.claim_and_create_reply(
-            device_id, letter["id"], letter["character_id"], text,
-        )
-        if reply is not None and journal_selection.get("event_id"):
-            # Batch 6: only a public event the reply actually
-            # mentioned is recorded as told to THIS user (usage +
-            # versioned disclosure). An injected-but-unmentioned
-            # event may be offered again; a mentioned one is never
-            # repeated to the same user. Other users are unaffected.
-            try:
-                if journal.reply_mentions_event(
-                        text, journal_selection.get("event_text") or ""):
-                    journal.record_usage(
-                        device_id, letter["character_id"],
-                        journal_selection["event_id"],
-                        letter_id=reply["id"],
-                        text_kind=journal_selection.get(
-                            "text_kind") or "public")
-                    journal.record_disclosure(
-                        device_id, letter["character_id"],
-                        journal_selection["event_id"],
-                        disclosed_version=journal_selection.get(
-                            "event_version") or 1,
-                        disclosure_level=journal_selection.get(
-                            "text_kind") or "public",
-                        disclosure_source="reply_mention")
-            except Exception:
-                pass
-        if reply is not None and injected:
-            # Only memories the reply actually cited gain importance;
-            # injected-but-uncited ones decay slightly (anti-saturation).
-            try:
-                evolution.register_recall(
+                full_context = build_reply_context_full(
                     device_id, letter["character_id"],
-                    [m["id"] for m in injected],
-                    cited_ids=cited_memory_ids(injected, text),
-                    letter_id=letter["id"])
+                    query_text=letter["text"], language=language,
+                    cadence_state=letter.get("cadence_state_snapshot"))
+                context = full_context["text"]
+                injected = full_context["memories"]
+                journal_selection = full_context.get("journal") or {}
+                # The shared budget is reserved per actual provider
+                # request inside generate_reply_text (PR23 P1); this
+                # layer only passes it through and queues the letter
+                # when it runs out mid-generation.
+                text = generate_reply_text(char, letter["text"], context=context,
+                                           language=language,
+                                           boundary_note=boundary_note,
+                                           call_budget=budget)
+            except ReviewUnavailable as e:
+                # Fail-closed (定稿 §5.1.4): classifier timeout/failure
+                # pauses sending. The letter stays in_transit and is
+                # retried next pass; attempts accumulate and exhaustion
+                # raises a one-time aggregate alert. Unreviewed dynamic
+                # content is never sent; no static apology template is
+                # substituted automatically because that would consume
+                # the letter and deny the user a real reply once the
+                # classifier recovers.
+                state = database.record_review_unavailable(letter["id"])
+                result["queued"] += 1
+                result["details"].append({
+                    "letter_id": letter["id"], "status": "queued_review",
+                    "code": "semantic_review_unavailable",
+                    "review_attempts": state["attempts"],
+                    "review_exhausted": state["exhausted"],
+                    "error": str(e)[:200]})
+                continue
+            except ReviewRejected as e:
+                # Still hitting semantic review after the one revision:
+                # not sent. Letter stays in_transit; counted with
+                # exponential backoff (next_retry_at) so regeneration
+                # is not repeated every scheduler pass, and toward the
+                # same one-time exhaustion alert as unavailable.
+                state = database.record_review_rejected(letter["id"])
+                database.record_violation(semantic_review.COUNT_REJECTED)
+                result["queued"] += 1
+                result["details"].append({
+                    "letter_id": letter["id"], "status": "queued_review",
+                    "code": "semantic_review_rejected",
+                    "categories": e.categories,
+                    "review_attempts": state["attempts"],
+                    "review_exhausted": state["exhausted"],
+                    "next_retry_at": state["next_retry_at"]})
+                continue
+            except LLMCallBudgetExhausted:
+                # Budget spent by earlier letters (or by this letter's
+                # own correction/revision attempts): queue for a later
+                # pass inside the idle window, never exceed the cap.
+                result["queued"] += 1
+                result["details"].append({
+                    "letter_id": letter["id"],
+                    "status": "queued_schedule",
+                    "code": "idle_batch_limit"})
+                continue
+            except LLMDeferred as e:
+                # Busy/idle schedule: queue until the model's window
+                # opens. Not a failure, no attempt counting, and no
+                # reroute to a busy-time model (cost intent).
+                result["queued"] += 1
+                result["details"].append({
+                    "letter_id": letter["id"],
+                    "status": "queued_schedule",
+                    "code": "model_schedule_deferred",
+                    "entry": e.entry_id,
+                    "next_available": (e.next_available.isoformat()
+                                       if e.next_available else None)})
+                continue
+            except LLMNotConfigured:
+                result["queued"] += 1
+                result["llm_unavailable"] = True
+                result["details"].append({"letter_id": letter["id"], "status": "queued_no_llm",
+                                          "code": "llm_not_configured"})
+                continue
+            except LLMEntryDisabled as e:
+                # Disabled assigned entry = configuration error, not a
+                # schedule deferral: surface it distinctly + aggregate
+                # alert counter; letter stays queued for re-enable.
+                try:
+                    database.record_violation("生成模型条目已禁用")
+                except Exception:
+                    pass
+                result["queued"] += 1
+                result["llm_unavailable"] = True
+                result["details"].append({
+                    "letter_id": letter["id"], "status": "queued_no_llm",
+                    "code": "model_entry_disabled", "entry": e.entry_id,
+                    "error": str(e)[:200]})
+                continue
+            except LLMProviderError as e:
+                # Broken role entry / provider config: fail this letter
+                # only — never abort the pass (a crisis letter later in
+                # the list must still get its static template).
+                try:
+                    database.record_violation("生成模型配置错误")
+                except Exception:
+                    pass
+                result["queued"] += 1
+                result["llm_unavailable"] = True
+                result["details"].append({
+                    "letter_id": letter["id"], "status": "queued_no_llm",
+                    "code": "model_entry_invalid", "error": str(e)[:200]})
+                continue
+            except LLMError as e:
+                result["failed"] += 1
+                code = ("content_filter_failed" if "content filter" in str(e)
+                        else "reply_generation_failed")
+                result["details"].append({"letter_id": letter["id"], "status": "failed",
+                                          "code": code, "error": str(e)[:200]})
+                continue
+            # Claim + reply insert in one transaction: a concurrent
+            # processor that already claimed this letter wins (this
+            # generated text is discarded), and a failure after claiming
+            # rolls back so the letter stays in_transit for retry.
+            # The claim also records character_read_at (see database.py).
+            reply = database.claim_and_create_reply(
+                device_id, letter["id"], letter["character_id"], text,
+            )
+            if reply is not None and journal_selection.get("event_id"):
+                # Batch 6: only a public event the reply actually
+                # mentioned is recorded as told to THIS user (usage +
+                # versioned disclosure). An injected-but-unmentioned
+                # event may be offered again; a mentioned one is never
+                # repeated to the same user. Other users are unaffected.
+                try:
+                    if journal.reply_mentions_event(
+                            text, journal_selection.get("event_text") or ""):
+                        journal.record_usage(
+                            device_id, letter["character_id"],
+                            journal_selection["event_id"],
+                            letter_id=reply["id"],
+                            text_kind=journal_selection.get(
+                                "text_kind") or "public")
+                        journal.record_disclosure(
+                            device_id, letter["character_id"],
+                            journal_selection["event_id"],
+                            disclosed_version=journal_selection.get(
+                                "event_version") or 1,
+                            disclosure_level=journal_selection.get(
+                                "text_kind") or "public",
+                            disclosure_source="reply_mention")
+                except Exception:
+                    pass
+            if reply is not None and injected:
+                # Only memories the reply actually cited gain importance;
+                # injected-but-uncited ones decay slightly (anti-saturation).
+                try:
+                    evolution.register_recall(
+                        device_id, letter["character_id"],
+                        [m["id"] for m in injected],
+                        cited_ids=cited_memory_ids(injected, text),
+                        letter_id=letter["id"])
+                except Exception:
+                    pass
+            if reply is None:
+                result["details"].append({
+                    "letter_id": letter["id"], "status": "already_replied",
+                })
+                continue
+            # Consolidation only — do NOT count the reply as an interaction:
+            # interaction_count counts user letters (it drives the stage
+            # thresholds), so counting replies here would advance stages
+            # twice as fast.
+            try:
+                if evolution.consolidation_due(device_id, letter["character_id"]):
+                    evolution.run_consolidation(device_id, letter["character_id"],
+                                            call_budget=budget)
             except Exception:
                 pass
-        if reply is None:
-            result["details"].append({
-                "letter_id": letter["id"], "status": "already_replied",
-            })
-            continue
-        # Consolidation only — do NOT count the reply as an interaction:
-        # interaction_count counts user letters (it drives the stage
-        # thresholds), so counting replies here would advance stages
-        # twice as fast.
-        try:
-            if evolution.consolidation_due(device_id, letter["character_id"]):
-                evolution.run_consolidation(device_id, letter["character_id"],
-                                        call_budget=budget)
-        except Exception:
-            pass
-        result["replied"] += 1
-        result["details"].append({"letter_id": letter["id"], "reply_id": reply["id"], "status": "replied"})
+            result["replied"] += 1
+            result["details"].append({"letter_id": letter["id"], "reply_id": reply["id"], "status": "replied"})
+    finally:
+        usage_ledger.restore_attribution(_attr_token)
     return result
