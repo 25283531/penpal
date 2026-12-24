@@ -546,7 +546,8 @@ def process_embedding_backfill(limit: int = BACKFILL_LIMIT) -> dict:
     """
     result = {"processed": 0, "generated": 0, "failed": 0,
               "skipped_sensitive": 0, "skipped_ineligible": 0,
-              "skipped_user_off": 0, "unavailable": False}
+              "skipped_user_off": 0, "skipped_wallet_paused": 0,
+              "unavailable": False}
     try:
         target = resolve_embedding_target()
     except EmbeddingUnavailable:
@@ -661,68 +662,73 @@ def process_embedding_backfill(limit: int = BACKFILL_LIMIT) -> dict:
 
     if not todo:
         return result
-    # One batched call: only the short memory texts leave the
-    # server, in candidate order, no identifiers attached.
-    try:
-        # Wallet 1A attribution: a batched backfill call is
-        # attributed only when every row belongs to one device;
-        # mixed batches stay system:unattributed rather than
-        # charging one user for another's vectors (per-device
-        # splitting is a 1B decision).
-        _devices = {m["device_id"] for m in todo}
-        with usage_ledger.usage_context(
-                chain="embedding",
-                device_id=_devices.pop() if len(_devices) == 1
-                else None,
-                letter_id=None):
-            vectors = embed_texts(
-                [(m.get("text") or "")[:2000] for m in todo], target)
-    except Exception:
-        vectors = None
-    if vectors is None:
-        for memory in todo:
-            attempts = int(memory.get("emb_attempts") or 0) + 1
-            delay = _BACKOFF_MINUTES[
-                min(attempts - 1, len(_BACKOFF_MINUTES) - 1)]
+    # Wallet Batch 2: backfill is optional and cap-gated per
+    # user, so batch per device (attribution + daily line are
+    # per principal; a mixed batch could neither reserve nor
+    # charge correctly). Only short memory texts leave the
+    # server, no identifiers attached. A wallet pause skips the
+    # device group WITHOUT burning attempts/backoff — it is not
+    # a provider failure and retries next pass / next day.
+    groups: dict[str, list[dict]] = {}
+    for memory in todo:
+        groups.setdefault(memory["device_id"], []).append(memory)
+    for device_id, group in groups.items():
+        try:
+            with usage_ledger.usage_context(
+                    chain="embedding", device_id=device_id,
+                    letter_id=None):
+                vectors = embed_texts(
+                    [(m.get("text") or "")[:2000] for m in group],
+                    target)
+        except usage_ledger.OptionalCallPaused:
+            result["skipped_wallet_paused"] += len(group)
+            continue
+        except Exception:
+            vectors = None
+        if vectors is None:
+            for memory in group:
+                attempts = int(memory.get("emb_attempts") or 0) + 1
+                delay = _BACKOFF_MINUTES[
+                    min(attempts - 1, len(_BACKOFF_MINUTES) - 1)]
+                with database.connect() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        if _writeback_allowed(conn, memory):
+                            _upsert_row(
+                                conn, memory, eligible=True,
+                                vector=None, target=target,
+                                attempts=attempts,
+                                error_code="provider_error",
+                                next_retry_at=(_now() + timedelta(
+                                    minutes=delay)).isoformat())
+                            result["failed"] += 1
+                            _count(COUNT_FAILED)
+                        conn.execute("COMMIT")
+                    except BaseException:
+                        conn.execute("ROLLBACK")
+                        raise
+            continue
+        for memory, vector in zip(group, vectors):
+            # Atomic writeback gate (see _writeback_allowed):
+            # PATCH, disable/fade, user switch-off and eligibility
+            # invalidation during the provider call all block the
+            # write in the same transaction that performs it.
             with database.connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
-                    if _writeback_allowed(conn, memory):
-                        _upsert_row(
-                            conn, memory, eligible=True, vector=None,
-                            target=target, attempts=attempts,
-                            error_code="provider_error",
-                            next_retry_at=(_now() + timedelta(
-                                minutes=delay)).isoformat())
-                        result["failed"] += 1
-                        _count(COUNT_FAILED)
+                    allowed = _writeback_allowed(conn, memory)
+                    if allowed:
+                        _upsert_row(conn, memory, eligible=True,
+                                    vector=vector, target=target)
                     conn.execute("COMMIT")
                 except BaseException:
                     conn.execute("ROLLBACK")
                     raise
-        return result
-    for memory, vector in zip(todo, vectors):
-        # Atomic writeback gate (see _writeback_allowed): PATCH,
-        # disable/fade, user switch-off and eligibility
-        # invalidation during the provider call all block the
-        # write in the same transaction that performs it.
-        with database.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                allowed = _writeback_allowed(conn, memory)
-                if allowed:
-                    _upsert_row(conn, memory, eligible=True,
-                                vector=vector, target=target)
-                conn.execute("COMMIT")
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
-        if not allowed:
-            continue
-        result["generated"] += 1
-        _count(COUNT_GENERATED)
+            if not allowed:
+                continue
+            result["generated"] += 1
+            _count(COUNT_GENERATED)
     return result
-
 
 def delete_vectors_for_pair(device_id: str, character_id: str) -> int:
     """User turned cloud embedding off: stored vectors go too

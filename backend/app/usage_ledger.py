@@ -49,13 +49,19 @@ overridden by review/crisis/consolidation/embedding entry points.
 Unattributed traffic (eval judge, admin probes) lands under
 ``system:unattributed`` so the wallet total has no blind spot.
 
-Batch 1A is accounting only. Batch 1B adds aggregates and the
-reserve/settle mechanism, but does NOT wire caps into live call
-paths (that is Batch 2): record() maintains daily/letter/site
-aggregates in the same transaction as the ledger row, and
-reserve()/settle()/release()/reclaim_expired() are available for
-Batch 2 to gate optional/failover calls. A ledger write failure
-never breaks the model call; it is counted in violation_stats.
+Batch 2 wires the caps into live paths (gate_optional below):
+optional chains (consolidation, embedding incl. query/backfill,
+exploration slots) and failover attempts from the second provider
+on are pre-checked and reserved against the letter tier line
+(40k consolidation / 50k embedding+exploration / 60k failover)
+and the per-user daily line (250k), all hot-tunable in admin
+settings (wallet.*). Required calls (generation/review first
+provider) and crisis_exempt are NEVER gated — accounting only —
+so wallet defense cannot become an availability single point.
+Counting failure (DB error, unresolved/system identity) pauses
+optional/failover only and raises an aggregate alert counter.
+A ledger write failure never breaks the model call; it is
+counted in violation_stats.
 """
 import contextlib
 import contextvars
@@ -200,6 +206,18 @@ OPTIONAL_CHAINS = ("consolidation", "embedding")
 # still-in-flight request (reviewer P2).
 MAX_HTTP_TIMEOUT_SECONDS = 90
 MIN_RESERVATION_TTL_SECONDS = MAX_HTTP_TIMEOUT_SECONDS + 300
+
+
+class OptionalCallPaused(RuntimeError):
+    """Optional/failover call paused by wallet cap or counting
+    failure. Callers degrade (consolidation -> pending, embedding
+    -> keyword fallback / backfill skip, failover -> stop), never
+    fail the required reply path. ``reason`` is cap |
+    counting_failure | unresolved | system."""
+
+    def __init__(self, reason: str):
+        super().__init__(f"optional call paused: {reason}")
+        self.reason = reason
 
 
 class UsageAccountingError(RuntimeError):
@@ -992,6 +1010,164 @@ def reclaim_expired(now=None) -> int:
                 conn.execute("ROLLBACK")
             raise
     return count
+
+
+# ------------------------------------------------------------------
+# Batch 2: live cap gate for optional / failover calls
+# ------------------------------------------------------------------
+
+WALLET_DEFAULTS = {
+    "wallet.enabled": "1",
+    "wallet.tier_consolidation": "40000",
+    "wallet.tier_embedding": "50000",
+    "wallet.tier_failover": "60000",
+    "wallet.daily_cap": "250000",
+}
+
+
+def wallet_caps() -> dict:
+    """Hot-tunable caps from admin settings; malformed values
+    fall back to the frozen defaults rather than disabling or
+    zeroing a line silently."""
+    caps = {}
+    for key, default in WALLET_DEFAULTS.items():
+        raw = database.get_setting(key, default)
+        if key == "wallet.enabled":
+            caps["enabled"] = str(raw).strip() not in ("0", "false", "")
+            continue
+        try:
+            value = int(raw)
+            if value <= 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            value = int(default)
+        caps[key.split(".", 1)[1]] = value
+    return caps
+
+
+def current_attribution() -> dict:
+    return dict(_ctx.get())
+
+
+def _note_degraded(principal_key, letter_id) -> None:
+    """Best-effort degraded counter on daily/letter aggregates;
+    a failure here must not mask the pause itself."""
+    try:
+        day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        with database.connect() as conn:
+            _ensure_agg_tables(conn)
+            conn.execute(
+                "INSERT INTO token_usage_daily (principal_key, day,"
+                " degraded_count) VALUES (?,?,1) ON CONFLICT"
+                " (principal_key, day) DO UPDATE SET"
+                " degraded_count=degraded_count+1",
+                (principal_key, day))
+            if letter_id is not None:
+                conn.execute(
+                    "UPDATE letter_usage_budget SET"
+                    " degraded_count=degraded_count+1"
+                    " WHERE letter_id=?", (letter_id,))
+    except Exception:
+        pass
+
+
+def _pause(reason, principal_key=None, letter_id=None):
+    with contextlib.suppress(Exception):
+        database.record_violation(f"wallet_optional_paused_{reason}")
+    if principal_key and not principal_key.startswith(
+            ("unresolved:", "system:")):
+        _note_degraded(principal_key, letter_id)
+    raise OptionalCallPaused(reason)
+
+
+def gate_optional(*, kind, chain, provider=None, model=None,
+                  input_text="", max_tokens=0) -> str | None:
+    """Pre-check + reserve one optional/failover HTTP attempt.
+
+    kind: consolidation | embedding | failover (tier line).
+    Returns reservation_id to pass to record() (settles in the
+    same transaction), or None when the wallet gate is disabled
+    in settings (kill switch: accounting continues, no reserve).
+    Raises OptionalCallPaused on cap refusal, counting failure,
+    or unresolved/system identity — optional work pauses,
+    required generation/review/crisis never reach this gate."""
+    if chain == "crisis_exempt":
+        return None  # crisis is exempt from every cap, always
+    try:
+        caps = wallet_caps()
+    except Exception:
+        _pause("counting_failure")
+    if not caps["enabled"]:
+        return None
+    ctx = _ctx.get()
+    device_id = ctx.get("device_id")
+    letter_id = ctx.get("letter_id")
+    try:
+        principal = _principal_key(device_id)
+    except Exception:
+        _pause("counting_failure")
+    if principal.startswith("unresolved:"):
+        _pause("unresolved", principal, letter_id)
+    if principal.startswith("system:"):
+        _pause("system", principal, letter_id)
+    tier = {"consolidation": caps["tier_consolidation"],
+            "embedding": caps["tier_embedding"],
+            "failover": caps["tier_failover"]}[kind]
+    try:
+        rid = reserve(
+            principal_key=principal, device_id=device_id,
+            letter_id=letter_id, chain=chain, provider=provider,
+            model=model, reserve_input=estimate_tokens(input_text),
+            reserve_output=max(0, int(max_tokens)),
+            tier_cap=tier, daily_cap=caps["daily_cap"])
+    except UsageAccountingError:
+        _pause("counting_failure", principal, letter_id)
+    if rid is None:
+        _pause("cap", principal, letter_id)
+    return rid
+
+
+def exploration_allowed(device_id, letter_id=None) -> bool:
+    """Exploration slots are optional injection (50k tier):
+    allowed only while letter and daily totals (incl. in-flight
+    reservations) stay under their lines. Counting failure or
+    unresolved identity -> no exploration (required recall and
+    reply generation are unaffected)."""
+    try:
+        caps = wallet_caps()
+        if not caps["enabled"]:
+            return True
+        principal = _principal_key(device_id)
+        if principal.startswith(("unresolved:", "system:")):
+            with contextlib.suppress(Exception):
+                database.record_violation(
+                    "wallet_optional_paused_unresolved"
+                    if principal.startswith("unresolved:")
+                    else "wallet_optional_paused_system")
+            return False
+        day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        with database.connect() as conn:
+            _ensure_agg_tables(conn)
+            row = conn.execute(
+                "SELECT total_tokens+reserved_tokens AS used"
+                " FROM token_usage_daily WHERE principal_key=?"
+                " AND day=?", (principal, day)).fetchone()
+            if row is not None and row["used"] >= caps["daily_cap"]:
+                return False
+            if letter_id is not None:
+                row = conn.execute(
+                    "SELECT total_tokens+reserved_tokens AS used"
+                    " FROM letter_usage_budget WHERE letter_id=?",
+                    (letter_id,)).fetchone()
+                if row is not None and \
+                        row["used"] >= caps["tier_embedding"]:
+                    return False
+        return True
+    except Exception:
+        with contextlib.suppress(Exception):
+            database.record_violation(
+                "wallet_optional_paused_counting_failure")
+        return False
 
 
 def merge_principal_in_txn(conn, source_device_id, target_device_id):

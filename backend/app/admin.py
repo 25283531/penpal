@@ -537,6 +537,18 @@ def _validate_settings(values: dict) -> dict[str, str]:
                 raise ApiError(400, "invalid_cadence_days",
                                "cadence thresholds must be 1-730 days")
             cleaned[key] = str(n)
+        elif key in ("wallet.tier_consolidation",
+                     "wallet.tier_embedding",
+                     "wallet.tier_failover", "wallet.daily_cap"):
+            try:
+                n = int(raw)
+            except (TypeError, ValueError):
+                raise ApiError(400, "invalid_wallet_cap",
+                               "wallet cap must be an integer")
+            if not 1000 <= n <= 100_000_000:
+                raise ApiError(400, "invalid_wallet_cap",
+                               "wallet cap must be 1000-100000000")
+            cleaned[key] = str(n)
         elif key == "smtp.port":
             try:
                 n = int(raw)

@@ -21,7 +21,7 @@ import html
 
 DEVELOPER = "Slowfriend"
 CONTACT_EMAIL = "support@slowfriend.app"
-POLICY_UPDATED_AT = "2026-12-22"
+POLICY_UPDATED_AT = "2026-12-24"
 
 _CSS = (
     "body{font-family:-apple-system,'Segoe UI','PingFang SC',"
@@ -84,7 +84,8 @@ birth.</li>
 <strong>country / province or state</strong> (used for letter
 postmarks; never a precise city or location).</li>
 <li><strong>Letters you write and the AI replies</strong> (text
-only, up to 2,000 characters per letter), plus
+only, up to 2,000 non-space characters in Chinese or 6,000
+in English — about 1,200 words — per letter), plus
 <strong>memories and persona summaries</strong> distilled from your
 letters so a pen pal can remember your correspondence.</li>
 <li><strong>Device identifier</strong> — an app-generated ID that
@@ -97,6 +98,13 @@ handled by the store; we never see your card details.</li>
 <li><strong>Security logs</strong>: IP address and timestamps for
 login attempts and verification-code sends (rate limiting and
 abuse prevention), and hashes of verification codes and captchas.</li>
+<li><strong>Model usage records</strong>: for each model call
+we record the provider and model identifiers and the input /
+output token counts (estimated for some failed requests),
+linked to your device/account identifier for quota control.
+Detailed records are kept for 90 days; deleting your account
+removes the linked details and account-level aggregates, and
+only site-wide totals with no personal identifier are kept.</li>
 <li><strong>Crisis safety counter</strong>: if a letter contains an
 explicit self-harm expression we expedite a fixed template reply
 with helpline resources and record only an aggregate count — no

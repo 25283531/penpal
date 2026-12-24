@@ -74,7 +74,7 @@ def _wrong_key() -> str:
 
 def test_privacy_text_covers_audit_points():
     text = email_auth.PRIVACY_TEXT
-    assert email_auth.PRIVACY_UPDATED_AT == "2026-12-22"
+    assert email_auth.PRIVACY_UPDATED_AT == "2026-12-24"
     assert len(text) <= 600, f"privacy text too long: {len(text)} chars"
     # purpose of collecting letter content
     assert "慢信服务" in text

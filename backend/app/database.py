@@ -919,6 +919,14 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "crisis_judge1.entry": "",
     "crisis_judge2.entry": "",
     "admin.password_hash": "",
+    # Wallet defense Batch 2 caps (hot-tunable in admin; scheme
+    # §3: letter tier lines + per-user daily line, optional and
+    # failover calls only — required/crisis never gated).
+    "wallet.enabled": "1",
+    "wallet.tier_consolidation": "40000",
+    "wallet.tier_embedding": "50000",
+    "wallet.tier_failover": "60000",
+    "wallet.daily_cap": "250000",
 }
 
 SECRET_SETTINGS = {
