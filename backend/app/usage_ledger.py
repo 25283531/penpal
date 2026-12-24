@@ -343,9 +343,14 @@ def record(request_id: str, *, provider: str, model: str | None,
                 # report): keep the raw total, flag the split —
                 # and therefore estimated_cost — as uncertain.
                 estimated = 1
-        # Budget figure prefers the provider's accurate total
-        # over a possibly-heuristic split sum.
-        total = provider_total if provider_total is not None \
+        # Budget figure: provider's accurate total when it is
+        # the larger known quantity, but never below the known
+        # split sum — an inconsistent report (total < reported
+        # input) must not shrink the budget below consumption
+        # already known (ChatGPT PR28 round-3 P1). The raw
+        # provider total stays in provider_total_tokens.
+        total = max(provider_total, input_tokens + output_tokens) \
+            if provider_total is not None \
             else input_tokens + output_tokens
         cost, currency = _cost(provider, model, input_tokens,
                                output_tokens)
@@ -363,9 +368,15 @@ def record(request_id: str, *, provider: str, model: str | None,
                 if "provider_total_tokens" in str(exc):
                     # Ledger table predates the column and init_db
                     # migration has not run yet in this process.
-                    conn.execute(
-                        "ALTER TABLE token_usage_ledger"
-                        " ADD COLUMN provider_total_tokens INTEGER")
+                    try:
+                        conn.execute(
+                            "ALTER TABLE token_usage_ledger"
+                            " ADD COLUMN provider_total_tokens INTEGER")
+                    except sqlite3.OperationalError as alter_exc:
+                        # Concurrent process added it first:
+                        # duplicate column is success, retry insert.
+                        if "duplicate column" not in str(alter_exc):
+                            raise
                     cur = _insert(conn, params)
                     return cur.rowcount > 0
                 if "no such table" not in str(exc):

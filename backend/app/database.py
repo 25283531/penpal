@@ -1014,7 +1014,19 @@ def _migrate_columns() -> None:
             existing = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
             for name, coltype in cols:
                 if name not in existing:
-                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {coltype}")
+                    try:
+                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {coltype}")
+                    except sqlite3.OperationalError as exc:
+                        # Concurrent process added it between the
+                        # PRAGMA check and the ALTER: duplicate
+                        # column is success if the column is now
+                        # present, anything else still raises.
+                        if "duplicate column" not in str(exc):
+                            raise
+                        now = {r[1] for r in conn.execute(
+                            f"PRAGMA table_info({table})").fetchall()}
+                        if name not in now:
+                            raise
 
 
 def _migrate_persona_summary_versions() -> None:

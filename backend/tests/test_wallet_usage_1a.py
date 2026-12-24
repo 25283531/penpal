@@ -398,11 +398,30 @@ def test_provider_total_inconsistent_kept_raw_flagged():
 
 
 def test_provider_total_smaller_than_side_not_derived():
+    # Raw provider total kept, but budget total never drops
+    # below the known split sum (ChatGPT round-3 P1).
     row = _record_usage({"prompt_tokens": 100, "total_tokens": 80})
     assert row["input_tokens"] == 100
     assert row["output_tokens"] == 2  # heuristic, not negative
     assert row["provider_total_tokens"] == 80
-    assert row["total_tokens"] == 80 and row["estimated"] == 1
+    assert row["total_tokens"] == 102 and row["estimated"] == 1
+
+
+def test_provider_total_smaller_than_output_budget_floor():
+    row = _record_usage({"completion_tokens": 100,
+                         "total_tokens": 80})
+    assert row["output_tokens"] == 100
+    assert row["provider_total_tokens"] == 80
+    assert row["total_tokens"] == row["input_tokens"] + 100
+    assert row["total_tokens"] >= 100 and row["estimated"] == 1
+
+
+def test_provider_total_smaller_than_split_sum_budget_floor():
+    row = _record_usage({"prompt_tokens": 100,
+                         "completion_tokens": 50,
+                         "total_tokens": 80})
+    assert row["provider_total_tokens"] == 80
+    assert row["total_tokens"] == 150 and row["estimated"] == 1
 
 
 def test_embedding_total_only_is_input():
@@ -422,6 +441,24 @@ def test_provider_total_column_migrates_existing_table():
     row = _record_usage({"prompt_tokens": 1, "completion_tokens": 1,
                          "total_tokens": 2})
     assert row["provider_total_tokens"] == 2
+
+
+def test_migrate_columns_idempotent_and_record_self_heals():
+    # _migrate_columns with the column already present: no-op.
+    database._migrate_columns()
+    database._migrate_columns()
+    # record() self-heal path: column dropped, no init_db run.
+    with database.connect() as conn:
+        conn.execute(
+            "ALTER TABLE token_usage_ledger"
+            " DROP COLUMN provider_total_tokens")
+    row = _record_usage({"prompt_tokens": 3, "completion_tokens": 4,
+                         "total_tokens": 7})
+    assert row["provider_total_tokens"] == 7
+    assert row["total_tokens"] == 7
+    # Migration after self-heal (column now exists) stays a no-op,
+    # the duplicate-column race outcome.
+    database._migrate_columns()
 
 
 def test_record_creates_table_when_missing():
