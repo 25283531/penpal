@@ -49,6 +49,14 @@ overridden by review/crisis/consolidation/embedding entry points.
 Unattributed traffic (eval judge, admin probes) lands under
 ``system:unattributed`` so the wallet total has no blind spot.
 
+Batch 3 + 1C add the read-only admin wallet report
+(wallet_report): site-wide daily alert lines (2M warn / 5M
+emergency, ALERT ONLY — crossing them gates nothing, so an
+attacker cannot fuse the service by spamming), provider
+balance runway estimated from the last 7 days of cost, and a
+counting-health zone fed by counters outside the ledger
+itself. Top principals are shown hashed, never raw.
+
 Batch 2 wires the caps into live paths (gate_optional below):
 optional chains (consolidation, embedding incl. query/backfill,
 exploration slots) and failover attempts from the second provider
@@ -65,6 +73,8 @@ counted in violation_stats.
 """
 import contextlib
 import contextvars
+import hashlib
+import json
 import logging
 import math
 import re
@@ -1022,6 +1032,8 @@ WALLET_DEFAULTS = {
     "wallet.tier_embedding": "50000",
     "wallet.tier_failover": "60000",
     "wallet.daily_cap": "250000",
+    "wallet.site_warn_tokens": "2000000",
+    "wallet.site_emergency_tokens": "5000000",
 }
 
 
@@ -1042,6 +1054,13 @@ def wallet_caps() -> dict:
         except (TypeError, ValueError):
             value = int(default)
         caps[key.split(".", 1)[1]] = value
+    if caps["site_warn_tokens"] >= caps["site_emergency_tokens"]:
+        # Hand-edited / inconsistent pair: fall back to the
+        # frozen defaults rather than alerting backwards.
+        caps["site_warn_tokens"] = int(
+            WALLET_DEFAULTS["wallet.site_warn_tokens"])
+        caps["site_emergency_tokens"] = int(
+            WALLET_DEFAULTS["wallet.site_emergency_tokens"])
     return caps
 
 
@@ -1271,3 +1290,307 @@ def delete_principal_in_txn(conn, device_id) -> dict:
                 f"DELETE FROM {table} WHERE {where}", params)
             counts[table] = cur.rowcount
     return counts
+
+
+# ------------------------------------------------------------------
+# Batch 3 + 1C: site alerts, provider balance runway, admin report
+# ------------------------------------------------------------------
+# Everything below is READ-ONLY. Site lines alert, they never
+# gate: no code path from a crossed 2M/5M line back into
+# gate_optional, so spamming cannot fuse the service for
+# legitimate users (scheme §3.3). Balance runway is estimated
+# from the identifier-free site aggregate (cost, not tokens);
+# balances themselves are admin-maintained because providers
+# expose no balance API we can poll.
+
+BALANCE_WARN_DAYS = 7
+BALANCE_EMERGENCY_DAYS = 3
+
+
+def provider_balances() -> dict:
+    """Admin-maintained balances from settings, tolerant parse:
+    malformed stored JSON yields {} (report shows unknown)
+    rather than breaking the admin page. Write-side validation
+    lives in admin._validate_settings."""
+    raw = database.get_setting("wallet.provider_balances_json", "")
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    for provider, entry in data.items():
+        if not isinstance(entry, dict):
+            continue
+        try:
+            balance = float(entry["balance"])
+            low = float(entry.get("low") or 0)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (math.isfinite(balance) and math.isfinite(low)):
+            continue
+        out[str(provider)] = {
+            "balance": balance, "low": low,
+            "currency": str(entry.get("currency") or "").upper(),
+        }
+    return out
+
+
+def _level_rank(level: str) -> int:
+    return {"ok": 0, "warn": 1, "emergency": 2}[level]
+
+
+def wallet_report(now=None) -> dict:
+    """Admin three-zone read-only wallet report (1C) with Batch 3
+    alerts. Zone 1 site tokens (today/7d, crisis separate, 2M/5M
+    alert lines), zone 2 provider cost + balance runway, zone 3
+    counting health (counters outside the ledger, reservation
+    backlog, degraded/estimated share, hashed top principals).
+    No raw principal/device/email ever leaves this function."""
+    now = now or datetime.now(timezone.utc)
+    today = now.strftime("%Y-%m-%d")
+    days = [(now - timedelta(days=i)).strftime("%Y-%m-%d")
+            for i in range(6, -1, -1)]
+    caps = wallet_caps()
+    alerts: list[dict] = []
+
+    def alert(level, code, **extra):
+        alerts.append({"level": level, "code": code, **extra})
+
+    with database.connect() as conn:
+        _ensure_agg_tables(conn)
+        site_rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM token_usage_site_daily WHERE day>=?",
+            (days[0],))]
+        daily_rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM token_usage_daily WHERE day=?", (today,))]
+        violations = {}
+        if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table'"
+                " AND name='violation_stats'").fetchone():
+            for r in conn.execute(
+                    "SELECT date, type, count FROM violation_stats"
+                    " WHERE date>=? AND (type LIKE 'wallet_%'"
+                    " OR type='usage_ledger_write_failed')",
+                    (days[0],)):
+                v = violations.setdefault(
+                    r["type"], {"today": 0, "last7": 0})
+                v["last7"] += r["count"]
+                if r["date"] == today:
+                    v["today"] += r["count"]
+        reservations = [dict(r) for r in conn.execute(
+            "SELECT status, COUNT(*) AS n,"
+            " COALESCE(SUM(reserved_total_tokens),0) AS tokens"
+            " FROM token_usage_reservation GROUP BY status")]
+        expired_unreclaimed = conn.execute(
+            "SELECT COUNT(*) AS n FROM token_usage_reservation"
+            " WHERE status='reserved' AND expires_at<?",
+            (now.isoformat(),)).fetchone()["n"]
+        unpriced = {}
+        if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table'"
+                " AND name='token_usage_ledger'").fetchone():
+            for r in conn.execute(
+                    "SELECT provider, COUNT(*) AS n"
+                    " FROM token_usage_ledger WHERE day>=?"
+                    " AND estimated_cost IS NULL"
+                    " AND status!='not_sent' GROUP BY provider",
+                    (days[0],)):
+                unpriced[r["provider"]] = r["n"]
+
+    def site_sum(rows):
+        return {
+            "total_tokens": sum(r["total_tokens"] for r in rows),
+            "input_tokens": sum(r["input_tokens"] for r in rows),
+            "output_tokens": sum(r["output_tokens"] for r in rows),
+            "requests": sum(r["requests"] for r in rows),
+            "estimated_count": sum(r["estimated_count"]
+                                   for r in rows),
+            "crisis_exempt_tokens": sum(
+                r["total_tokens"] for r in rows
+                if r["chain"] == "crisis_exempt"),
+        }
+
+    today_rows = [r for r in site_rows if r["day"] == today]
+    site_today = site_sum(today_rows)
+    by_chain: dict = {}
+    for r in today_rows:
+        c = by_chain.setdefault(r["chain"], {
+            "total_tokens": 0, "requests": 0})
+        c["total_tokens"] += r["total_tokens"]
+        c["requests"] += r["requests"]
+    site_level = "ok"
+    if site_today["total_tokens"] >= caps["site_emergency_tokens"]:
+        site_level = "emergency"
+    elif site_today["total_tokens"] >= caps["site_warn_tokens"]:
+        site_level = "warn"
+    if site_level != "ok":
+        alert(site_level, "site_daily_tokens",
+              total_tokens=site_today["total_tokens"],
+              warn_tokens=caps["site_warn_tokens"],
+              emergency_tokens=caps["site_emergency_tokens"])
+
+    # Zone 2: provider cost (7d) + balance runway. Cost is split
+    # verified/estimated; unpriced rows make the figure a floor,
+    # flagged cost_incomplete rather than silently understated.
+    balances = provider_balances()
+    providers: dict = {}
+    for r in site_rows:
+        p = providers.setdefault(r["provider"], {
+            "provider": r["provider"], "total_tokens_7d": 0,
+            "requests_7d": 0, "cost_verified_7d": 0.0,
+            "cost_estimated_7d": 0.0, "currency": r["currency"],
+            "_days": set(), "_currencies": set()})
+        p["total_tokens_7d"] += r["total_tokens"]
+        p["requests_7d"] += r["requests"]
+        p["cost_verified_7d"] += r["cost_verified"]
+        p["cost_estimated_7d"] += r["cost_estimated"]
+        if r["currency"]:
+            p["currency"] = r["currency"]
+            p["_currencies"].add(r["currency"])
+        p["_days"].add(r["day"])
+    for provider in balances:
+        providers.setdefault(provider, {
+            "provider": provider, "total_tokens_7d": 0,
+            "requests_7d": 0, "cost_verified_7d": 0.0,
+            "cost_estimated_7d": 0.0, "currency": None,
+            "_days": set(), "_currencies": set()})
+    provider_list = []
+    for p in sorted(providers.values(),
+                    key=lambda x: -x["total_tokens_7d"]):
+        cost_7d = p["cost_verified_7d"] + p["cost_estimated_7d"]
+        days_observed = len(p["_days"])
+        # Denominator is days actually observed (<=7): dividing a
+        # single busy day by 7 would overstate the runway 7x in
+        # the first week — the conservative direction is fewer
+        # estimated days, not more.
+        avg_daily_cost = (cost_7d / days_observed
+                          if days_observed else 0.0)
+        bal = balances.get(p["provider"])
+        entry = {
+            "provider": p["provider"],
+            "total_tokens_7d": p["total_tokens_7d"],
+            "requests_7d": p["requests_7d"],
+            "cost_verified_7d": round(p["cost_verified_7d"], 6),
+            "cost_estimated_7d": round(p["cost_estimated_7d"], 6),
+            "cost_currency": p["currency"],
+            "avg_daily_cost": round(avg_daily_cost, 6),
+            "days_observed": days_observed,
+            "unpriced_requests_7d": unpriced.get(p["provider"], 0),
+            "cost_incomplete": bool(unpriced.get(p["provider"])),
+            "balance": bal["balance"] if bal else None,
+            "balance_low": bal["low"] if bal else None,
+            "balance_currency": bal["currency"] if bal else None,
+            "estimated_days_remaining": None,
+            "status": "unknown",
+        }
+        if len(p["_currencies"]) > 1:
+            # Same provider priced in two currencies: summed cost
+            # is not a single-currency figure; refuse a runway.
+            entry["cost_currency"] = None
+            entry["status"] = "currency_mixed"
+            alert("warn", "provider_cost_currency_mixed",
+                  provider=p["provider"])
+        elif bal is not None:
+            if bal["balance"] <= 0:
+                entry["status"] = "emergency"
+                entry["estimated_days_remaining"] = 0.0
+            elif p["currency"] and bal["currency"] and \
+                    bal["currency"] != p["currency"]:
+                entry["status"] = "currency_mismatch"
+            elif avg_daily_cost > 0:
+                runway = bal["balance"] / avg_daily_cost
+                entry["estimated_days_remaining"] = round(runway, 2)
+                if runway < BALANCE_EMERGENCY_DAYS:
+                    entry["status"] = "emergency"
+                elif runway < BALANCE_WARN_DAYS or \
+                        bal["balance"] <= bal["low"]:
+                    entry["status"] = "warn"
+                else:
+                    entry["status"] = "ok"
+            elif bal["balance"] <= bal["low"]:
+                entry["status"] = "warn"
+            else:
+                entry["status"] = "no_recent_cost"
+            if entry["status"] in ("warn", "emergency"):
+                alert(entry["status"], "provider_balance",
+                      provider=p["provider"],
+                      estimated_days_remaining=entry[
+                          "estimated_days_remaining"])
+            elif entry["status"] == "currency_mismatch":
+                alert("warn", "provider_balance_currency",
+                      provider=p["provider"])
+        provider_list.append(entry)
+
+    # Zone 3: counting health. Pause/write-failure counters live
+    # in violation_stats (outside the ledger) so a ledger outage
+    # cannot hide its own failure (scheme §4).
+    degraded_today = sum(r["degraded_count"] for r in daily_rows)
+    top = sorted(daily_rows, key=lambda r: -(
+        r["total_tokens"] + r["crisis_exempt_tokens"]))[:10]
+    top_list = [{
+        "principal_hash": hashlib.sha256(
+            r["principal_key"].encode()).hexdigest()[:12],
+        "kind": r["principal_key"].split(":", 1)[0],
+        "total_tokens": r["total_tokens"],
+        "crisis_exempt_tokens": r["crisis_exempt_tokens"],
+        "letters": r["letters"],
+        "degraded_count": r["degraded_count"],
+    } for r in top]
+    write_failed_today = violations.get(
+        "usage_ledger_write_failed", {}).get("today", 0)
+    counting_paused_today = violations.get(
+        "wallet_optional_paused_counting_failure", {}).get(
+            "today", 0)
+    if write_failed_today:
+        alert("warn", "usage_ledger_write_failed",
+              count=write_failed_today)
+    if counting_paused_today:
+        alert("warn", "wallet_counting_failure_paused",
+              count=counting_paused_today)
+    if expired_unreclaimed:
+        alert("warn", "expired_reservations_unreclaimed",
+              count=expired_unreclaimed)
+    requests_today = site_today["requests"]
+    health = {
+        "violations": violations,
+        "degraded_count_today": degraded_today,
+        "estimated_share_today": (
+            round(site_today["estimated_count"] / requests_today, 4)
+            if requests_today else None),
+        "reservations_by_status": {
+            r["status"]: {"count": r["n"], "tokens": r["tokens"]}
+            for r in reservations},
+        "expired_reservations_unreclaimed": expired_unreclaimed,
+        "unresolved_tokens_today": sum(
+            r["total_tokens"] for r in daily_rows
+            if r["principal_key"].startswith("unresolved:")),
+        "system_tokens_today": sum(
+            r["total_tokens"] for r in daily_rows
+            if r["principal_key"].startswith("system:")),
+        "top_principals_today": top_list,
+    }
+    overall = "ok"
+    for a in alerts:
+        if _level_rank(a["level"]) > _level_rank(overall):
+            overall = a["level"]
+    return {
+        "day": today,
+        "overall_level": overall,
+        "alerts": alerts,
+        "caps": caps,
+        "site": {
+            "today": site_today,
+            "last7": site_sum(site_rows),
+            "by_chain_today": by_chain,
+            "warn_tokens": caps["site_warn_tokens"],
+            "emergency_tokens": caps["site_emergency_tokens"],
+            "level": site_level,
+            "alert_only": True,
+        },
+        "providers": provider_list,
+        "health": health,
+    }
