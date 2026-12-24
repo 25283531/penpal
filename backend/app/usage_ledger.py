@@ -509,17 +509,24 @@ def record(request_id: str, *, provider: str, model: str | None,
                     elif row is not None and \
                             row["status"] == "estimated_timeout":
                         # Reclaim already charged the reserved
-                        # amount; this ledger row is the actual.
-                        # Adjust aggregates by the delta below
-                        # instead of the full total.
+                        # amount under the RESERVATION's original
+                        # principal/day/letter/chain/provider/model;
+                        # the delta must land on that same
+                        # attribution, not the late call's — across
+                        # UTC midnight or an anonymous merge the
+                        # late attribution would strand reserved on
+                        # the old row and book a negative delta on
+                        # the new one (Gemini/ChatGPT 1B P1).
                         conn.execute(
                             "UPDATE token_usage_reservation SET"
                             " status='settled', actual_total_tokens=?,"
                             " settled_at=? WHERE reservation_id=?",
                             (total, now.isoformat(), reservation_id))
                         _agg_add(
-                            conn, principal_key=principal, day=day,
-                            letter_id=letter_id, chain=chain,
+                            conn, principal_key=row["principal_key"],
+                            day=row["day"],
+                            letter_id=row["letter_id"],
+                            chain=row["chain"],
                             total_delta=total
                             - row["reserved_total_tokens"],
                             input_delta=input_tokens
@@ -527,11 +534,41 @@ def record(request_id: str, *, provider: str, model: str | None,
                             output_delta=output_tokens
                             - row["reserved_output_tokens"],
                             estimated=estimated, cost=cost,
-                            currency=currency, provider=provider,
-                            model=model, request_delta=1,
-                            letters_delta=letters_delta)
+                            currency=currency,
+                            provider=row["provider"],
+                            model=row["model"], request_delta=1,
+                            estimated_delta=(
+                                total if estimated else 0)
+                            - row["reserved_total_tokens"])
+                        if letters_delta:
+                            # Letter count belongs to the actual
+                            # new ledger row's day/principal.
+                            _agg_add(
+                                conn, principal_key=principal,
+                                day=day, letter_id=None, chain=chain,
+                                total_delta=0,
+                                letters_delta=letters_delta)
                         conn.execute("COMMIT")
                         return True
+                    elif row is not None and \
+                            row["status"] == "settled":
+                        # Already aggregated by settle(); this
+                        # ledger row must not recount (Gemini P2).
+                        if letters_delta:
+                            _agg_add(
+                                conn, principal_key=principal,
+                                day=day, letter_id=None, chain=chain,
+                                total_delta=0,
+                                letters_delta=letters_delta)
+                        conn.execute("COMMIT")
+                        return True
+                    elif row is not None and \
+                            row["status"] == "released":
+                        # Released on not-sent evidence, yet a
+                        # ledger row arrived: nothing was ever
+                        # charged, so fall through and charge the
+                        # full total once (no double count).
+                        pass
                 _agg_add(conn, principal_key=principal, day=day,
                          letter_id=letter_id, chain=chain,
                          total_delta=total, input_delta=input_tokens,
@@ -586,7 +623,7 @@ def _agg_add(conn, *, principal_key, day, letter_id, chain,
              total_delta, input_delta=0, output_delta=0,
              estimated=0, cost=None, currency=None, provider=None,
              model=None, request_delta=0, letters_delta=0,
-             degraded_delta=0):
+             degraded_delta=0, estimated_delta=None):
     """Add (or, with negative deltas, adjust) aggregates. Caller
     owns the transaction. Crisis counts site-wide and in its own
     column, never in the cap total. unresolved:/system: buckets
@@ -597,7 +634,12 @@ def _agg_add(conn, *, principal_key, day, letter_id, chain,
     crisis_delta = total_delta if crisis else 0
     optional_delta = total_delta if (
         chain in OPTIONAL_CHAINS and not crisis) else 0
-    est_delta = total_delta if estimated else 0
+    # estimated_delta overrides the naive total_delta rule for
+    # late-settle corrections: reclaim already booked the reserved
+    # amount as estimated, so the correction must land estimated_
+    # tokens at (actual if estimated else 0), not just add delta.
+    est_delta = estimated_delta if estimated_delta is not None \
+        else (total_delta if estimated else 0)
     cost_v = cost if (cost is not None and not estimated) else 0.0
     cost_e = cost if (cost is not None and estimated) else 0.0
     conn.execute(
@@ -678,6 +720,11 @@ def reserve(*, principal_key, device_id=None, letter_id=None,
     (Batch 2: optional paused). unresolved:/system: principals
     cannot reserve: identity unknown must not bypass a personal
     cap, and system traffic is not cap-gated."""
+    if chain == "crisis_exempt":
+        # Crisis replies are never cap-gated; reserving one is a
+        # programming error, not a refusal the caller could mistake
+        # for "do not send" (ChatGPT 1B P1).
+        raise ValueError("crisis_exempt must not reserve")
     if principal_key.startswith(("unresolved:", "system:")):
         return None
     amount = max(0, int(reserve_input)) + max(0, int(reserve_output))
@@ -797,7 +844,9 @@ def _settle_in_txn(conn, row, actual_total, actual_input,
                  output_delta=(actual_output or 0)
                  - row["reserved_output_tokens"],
                  estimated=estimated, cost=cost, currency=currency,
-                 provider=row["provider"], model=row["model"])
+                 provider=row["provider"], model=row["model"],
+                 estimated_delta=(actual_total if estimated else 0)
+                 - row["reserved_total_tokens"])
     else:
         return False
     conn.execute(
@@ -921,8 +970,12 @@ def merge_principal_in_txn(conn, source_device_id, target_device_id):
     Site daily is identifier-free and untouched."""
     _ensure_agg_tables(conn)
     target = _principal_key_for(conn, target_device_id)
-    sources = [f"dev:{source_device_id}", f"acct:{source_device_id}",
-               f"unresolved:{source_device_id}"]
+    sources = [s for s in (f"dev:{source_device_id}",
+                           f"acct:{source_device_id}",
+                           f"unresolved:{source_device_id}")
+               if s != target]
+    if not sources:
+        return
     marks = ",".join("?" * len(sources))
     for row in conn.execute(
             f"SELECT * FROM token_usage_daily WHERE principal_key"

@@ -183,3 +183,103 @@ def test_concurrent_migration_idempotent():
         cols=[r[1] for r in conn.execute(
             "PRAGMA table_info(token_usage_ledger)")]
     assert cols.count("provider_total_tokens")==1
+
+def _expire(rid):
+    future=datetime.now(timezone.utc)+timedelta(hours=2)
+    assert ul.reclaim_expired(now=future)==1
+
+def test_late_record_uses_reservation_attribution_cross_day():
+    rid=ul.reserve(principal_key="dev:w1b-dev", device_id="w1b-dev",
+                   letter_id=1, chain="consolidation",
+                   provider="siliconflow", model="BAAI/bge-m3",
+                   reserve_input=60, reserve_output=40,
+                   daily_cap=1000, day="2026-01-01")
+    _expire(rid)
+    # late record next day, actual 15 < reserved 100
+    assert _record(reservation_id=rid)
+    rows=_q("SELECT * FROM token_usage_daily ORDER BY day")
+    old=[r for r in rows if r["day"]=="2026-01-01"][0]
+    assert old["total_tokens"]==15 and old["reserved_tokens"]==0
+    assert old["estimated_tokens"]==0  # actual exact: full clawback
+    assert old["optional_tokens"]==15
+    new=[r for r in rows if r["day"]!="2026-01-01"]
+    assert all(r["total_tokens"]==0 for r in new)  # only letters row
+    assert sum(r["letters"] for r in rows)==1
+    site=_q("SELECT * FROM token_usage_site_daily")
+    assert len(site)==1 and site[0]["day"]=="2026-01-01"
+    assert site[0]["total_tokens"]==15 and site[0]["requests"]==1
+
+def test_late_settle_estimated_clawback_and_estimated_actual():
+    rid=ul.reserve(principal_key="dev:w1b-dev", letter_id=1,
+                   chain="consolidation", reserve_input=60,
+                   reserve_output=40, daily_cap=1000)
+    _expire(rid)
+    assert ul.settle(rid, 130, actual_input=80, actual_output=50,
+                     estimated=1)
+    d=_q("SELECT * FROM token_usage_daily")[0]
+    assert d["total_tokens"]==130 and d["estimated_tokens"]==130
+
+def test_merge_then_late_record_no_stranded_reserved():
+    with database.connect() as conn:
+        conn.execute("INSERT INTO devices (device_id, created_at)"
+                     " VALUES ('w1b-src','2026-01-01')")
+        conn.execute("INSERT INTO devices (device_id, created_at)"
+                     " VALUES ('w1b-tgt','2026-01-01')")
+        conn.execute("INSERT INTO users (email, password_hash, device_id,"
+                     " created_at) VALUES ('w1b@x.com','x','w1b-tgt',"
+                     " '2026-01-01')")
+    rid=ul.reserve(principal_key="dev:w1b-src", device_id="w1b-src",
+                   letter_id=1, chain="consolidation",
+                   provider="siliconflow", model="BAAI/bge-m3",
+                   reserve_input=60, reserve_output=40, daily_cap=1000)
+    _expire(rid)
+    database.merge_device_data("w1b-src","w1b-tgt",retire_source=True)
+    # late record still carries old device attribution
+    assert _record(device="w1b-src", reservation_id=rid)
+    rows=_q("SELECT * FROM token_usage_daily")
+    assert all(r["principal_key"]!="dev:w1b-src"
+               or r["total_tokens"]==0 for r in rows)
+    tgt=[r for r in rows if r["principal_key"]=="acct:w1b-tgt"][0]
+    assert tgt["total_tokens"]==15 and tgt["reserved_tokens"]==0
+    assert tgt["estimated_tokens"]==0
+
+def test_merge_same_device_no_self_delete():
+    with database.connect() as conn:
+        conn.execute("INSERT INTO devices (device_id, created_at)"
+                     " VALUES ('w1b-dev','2026-01-01')")
+        conn.execute("INSERT INTO users (email, password_hash, device_id,"
+                     " created_at) VALUES ('w1b@x.com','x','w1b-dev',"
+                     " '2026-01-01')")
+    _record()  # acct:w1b-dev total 15
+    with database.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        ul.merge_principal_in_txn(conn, "w1b-dev", "w1b-dev")
+        conn.execute("COMMIT")
+    rows=_q("SELECT * FROM token_usage_daily")
+    assert len(rows)==1 and rows[0]["total_tokens"]==15
+
+def test_record_after_settled_no_double_agg():
+    rid=ul.reserve(principal_key="dev:w1b-dev", letter_id=1,
+                   chain="generation", reserve_input=10,
+                   reserve_output=10, daily_cap=1000)
+    assert ul.settle(rid, 15, actual_input=10, actual_output=5)
+    assert _record(reservation_id=rid)
+    d=_q("SELECT * FROM token_usage_daily")[0]
+    assert d["total_tokens"]==15 and d["letters"]==1
+    assert _q("SELECT total_tokens FROM token_usage_site_daily")==[]
+
+def test_record_after_released_charges_once():
+    rid=ul.reserve(principal_key="dev:w1b-dev", letter_id=1,
+                   chain="generation", reserve_input=10,
+                   reserve_output=10, daily_cap=1000)
+    assert ul.release(rid, not_sent=True)
+    assert _record(reservation_id=rid)
+    d=_q("SELECT * FROM token_usage_daily")[0]
+    assert d["total_tokens"]==15 and d["reserved_tokens"]==0
+
+def test_crisis_exempt_cannot_reserve():
+    with pytest.raises(ValueError):
+        ul.reserve(principal_key="dev:w1b-dev", chain="crisis_exempt",
+                   reserve_input=10, daily_cap=1000)
+    assert _q("SELECT * FROM token_usage_reservation")==[]
+    assert _q("SELECT * FROM token_usage_daily")==[]
