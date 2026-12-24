@@ -31,6 +31,7 @@ import hashlib
 from datetime import date, datetime, timedelta, timezone
 
 from . import consolidation_schema, crisis, database, eligibility
+from . import usage_ledger
 from .consolidation_schema import ConsolidationSchemaError
 from .content_filter import classify_user_letter, contains_banned
 from .lang import EN, detect_language
@@ -1490,9 +1491,11 @@ def _structured_consolidation_job(device_id: str, character_id: str,
             events, memories, character_id=character_id,
             language=language, old_summary=old_summary)
         try:
-            raw = chat_complete(system, user, max_tokens=800,
-                                temperature=0.15, json_mode=True,
-                                call_budget=call_budget)
+            with usage_ledger.usage_context(
+                    chain="consolidation", device_id=device_id):
+                raw = chat_complete(system, user, max_tokens=800,
+                                    temperature=0.15, json_mode=True,
+                                    call_budget=call_budget)
         except LLMCallBudgetExhausted:
             # Shared idle budget spent (PR23 P1): queue durably for
             # a later pass; the pending consumer treats a renewed
@@ -1518,12 +1521,14 @@ def _structured_consolidation_job(device_id: str, character_id: str,
                 raw, language=language)
         except ConsolidationSchemaError as first_error:
             try:
-                raw = chat_complete(
-                    system,
-                    user + consolidation_schema.correction_prompt(
-                        first_error.errors, language=language),
-                    max_tokens=800, temperature=0.15, json_mode=True,
-                    call_budget=call_budget)
+                with usage_ledger.usage_context(
+                        chain="consolidation", device_id=device_id):
+                    raw = chat_complete(
+                        system,
+                        user + consolidation_schema.correction_prompt(
+                            first_error.errors, language=language),
+                        max_tokens=800, temperature=0.15,
+                        json_mode=True, call_budget=call_budget)
             except LLMCallBudgetExhausted:
                 outcome["deferred"] = True
                 if not queue_on_budget:

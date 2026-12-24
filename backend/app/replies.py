@@ -19,6 +19,7 @@ import logging
 from datetime import date, datetime, timezone
 
 from . import (crisis, crisis_intent, database, eligibility,
+               usage_ledger,
                evolution, journal)
 from .content_filter import (
     boundary_instruction, classify_user_letter, validate_reply)
@@ -236,6 +237,13 @@ def process_due_replies(device_id: str, day: str | None = None,
     budget = (generation_budget if generation_budget is not None
               else _idle_generation_budget())
     for letter in due:
+        # Wallet 1A attribution: every model call for this letter
+        # (crisis adjudication, query embedding, generation,
+        # review) inherits device+letter; chain is overridden by
+        # the review/crisis/embedding entry points.
+        usage_ledger.set_attribution(chain="generation",
+                                     device_id=device_id,
+                                     letter_id=letter["id"])
         result["processed"] += 1
         char = database.character_for_llm(letter["character_id"], device_id)
         if not char:
@@ -479,4 +487,5 @@ def process_due_replies(device_id: str, day: str | None = None,
             pass
         result["replied"] += 1
         result["details"].append({"letter_id": letter["id"], "reply_id": reply["id"], "status": "replied"})
+    usage_ledger.clear_attribution()
     return result

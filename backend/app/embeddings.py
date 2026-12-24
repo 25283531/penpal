@@ -43,7 +43,7 @@ import struct
 from operator import mul
 from datetime import datetime, timedelta, timezone
 
-from . import crisis, database
+from . import crisis, database, usage_ledger
 from .crypto import get_fernet
 
 logger = logging.getLogger(__name__)
@@ -329,10 +329,11 @@ def embed_texts(texts: list[str], target: dict | None = None,
         else max(0, int(max_retries))
     for _attempt in range(retries + 1):
         try:
-            vectors = _llm.call_embeddings(
-                target["provider"], target["model"], texts,
-                timeout=target["timeout"],
-                dimension=target["dimension"])
+            with usage_ledger.usage_context(chain="embedding"):
+                vectors = _llm.call_embeddings(
+                    target["provider"], target["model"], texts,
+                    timeout=target["timeout"],
+                    dimension=target["dimension"])
             break
         except Exception as e:  # provider HTTP/timeout/bad body
             last_error = e
@@ -663,8 +664,18 @@ def process_embedding_backfill(limit: int = BACKFILL_LIMIT) -> dict:
     # One batched call: only the short memory texts leave the
     # server, in candidate order, no identifiers attached.
     try:
-        vectors = embed_texts(
-            [(m.get("text") or "")[:2000] for m in todo], target)
+        # Wallet 1A attribution: a batched backfill call is
+        # attributed only when every row belongs to one device;
+        # mixed batches stay system:unattributed rather than
+        # charging one user for another's vectors (per-device
+        # splitting is a 1B decision).
+        _devices = {m["device_id"] for m in todo}
+        with usage_ledger.usage_context(
+                chain="embedding",
+                device_id=_devices.pop() if len(_devices) == 1
+                else None):
+            vectors = embed_texts(
+                [(m.get("text") or "")[:2000] for m in todo], target)
     except Exception:
         vectors = None
     if vectors is None:

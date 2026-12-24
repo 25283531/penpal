@@ -79,6 +79,7 @@ import time
 from dataclasses import dataclass, field
 
 from . import database
+from . import usage_ledger
 from .lang import EN
 
 logger = logging.getLogger(__name__)
@@ -399,10 +400,13 @@ def review_reply(character: dict, draft: str, language: str | None = None,
             f"JSON ({last_error}). Reply with ONLY the JSON object "
             "in the exact schema above.")
         try:
-            raw = chat_complete(
-                attempt_system, user, max_tokens=400, temperature=0.0,
-                json_mode=True, provider=target["provider"],
-                model=target["model"], timeout=_timeout_seconds())
+            with usage_ledger.usage_context(chain="review"):
+                raw = chat_complete(
+                    attempt_system, user, max_tokens=400,
+                    temperature=0.0, json_mode=True,
+                    provider=target["provider"],
+                    model=target["model"],
+                    timeout=_timeout_seconds())
         except (LLMError, LLMNotConfigured) as e:
             _count(COUNT_UNAVAILABLE)
             raise ReviewUnavailable(
