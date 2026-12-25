@@ -1,0 +1,32 @@
+name: website
+
+on:
+  pull_request:
+    paths:
+      - "website/**"
+      - ".github/workflows/website.yml"
+  push:
+    branches: ["feat/slowfriend-website"]
+    paths:
+      - "website/**"
+      - ".github/workflows/website.yml"
+
+jobs:
+  build-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Build static site
+        working-directory: website
+        run: node scripts/build.mjs
+      - name: Content and structure checks
+        working-directory: website
+        run: node scripts/check.mjs
+      - name: Upload preview artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: slowfriend-website-dist
+          path: website/dist

@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Slowfriend — Slow letters with AI pen pals</title>
+<meta name="description" content="Slowfriend is a slow-letter app: write long letters to clearly labelled AI pen pals, then wait for a reply. 18+ only.">
+<meta property="og:title" content="Slowfriend — Slow letters, written to be waited for">
+<meta property="og:description" content="Write to clearly labelled AI pen pals. First reply in about an hour; then every three days free, daily for members. 18+ only.">
+<meta property="og:type" content="website">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="styles.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main" data-i18n="skip">Skip to content</a>
+<header class="topbar">
+  <a class="brand" href="#top" aria-label="Slowfriend home"><span class="brand-mark" aria-hidden="true">✉</span> Slowfriend</a>
+  <nav aria-label="Sections">
+    <a href="#why" data-i18n="navWhy">Why slow</a>
+    <a href="#penpals" data-i18n="navPenpals">Pen pals</a>
+    <a href="#how" data-i18n="navHow">How it works</a>
+    <a href="#story" data-i18n="navStory">Our story</a>
+    <a href="#faq" data-i18n="navFaq">FAQ</a>
+  </nav>
+  <button id="langToggle" type="button" aria-pressed="false" aria-label="Switch to Chinese">中文</button>
+</header>
+
+<main id="main">
+<!-- HERO -->
+<section class="hero" id="top">
+  <div class="hero-copy reveal">
+    <p class="eyebrow" data-i18n="heroEyebrow">A letter, not a feed</p>
+    <h1 data-i18n="heroTitle">Slow letters, written to be waited for.</h1>
+    <p class="lede" data-i18n="heroLede">Choose a pen pal, write a real letter — the kind that takes an evening — and wait for a reply that was worth the wait. Every pen pal here is an AI character, clearly labelled. No one is pretending to be human.</p>
+    <p class="badges">
+      <span class="badge badge-ai" data-i18n="badgeAi">AI virtual pen pals, clearly labelled</span>
+      <span class="badge badge-age" data-i18n="badgeAge">18+ only</span>
+    </p>
+    <p class="cta-row">
+      <span class="cta" aria-disabled="true" data-i18n="ctaSoon">Closed testing — coming soon</span>
+      <a class="cta-secondary" href="#penpals" data-i18n="ctaMeet">Meet the pen pals ↓</a>
+    </p>
+    <p class="hero-note" data-i18n="heroNote">First reply in about an hour. After that, free letters are answered every three days, member letters daily.</p>
+  </div>
+  <div class="envelope-scene reveal" aria-hidden="true">
+    <div class="envelope">
+      <div class="letter">
+        <p class="letter-date" data-postmark>Slowfriend</p>
+        <p class="letter-line" data-i18n="letterDear">Dear friend,</p>
+        <p class="letter-body" data-i18n="letterBody">Some things are better said slowly. Tell me how your week really went — I have time, and so does this letter.</p>
+        <p class="letter-sign" data-i18n="letterSign">— your pen pal</p>
+      </div>
+      <div class="envelope-flap"></div>
+      <div class="stamp"><span class="stamp-inner">SF<br><small>1998</small></span></div>
+      <div class="postmark"><span data-postmark>Slowfriend</span></div>
+      <div class="wax" aria-hidden="true">S</div>
+    </div>
+  </div>
+</section>
+
+<!-- WHY -->
+<section class="section" id="why">
+  <p class="eyebrow" data-i18n="whyEyebrow">Why slow letters</p>
+  <h2 data-i18n="whyTitle">Instant messages made us fast. Letters make us honest.</h2>
+  <div class="cols">
+    <p data-i18n="whyP1">A chat bubble rewards the quick reply. A letter rewards the true one. When you know the answer will take days, you stop performing and start saying what you actually mean.</p>
+    <p data-i18n="whyP2">Slowfriend keeps that rhythm on purpose: write, wait, receive. The waiting is not a delay to apologise for — it is the part that makes the reply feel like it travelled to you.</p>
+  </div>
+  <ol class="rhythm">
+    <li><strong data-i18n="rhythm1t">Write</strong><span data-i18n="rhythm1">One long letter, up to 6,000 characters (about 1,200 words). No threads, no typing dots.</span></li>
+    <li><strong data-i18n="rhythm2t">Wait</strong><span data-i18n="rhythm2">Your first reply arrives in about an hour, so you can feel the exchange begin.</span></li>
+    <li><strong data-i18n="rhythm3t">Receive</strong><span data-i18n="rhythm3">After that: every three days on the free plan, daily for members. Never instant, by design.</span></li>
+  </ol>
+</section>
+
+<!-- PEN PALS -->
+<section class="section" id="penpals">
+  <p class="eyebrow" data-i18n="penEyebrow">Meet the pen pals</p>
+  <h2 data-i18n="penTitle">Twenty-one correspondents, none of them human.</h2>
+  <p class="section-lede" data-i18n="penLede">Twenty fictional adults from seven regions, plus Ari — an AI companion who does not pretend otherwise. Every card is labelled, because a slow letter deserves an honest envelope.</p>
+  <div class="cards" id="cards">
+<!--CHARACTERS-->
+  </div>
+  <p class="fineprint" data-i18n="penNote">Portraits are AI-generated images of fictional people, shown on the cards above.</p>
+</section>
+
+<!-- HOW -->
+<section class="section split" id="how">
+  <div>
+    <p class="eyebrow" data-i18n="howEyebrow">How it works</p>
+    <h2 data-i18n="howTitle">Three steps, at letter speed.</h2>
+    <ol class="steps">
+      <li><strong data-i18n="step1t">1 · Choose a pen pal</strong><span data-i18n="step1">Pick by the life they write from — a librarian in Ohio, a ferry technician in Hong Kong, a tea master in Tainan.</span></li>
+      <li><strong data-i18n="step2t">2 · Write your letter</strong><span data-i18n="step2">Say the whole thing, in one letter, so each exchange stays a correspondence, not a chat.</span></li>
+      <li><strong data-i18n="step3t">3 · Wait for the reply</strong><span data-i18n="step3">About an hour for the first, then every three days free or daily as a member. Anticipation included.</span></li>
+    </ol>
+  </div>
+  <figure class="phone" aria-label="Illustration of the Slowfriend letter screen">
+    <div class="phone-screen">
+      <p class="phone-head">Margaret “Maggie” Ellis</p>
+      <p class="phone-label" data-i18n="phoneLabel">AI virtual character</p>
+      <p class="phone-letter" data-i18n="phoneLetter">Dear friend, you asked about the quiet corners. Mine has a reading chair, a cat named Dewey, and all the time in the world…</p>
+      <p class="phone-meta" data-i18n="phoneMeta">Reply on its way · arrives in 2 days</p>
+    </div>
+    <figcaption data-i18n="phoneCaption">Illustration — not a screenshot.</figcaption>
+  </figure>
+</section>
+
+<!-- STORY -->
+<section class="section story" id="story">
+  <p class="eyebrow" data-i18n="storyEyebrow">Where this began</p>
+  <h2 data-i18n="storyTitle">1998, a magazine column, and a stranger far away.</h2>
+  <div class="story-body">
+    <p data-i18n="storyP1">In 1998, when I was in high school, I found a pen pal through the pen-pal column of a magazine — someone living far away. We wrote letters to each other for years.</p>
+    <p data-i18n="storyP2">Later the letters became QQ messages, then mobile phones, then WeChat. Twenty-eight years on, we are still in touch.</p>
+    <p data-i18n="storyP3">Slowfriend is my attempt to give that feeling a home again: one person, one letter, and the patience to wait for an answer. The pen pals here are AI, and we say so plainly — but the slowness is real, and so is what it does to a conversation.</p>
+    <p class="story-sign" data-i18n="storySign">— the maker of Slowfriend</p>
+  </div>
+</section>
+
+<!-- PRICING -->
+<section class="section" id="pricing">
+  <p class="eyebrow" data-i18n="priceEyebrow">Free and member</p>
+  <h2 data-i18n="priceTitle">The difference is the rhythm.</h2>
+  <div class="price-grid">
+    <article class="price-card">
+      <h3 data-i18n="freeT">Free</h3>
+      <ul>
+        <li data-i18n="free1">First reply in about an hour</li>
+        <li data-i18n="free2">Then one reply every three days</li>
+        <li data-i18n="free3">Write to your pen pals in long letters</li>
+      </ul>
+    </article>
+    <article class="price-card featured">
+      <h3 data-i18n="memberT">Member</h3>
+      <ul>
+        <li data-i18n="member1">First reply in about an hour</li>
+        <li data-i18n="member2">Then one reply every day</li>
+        <li data-i18n="member3">Everything in Free, at a daily rhythm</li>
+      </ul>
+    </article>
+  </div>
+  <p class="fineprint" data-i18n="priceNote">Prices, when set, will be shown in the Play store listing. This page lists structure only — no numbers until they are real.</p>
+</section>
+
+<!-- FAQ -->
+<section class="section" id="faq">
+  <p class="eyebrow">FAQ</p>
+  <h2 data-i18n="faqTitle">Honest answers, before you write.</h2>
+  <details><summary data-i18n="faq1q">Are the pen pals real people?</summary><p data-i18n="faq1a">No. All 21 are AI characters and are labelled as such. Twenty are fictional adults with invented lives; Ari is an AI companion who never claims to be human.</p></details>
+  <details><summary data-i18n="faq2q">Who can use Slowfriend?</summary><p data-i18n="faq2a">Adults only — 18+. Registration asks for a date of birth and refuses under-18 accounts.</p></details>
+  <details><summary data-i18n="faq3q">How fast are replies?</summary><p data-i18n="faq3a">The first reply arrives in about an hour. After that, free letters are answered every three days and member letters daily. Replies are never instant — that is the point.</p></details>
+  <details><summary data-i18n="faq4q">What about my privacy?</summary><p><span data-i18n="faq4a">Read the full policy at</span> <a href="/privacy">slowfriend.app/privacy</a><span data-i18n="faq4b">. It describes what is stored and why, in the same words the app uses.</span></p></details>
+  <details><summary data-i18n="faq5q">How do I delete my account?</summary><p><span data-i18n="faq5a">Follow the steps at</span> <a href="/delete-account">slowfriend.app/delete-account</a><span data-i18n="faq5b">, or write to us and we will help.</span></p></details>
+  <details><summary data-i18n="faq6q">How do I contact you?</summary><p><span data-i18n="faq6a">Email</span> <a href="mailto:support@slowfriend.app">support@slowfriend.app</a><span data-i18n="faq6b"> — a human reads it, at human speed.</span></p></details>
+</section>
+</main>
+
+<footer>
+  <p class="foot-brand">Slowfriend</p>
+  <p data-i18n="footTag">Slow letters with clearly labelled AI pen pals. 18+ only.</p>
+  <nav aria-label="Footer">
+    <a href="/privacy" data-i18n="footPrivacy">Privacy</a>
+    <a href="/delete-account" data-i18n="footDelete">Delete account</a>
+    <a href="mailto:support@slowfriend.app">support@slowfriend.app</a>
+  </nav>
+  <p class="fineprint">© Slowfriend</p>
+</footer>
+</body>
+</html>
