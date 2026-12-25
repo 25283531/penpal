@@ -134,5 +134,8 @@ def test_deploy_compose_production_defaults():
                / "deploy" / "slowfriend-sg" / "docker-compose.yml")
     text = compose.read_text()
     assert "${BILLING_ENVIRONMENT:-production}" in text
-    assert "${CRISIS_REGION:-US}" in text
+    # Crisis fallback region must be explicit in .env; a silent
+    # US default mismatched the real (CN test) deployment.
+    assert "${CRISIS_REGION:?" in text
+    assert "CRISIS_REGION:-" not in text
     assert '"sandbox"' not in text

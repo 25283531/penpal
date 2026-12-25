@@ -35,7 +35,8 @@ from .semantic_review import ReviewRejected, ReviewUnavailable
 logger = logging.getLogger(__name__)
 
 
-def _crisis_text(char_name: str, language: str | None = None) -> str:
+def _crisis_text(char_name: str, language: str | None = None,
+                 region: str | None = None) -> str:
     """Template text, validated at runtime.
 
     The template is human-reviewed and unit-tested, but if a future
@@ -44,7 +45,8 @@ def _crisis_text(char_name: str, language: str | None = None) -> str:
     safe template (same resources, same AI disclosure) and log the
     internal error instead of failing the reply.
     """
-    text = crisis.crisis_reply_text(char_name, language=language)
+    text = crisis.crisis_reply_text(char_name, region=region,
+                                    language=language)
     ok, problems = validate_reply(text, language=language)
     if ok:
         return text
@@ -52,7 +54,7 @@ def _crisis_text(char_name: str, language: str | None = None) -> str:
     if language == EN:
         lines = "\n".join(
             f"· {r['name']}: {r['number']} ({r['note']})"
-            for r in crisis.crisis_resources(language=EN)
+            for r in crisis.crisis_resources(region=region, language=EN)
         )
         fallback = (
             f"I am {char_name}. I am an AI-generated virtual character, "
@@ -67,7 +69,7 @@ def _crisis_text(char_name: str, language: str | None = None) -> str:
     else:
         lines = "\n".join(
             f"· {r['name']}：{r['number']}（{r['note']}）"
-            for r in crisis.crisis_resources()
+            for r in crisis.crisis_resources(region=region)
         )
         fallback = (
             f"我是{char_name}，我是 AI 生成的虚拟人物，不是心理咨询师。"
@@ -94,7 +96,9 @@ def deliver_crisis_reply(device_id: str, letter: dict, char_name: str) -> dict |
     """
     reply = database.claim_and_create_reply(
         device_id, letter["id"], letter["character_id"],
-        _crisis_text(char_name, language=detect_language(letter["text"])),
+        _crisis_text(
+            char_name, language=detect_language(letter["text"]),
+            region=database.device_region(device_id)["region_country"]),
         violation_type="危机转介",
     )
     # P0-2: explicit isolation marks at the crisis entry point
@@ -195,7 +199,8 @@ def process_all_due_replies(day: str | None = None, process_fn=None,
         for detail in per_device.get("details", []):
             code = detail.get("code")
             if code and detail.get("status") in (
-                    "failed", "queued_no_llm", "queued_review", "queued_schedule"):
+                    "failed", "queued_no_llm", "queued_review",
+                    "queued_llm", "queued_schedule"):
                 result["error_counts"][code] = result["error_counts"].get(code, 0) + 1
         result["details"].append({
             "device_id": device_id,
@@ -289,23 +294,32 @@ def process_due_replies(device_id: str, day: str | None = None,
                     "status": "queued_schedule",
                     "code": "idle_batch_limit"})
                 continue
-            # ReviewRejected backoff: regeneration is expensive and a
-            # repeatedly-rejected letter must not burn 2 generations +
-            # 2 reviews every pass. Crisis above already bypassed this
-            # gate (static template always sends). `today` is the
-            # pass clock (injectable in tests).
+            # Retry backoff gate: regeneration is expensive and a
+            # repeatedly-failing letter must not burn generation +
+            # review calls every pass. Covers ReviewRejected and
+            # generic LLMError (database.record_llm_failure);
+            # last_error_code tells them apart for ops reporting.
+            # Crisis above already bypassed this gate (static
+            # template always sends). `today` is the pass clock
+            # (injectable in tests).
             attempt_state = database.review_attempt_state(letter["id"])
             next_retry_at = (attempt_state or {}).get("next_retry_at")
             if next_retry_at:
                 bound = (today + "T23:59:59+00:00"
                          if len(today) == 10 else today)
                 if next_retry_at > bound:
+                    is_review = str(
+                        attempt_state.get("last_error_code") or ""
+                    ).startswith("semantic_review")
                     result["queued"] += 1
                     result["details"].append({
                         "letter_id": letter["id"],
-                        "status": "queued_review",
-                        "code": "semantic_review_backoff",
+                        "status": ("queued_review" if is_review
+                                   else "queued_llm"),
+                        "code": ("semantic_review_backoff" if is_review
+                                 else "llm_error_backoff"),
                         "review_attempts": attempt_state["attempts"],
+                        "attempts": attempt_state["attempts"],
                         "next_retry_at": next_retry_at})
                     continue
             language = detect_language(letter["text"])
@@ -435,11 +449,26 @@ def process_due_replies(device_id: str, day: str | None = None,
                     "code": "model_entry_invalid", "error": str(e)[:200]})
                 continue
             except LLMError as e:
+                # Generic provider / content-filter failure: count
+                # it and set an exponential next_retry_at backoff
+                # (database.record_llm_failure) so the scheduler
+                # does not retry a down provider — or a letter
+                # that deterministically fails the filter — at
+                # full cadence forever. Status stays "failed" for
+                # this pass (existing aggregation contract); the
+                # backoff gate above queues later passes until
+                # next_retry_at. Exhaustion raises a one-time
+                # aggregate alert; the letter is never dropped.
                 result["failed"] += 1
                 code = ("content_filter_failed" if "content filter" in str(e)
                         else "reply_generation_failed")
-                result["details"].append({"letter_id": letter["id"], "status": "failed",
-                                          "code": code, "error": str(e)[:200]})
+                state = database.record_llm_failure(letter["id"], code)
+                result["details"].append({
+                    "letter_id": letter["id"], "status": "failed",
+                    "code": code, "error": str(e)[:200],
+                    "attempts": state["attempts"],
+                    "exhausted": state["exhausted"],
+                    "next_retry_at": state["next_retry_at"]})
                 continue
             # Claim + reply insert in one transaction: a concurrent
             # processor that already claimed this letter wins (this

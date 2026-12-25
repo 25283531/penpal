@@ -53,6 +53,11 @@ ERROR_CODES: dict[str, str] = {
     "not_ai_reply": "only AI replies can be marked read",
     "invalid_date": "date must be YYYY-MM-DD",
     "self_referral": "cannot refer yourself",
+    "referral_device_not_found": "referred device does not exist",
+    "referral_already_recorded": "device has already been referred by someone else",
+    "referral_not_eligible": "device has already written a letter and can no longer be referred",
+    "referral_daily_limit": "daily referral registration limit reached",
+    "request_too_large": "request body exceeds the size limit",
     # device auth
     "birth_date_required": "new registration requires a birth date (18+ gate); age-only registration is closed",
     # legacy codes, kept for old clients / old responses; no longer emitted
@@ -96,6 +101,7 @@ ERROR_CODES: dict[str, str] = {
     # admin console
     "admin_login_required": "admin login required",
     "admin_password_already_set": "admin password already set",
+    "admin_setup_forbidden": "first-time admin setup needs the setup token or a local request",
     "admin_wrong_password": "admin password is wrong",
     "admin_password_too_short": "new admin password must be at least 12 chars",
     "unknown_setting": "unknown admin setting key",

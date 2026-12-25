@@ -283,14 +283,17 @@ def test_h2_email_login_locks_ip_plus_account_after_5_failures():
     assert r.status_code == 200, r.text
 
 
-def test_h2_admin_setup_requires_8_chars():
+def test_h2_admin_setup_requires_8_chars(monkeypatch):
+    monkeypatch.setenv("PENPAL_ADMIN_SETUP_TOKEN", "test-setup-token-0123456789")
     database.set_setting("admin.password_hash", "")
     with database.connect() as conn:
         conn.execute("DELETE FROM admin_sessions")
     c = TestClient(app)
-    r = c.post("/api/v1/admin/setup", json={"password": "short77"})
+    r = c.post("/api/v1/admin/setup", json={
+        "password": "short77", "setup_token": "test-setup-token-0123456789"})
     assert r.status_code == 422, r.text  # 7 chars < 8
-    r = c.post("/api/v1/admin/setup", json={"password": "eight888"})
+    r = c.post("/api/v1/admin/setup", json={
+        "password": "eight888", "setup_token": "test-setup-token-0123456789"})
     assert r.status_code == 200, r.text  # exactly 8 chars is fine
 
 

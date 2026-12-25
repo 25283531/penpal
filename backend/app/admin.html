@@ -172,7 +172,12 @@
     <p class="sub" id="auth-sub">请输入管理员密码，继续处理来信。</p>
     <label>管理员密码</label>
     <input type="password" id="auth-password" placeholder="至少 8 位" autocomplete="current-password">
+    <div id="auth-setup-token-row" style="display:none">
+      <label>Setup token（服务器环境变量 PENPAL_ADMIN_SETUP_TOKEN；本机访问可留空）</label>
+      <input type="password" id="auth-setup-token" autocomplete="off">
+    </div>
     <button class="btn block" id="auth-submit">登 录</button>
+    <p class="hint"><a href="#" id="auth-mode-toggle">首次使用？设置管理员密码</a></p>
     <p class="hint" id="auth-error" style="color:var(--seal)"></p>
   </div>
 </div>
@@ -917,23 +922,53 @@ async function boot() {
   const st = await api("/api/v1/admin/status");
   if (st.authenticated) { $("app-view").style.display = "block"; await loadAll(); }
   else {
+    // /status no longer tells anonymous callers whether a
+    // password is set, so the console cannot auto-pick setup vs
+    // login: default to login (the initialized/production case)
+    // and let a first-time operator switch to setup explicitly.
+    // Setup additionally needs the one-time setup token unless
+    // this page was reached from the server itself.
     $("auth-view").style.display = "flex";
-    if (!st.password_set) {
-      $("auth-title").textContent = "设置管理员密码";
-      $("auth-sub").textContent = "首次使用：请设置管理员密码（至少 8 位），之后凭此登录。";
-      $("auth-submit").textContent = "设置并进入";
-      $("auth-password").autocomplete = "new-password";
-    }
+    let setupMode = false;
+    const renderMode = () => {
+      $("auth-title").textContent = setupMode ? "设置管理员密码" : "后台登录";
+      $("auth-sub").textContent = setupMode
+        ? "首次使用：请设置管理员密码（至少 8 位），之后凭此登录。远程设置还需填写 setup token。"
+        : "请输入管理员密码，继续处理来信。";
+      $("auth-submit").textContent = setupMode ? "设置并进入" : "登 录";
+      $("auth-password").autocomplete = setupMode ? "new-password" : "current-password";
+      $("auth-setup-token-row").style.display = setupMode ? "block" : "none";
+      $("auth-mode-toggle").textContent = setupMode
+        ? "已有管理员密码？返回登录" : "首次使用？设置管理员密码";
+      $("auth-error").textContent = "";
+    };
+    $("auth-mode-toggle").addEventListener("click", (e) => {
+      e.preventDefault(); setupMode = !setupMode; renderMode();
+    });
     const submit = async () => {
       const pw = $("auth-password").value;
       try {
-        const path = st.password_set ? "/api/v1/admin/login" : "/api/v1/admin/setup";
-        await api(path, { method: "POST", body: JSON.stringify({ password: pw }) });
+        if (setupMode) {
+          const token = $("auth-setup-token").value.trim();
+          await api("/api/v1/admin/setup", {
+            method: "POST",
+            body: JSON.stringify({ password: pw, setup_token: token || null }),
+          });
+        } else {
+          await api("/api/v1/admin/login", {
+            method: "POST", body: JSON.stringify({ password: pw }),
+          });
+        }
         location.reload();
-      } catch (e) { $("auth-error").textContent = "密码错误或设置失败"; }
+      } catch (e) {
+        $("auth-error").textContent = setupMode
+          ? "设置失败：setup token 不对、已设置过，或远程访问未配置 token"
+          : "密码错误";
+      }
     };
     $("auth-submit").addEventListener("click", submit);
     $("auth-password").addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
+    $("auth-setup-token").addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
   }
 }
 boot();

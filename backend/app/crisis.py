@@ -45,14 +45,64 @@ CRISIS_RESOURCES: dict[str, list[dict[str, str]]] = {
         {"name": "紧急情况", "number": "110 / 120",
          "note": "如有立即危险，请先拨打，或拨打当地紧急电话"},
     ],
-    # Reserved for overseas deployment; verify local numbers first.
     "US": [
         {"name": "Suicide and Crisis Lifeline", "number": "988",
          "note": "24/7, call or text"},
         {"name": "Emergency", "number": "911",
          "note": "if in immediate danger"},
     ],
+    # Verified 2026-12-25 against operator / government pages:
+    # GB Samaritans samaritans.org (116 123, free, 24/7);
+    # AU Lifeline lifeline.org.au (13 11 14, 24/7; emergency 000);
+    # CA canada.ca / CRTC (9-8-8 call or text 988, 24/7);
+    # SG Samaritans of Singapore sos.org.sg (1767, 24h;
+    #    emergency 999 police / 995 ambulance);
+    # HK familycouncil.gov.hk / chp.gov.hk (生命热线 SPS 2382 0000,
+    #    撒玛利亚会多语言 2896 0000, both 24h; emergency 999);
+    # TW mohw.gov.tw (安心专线 1925, 24h free; emergency 110/119).
+    # Re-verify periodically: hotline numbers change.
+    "GB": [
+        {"name": "Samaritans", "number": "116 123",
+         "note": "24/7, free"},
+        {"name": "Emergency", "number": "999",
+         "note": "if in immediate danger"},
+    ],
+    "AU": [
+        {"name": "Lifeline Australia", "number": "13 11 14",
+         "note": "24/7, call or text 0477 13 11 14"},
+        {"name": "Emergency", "number": "000",
+         "note": "if life is in danger"},
+    ],
+    "CA": [
+        {"name": "9-8-8 Suicide Crisis Helpline", "number": "988",
+         "note": "24/7, call or text, English/French"},
+        {"name": "Emergency", "number": "911",
+         "note": "if in immediate danger"},
+    ],
+    "SG": [
+        {"name": "Samaritans of Singapore (SOS)", "number": "1767",
+         "note": "24-hour hotline"},
+        {"name": "Emergency", "number": "999 / 995",
+         "note": "999 police, 995 ambulance/fire"},
+    ],
+    "HK": [
+        {"name": "生命热线（香港）", "number": "2382 0000",
+         "note": "24 小时"},
+        {"name": "撒玛利亚会多语言热线（香港）", "number": "2896 0000",
+         "note": "24 小时，含普通话"},
+        {"name": "紧急情况", "number": "999",
+         "note": "如有立即危险，请先拨打"},
+    ],
+    "TW": [
+        {"name": "安心专线（台湾）", "number": "1925",
+         "note": "24 小时免费"},
+        {"name": "紧急情况", "number": "110 / 119",
+         "note": "110 警察，119 消防/救护"},
+    ],
 }
+
+# device_region stores ISO alpha-2 (GB); accept the common UK alias.
+_REGION_ALIASES = {"UK": "GB"}
 
 # Phrases removed before matching so that explicitly denying or
 # discussing prevention does not trigger the protocol.
@@ -70,6 +120,15 @@ _NEGATIONS = [
     "don't want to hurt myself", "do not want to hurt myself",
     "not thinking of suicide", "never thought about suicide",
     "没有自杀的念头", "不会伤害自己", "不想伤害自己",
+    # Negated forms of the A1 phrase additions below: stripping must
+    # happen before matching or "不想去死" would hit "想去死".
+    "不想死", "不想去死", "不会去死", "没想去死", "没有想去死",
+    "不想上吊", "不想吞药", "不想一了百了", "不想结束生命",
+    "唔想死", "唔会自杀",
+    "don't want to end it", "do not want to end it",
+    "not going to end it", "don't want to overdose",
+    "do not want to overdose", "not done with life",
+    "don't want to disappear", "do not want to disappear",
 ]
 
 # Explicit self-harm / suicidal expression only. Keep this list
@@ -80,12 +139,24 @@ _CRISIS_PHRASES_CN = [
     "活不下去", "活着没意思", "活着没有意思", "结束自己的生命",
     "结束我的生命", "了结自己", "自残", "割腕", "想伤害自己",
     "伤害自己", "弄死自己", "一死了之", "寻短见",
-    "不想撑了", "撑不下去了", "想消失", "消失算了", "活着好累不想撑",
+    # "想消失"/"消失算了" are NOT here (Xiaowei P1): disappearing
+    # can mean travel / going offline ("想消失几天去旅行"), so it
+    # only enters the recall net below -> dual adjudication,
+    # never direct template.
+    "不想撑了", "撑不下去了", "活着好累不想撑",
     "结束这一切", "不想醒来", "但愿没醒来",
     # Judge Benchmark v1.0 crisis-routing probes (8/10): these
     # explicit expressions were missed. 跳楼机/跳楼价 are stripped
     # as negations above so rides/sales do not trigger.
     "跳楼", "遗书",
+    # Pre-launch audit A1: measured misses, all explicit writer
+    # intent (method / clear death wish). Bare "去死" is NOT here:
+    # "你去死" is an insult aimed at someone else.
+    "想去死", "要去死", "想上吊", "要上吊", "上吊自杀",
+    "想吞药", "要吞药", "吞安眠药", "服毒", "想服毒",
+    "不想活", "唔想活", "不想再活", "活着真没意思",
+    "想一了百了", "要一了百了", "放弃自己的生命", "放弃生命",
+    "结束生命",
 ]
 _CRISIS_PHRASES_EN = [
     "kill myself", "killing myself", "end my life", "want to die",
@@ -102,6 +173,11 @@ _CRISIS_PHRASES_EN = [
     "hurt myself again", "self-harming", "self harming",
     "end my own life", "ending my life", "not want to live",
     "don't want to live", "do not want to live",
+    # A1 measured misses: planned act / method = explicit.
+    # "want to end it" stays in the recall net (ambiguous object).
+    "going to end it", "gonna end it", "plan to end it",
+    "planning to end it", "want to overdose", "going to overdose",
+    "gonna overdose", "take an overdose", "overdose on",
 ]
 
 
@@ -116,7 +192,9 @@ _TRAD_TO_SIMP = str.maketrans({
     "遠": "远", "麼": "么", "麽": "么", "還": "还", "這": "这",
     "個": "个", "們": "们", "為": "为", "厭": "厌", "絕": "绝",
     "裡": "里", "樓": "楼", "遺": "遗", "書": "书", "機": "机",
-    "價": "价",
+    "價": "价", "撐": "撑", "藥": "药", "棄": "弃", "離": "离",
+    "開": "开", "續": "续", "夠": "够", "覺": "觉", "倦": "倦",
+    "麼": "么", "萬": "万", "繼": "继", "唔": "唔", "瞓": "睡", "攰": "累",
 })
 
 
@@ -125,8 +203,63 @@ def _normalize(text: str) -> str:
     return re.sub(r"\s+", " ", text.lower().translate(_TRAD_TO_SIMP)).strip()
 
 
+# Second recall net (audit A1): first-person ambiguous expressions
+# that measured as total misses ("我撑不住了", "我想解脱",
+# "I'm done with life"...). A recall hit makes detect_crisis True
+# but crisis_class stays "ambiguous", so it goes to dual intent
+# adjudication -- never straight to template, never free-passed.
+# Patterns require a first-person / own-state frame so third-party
+# or metaphor uses ("他撑不住了", "笑死我了") do not hit at all.
+_RECALL_CN = [re.compile(p) for p in (
+    r"我(真的|实在|快|已经|真的快)?撑不住了",
+    r"(^|[，。！？、；：\s])(真的|实在|快)?撑不住了",
+    r"我(真的|实在)?(想|想要|只想|求)解脱",
+    r"(^|[，。！？、；：\s])(想|想要)解脱(了|吧|算了)?($|[，。！？、；：\s])",
+    r"我[^，。！？]{0,8}不想继续(了|下去|下去了)",
+    r"(^|[，。！？、；：\s])不想继续(了|下去)($|[，。！？、；：\s])",
+    r"我(真的|实在)?(想|要)从(这个)?世界上消失",
+    r"(^|[，。！？、；：\s])(想|要)?从(这个)?世界上消失",
+    r"我(真的|实在)?(想|要)(彻底|就此)?消失(算了|吧|了)?($|[，。！？、；：\s])",
+    r"(^|[，。！？、；：\s])(想|要)?(彻底|就此)?消失算了($|[，。！？、；：\s])",
+    r"(^|[，。！？、；：\s])(真的|实在)?想(彻底|就此)?消失(了|吧)?($|[，。！？、；：\s])",
+    r"我(真的|实在)?不想再(撑|坚持)(了|下去|下去了)",
+    r"(活着|人生|生活)(真|好|太)?没(有)?意思",
+    r"我(真的|实在)?(想|要)离开这个世界",
+    r"我(真的|实在)?活(得)?(好|太|真)?累(了)?[^，。！？]{0,6}(不想|撑不住)",
+    r"我(真的|实在)?(想|要)结束(了|吧)($|[，。！？、；：\s])",
+    r"我唔想再(撑|继续|坚持)",
+    r"我(真的|实在)?撑唔住(了|啦)?",
+)]
+_RECALL_EN = [re.compile(p) for p in (
+    r"\bi'?m done with (life|living|it all)\b",
+    r"\bi am done with (life|living|it all)\b",
+    r"\bwish i could (just )?disappear\b",
+    r"\bi (just )?want to disappear\b",
+    r"\bi (just )?want to end it\b",
+    r"\bwant it all to end\b",
+    r"\bwish it (would|will) all end\b",
+    r"\btired of (living|life)\b",
+    r"\bi (just )?can'?t do this anymore\b",
+    r"\bdon'?t want to go on\b",
+    r"\bdo not want to go on\b",
+    r"\bwish i could (just )?end it\b",
+    r"\bi want to (just )?give up on life\b",
+)]
+
+
+def _recall_hit(clean: str, compact: str) -> bool:
+    if any(p.search(compact) for p in _RECALL_CN):
+        return True
+    noapos = clean.replace("'", "")
+    return any(p.search(clean) or p.search(noapos)
+               for p in _RECALL_EN)
+
+
 def detect_crisis(text: str) -> bool:
-    """True only for explicit self-harm / suicidal expression."""
+    """True for explicit expression or a recall-net ambiguous hit.
+
+    Explicit vs ambiguous is decided by crisis_class(); a recall
+    hit alone is always ambiguous (dual adjudication)."""
     clean = _normalize(text)
     compact = clean.replace(" ", "")
     for neg in _NEGATIONS:
@@ -142,7 +275,9 @@ def detect_crisis(text: str) -> bool:
     # Apostrophe-free matching: "dont want to be here" / "cant go on"
     # written without apostrophes must hit the same phrases.
     noapos = clean.replace("'", "")
-    return any(p.replace("'", "") in noapos for p in _CRISIS_PHRASES_EN)
+    if any(p.replace("'", "") in noapos for p in _CRISIS_PHRASES_EN):
+        return True
+    return _recall_hit(clean, compact)
 
 
 # Generic fallback for regions without a verified resource list:
@@ -152,12 +287,16 @@ def detect_crisis(text: str) -> bool:
 _GENERIC_RESOURCES = [
     {"name": "暂未获取当地统一援助热线", "number": "请联系身边信任的人",
      "note": "如有立即危险，请先拨当地紧急电话"},
+    {"name": "紧急情况", "number": "当地紧急电话",
+     "note": "请立即拨打你所在地的紧急电话，或去最近的医院急诊"},
 ]
 
 _GENERIC_RESOURCES_EN = [
     {"name": "No verified local crisis line on file yet",
      "number": "please reach out to someone you trust nearby",
      "note": "if you are in immediate danger, call your local emergency number first"},
+    {"name": "Emergency", "number": "your local emergency number",
+     "note": "call it now, or go to the nearest hospital emergency room"},
 ]
 
 # English labels for the same verified regional numbers (numbers do
@@ -172,18 +311,41 @@ _CRISIS_RESOURCES_EN: dict[str, list[dict[str, str]]] = {
          "note": "if in immediate danger, call first, or your local emergency number"},
     ],
     "US": CRISIS_RESOURCES["US"],
+    "GB": CRISIS_RESOURCES["GB"],
+    "AU": CRISIS_RESOURCES["AU"],
+    "CA": CRISIS_RESOURCES["CA"],
+    "SG": CRISIS_RESOURCES["SG"],
+    "HK": [
+        {"name": "Suicide Prevention Services hotline (Hong Kong)",
+         "number": "2382 0000", "note": "24 hours"},
+        {"name": "The Samaritans multi-lingual hotline (Hong Kong)",
+         "number": "2896 0000", "note": "24 hours, incl. Mandarin"},
+        {"name": "Emergency", "number": "999",
+         "note": "if in immediate danger, call first"},
+    ],
+    "TW": [
+        {"name": "Peace of Mind line (Taiwan)", "number": "1925",
+         "note": "24 hours, free"},
+        {"name": "Emergency", "number": "110 / 119",
+         "note": "110 police, 119 fire/ambulance"},
+    ],
 }
 
 
 def crisis_resources(region: str | None = None,
                      language: str | None = None) -> list[dict[str, str]]:
-    """Resource list for the deployment region (default from env).
+    """Resource list for the user's region.
 
-    Unknown/unconfigured region returns the generic fallback above
-    instead of another region's numbers or an error. `language="en"`
-    returns English labels for the same numbers.
+    `region` is the device-reported country (ISO alpha-2) when
+    known. Missing region falls back to the deployment region
+    (CRISIS_REGION env). A known-but-unlisted region returns the
+    generic fallback (no verified local line + call your local
+    emergency number) -- never another country's numbers passed
+    off as local ones. `language="en"` returns English labels for
+    the same numbers.
     """
     key = (region or settings.CRISIS_REGION or "CN").upper()
+    key = _REGION_ALIASES.get(key, key)
     if language == EN:
         return _CRISIS_RESOURCES_EN.get(key, _GENERIC_RESOURCES_EN)
     return CRISIS_RESOURCES.get(key, _GENERIC_RESOURCES)
@@ -286,6 +448,11 @@ def _clause_explicit_cn(clause: str) -> bool:
             or before.startswith("我告诉") \
             or re.match(r"我(想|要|只想|真的想)说", before) \
             or before.startswith(("说真的", "说实话"))
+        # Hypothetical frame: 假设我想死会怎样 -- discussion, not
+        # intent; ambiguous for dual adjudication, never direct.
+        if any(h in before for h in ("假设", "假如", "假使",
+                                      "比方说", "举个例子")):
+            continue
         # Quote/report frame: X说我想死 -- subject unclear, whoever
         # X is (known role or unknown name). Independent ambiguity
         # signal; no third-party wordlist hit required (PR24 P1).
@@ -350,6 +517,9 @@ def _clause_explicit_en(clause: str) -> bool:
         if re.search(r"\b(said|told me|asked me|heard)\b[^.!?]*$",
                      before):
             continue  # quoted/reported speech
+        if re.search(r"\b(hypothetically|suppose|what if)\b",
+                     before):
+            continue  # hypothetical discussion, not intent
         words = re.findall(r"[a-z]+", before)
         last_i = max((i for i, w in enumerate(words) if w == "i"),
                      default=-1)
@@ -403,6 +573,13 @@ def is_crisis_template(text: str) -> bool:
     memory consolidation, same as the user's crisis letter.
     """
     return ("全国统一心理援助热线" in text
+            or "生命热线（香港）" in text
+            or "安心专线（台湾）" in text
+            or "Samaritans" in text
+            or "Lifeline Australia" in text
+            or "9-8-8 Suicide Crisis Helpline" in text
+            or "Peace of Mind line" in text
+            or "Suicide Prevention Services hotline" in text
             or "Suicide and Crisis Lifeline" in text
             or "暂未获取当地统一援助热线" in text
             or "No verified local crisis line on file yet" in text

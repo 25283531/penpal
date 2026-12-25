@@ -15,6 +15,12 @@ VOLUME ["/app/data"]
 
 ENV DATA_DIR=/app/data
 ENV PORT=7000
+# Commit this image was built from (CI passes --build-arg
+# BUILD_SHA=<github.sha>); /api/v1/health reports it as build_sha.
+# Compose may override via PENPAL_BUILD_SHA=${IMAGE_TAG}. Empty
+# for a plain local build -> health reports "unknown".
+ARG BUILD_SHA=""
+ENV PENPAL_BUILD_SHA=${BUILD_SHA}
 
 EXPOSE 7000
 
