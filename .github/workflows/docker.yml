@@ -6,11 +6,47 @@ on:
     paths:
       - "backend/**"
       - ".github/workflows/docker.yml"
+  # PRs build the image (both arches) to prove the Dockerfile
+  # works, but never push: only main / manual dispatch publish.
+  pull_request:
+    paths:
+      - "backend/**"
+      - ".github/workflows/docker.yml"
   workflow_dispatch:
 
 jobs:
-  build:
+  # The image must not publish (or even build for a PR) on a red
+  # test suite: build depends on this job. Same commands as
+  # backend.yml — keep the two in step.
+  test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        working-directory: backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest
+
+      - name: Check strings (zh/en)
+        run: python3 app/check_strings.py
+
+      - name: Run tests
+        working-directory: backend
+        run: python -m pytest tests/ -q
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
@@ -18,6 +54,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -30,14 +67,16 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Build and push
+      - name: Build (push only outside pull requests)
         uses: docker/build-push-action@v6
         with:
           context: backend
-          push: true
+          push: ${{ github.event_name != 'pull_request' }}
           # The home router is ARM64; build both arches so `docker pull`
           # works there (and on amd64) without a matching-manifest error.
           platforms: linux/amd64,linux/arm64
+          build-args: |
+            BUILD_SHA=${{ github.sha }}
           tags: |
             ghcr.io/${{ github.repository_owner }}/penpal-backend:latest
             ghcr.io/${{ github.repository_owner }}/penpal-backend:${{ github.sha }}

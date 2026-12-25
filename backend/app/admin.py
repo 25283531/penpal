@@ -1,9 +1,14 @@
 """Web admin console backend (/api/v1/admin/*).
 
-Auth: no env-var password. First visit sets a password (scrypt hash
-stored in the settings table); afterwards a login form issues a random
-session token stored in the DB and sent as an HttpOnly cookie. All
-admin endpoints require a valid session.
+Auth: no env-var password. First-time setup sets a password
+(scrypt hash stored in the settings table) but is gated — see
+admin_setup below: a one-time setup token from the
+PENPAL_ADMIN_SETUP_TOKEN env var, or a genuinely local request
+when that env var is unset. Afterwards a login form issues a
+random session token stored in the DB and sent as an HttpOnly
+cookie. All admin endpoints require a valid session. An
+already-initialized deployment (production) is unaffected by
+the setup gate: setup can never run again, login is unchanged.
 
 PRIVACY RED LINE: the admin console only ever sees AGGREGATE numbers —
 totals, letters per character, per-type violation counts — EXCEPT for
@@ -113,8 +118,11 @@ class PasswordIn(BaseModel):
 
 class SetupPasswordIn(BaseModel):
     """First-time admin setup: at least 8 chars (H2 — the old 6-char
-    minimum was too weak for a fresh password)."""
+    minimum was too weak for a fresh password). `setup_token` is
+    the one-time PENPAL_ADMIN_SETUP_TOKEN value when the operator
+    configured one; it is never logged or echoed back."""
     password: str = Field(..., min_length=8, max_length=128)
+    setup_token: str | None = Field(None, max_length=256)
 
 
 # H2 brute-force lockout (admin login): 3 failures lock the IP for
@@ -131,14 +139,96 @@ def _admin_client_ip(request: Request) -> str:
 
 @router.get("/status")
 def admin_status(request: Request):
-    return {"password_set": _password_set(), "authenticated": _is_admin(request)}
+    # Anonymous callers learn only that they are not logged in.
+    # password_set used to be returned to anyone, which told a
+    # scanner exactly whether first-time setup was still open;
+    # the console now defaults to the login form and offers setup
+    # as an explicit mode (admin.html), so it needs no such hint.
+    if not _is_admin(request):
+        return {"authenticated": False}
+    return {"authenticated": True, "password_set": _password_set()}
+
+
+# First-time setup gate (prelaunch B). Before this, whoever reached
+# a fresh deployment first could claim the admin password.
+# Rules, in order:
+# 1. PENPAL_ADMIN_SETUP_TOKEN set in env -> the request must
+#    present that exact token (constant-time compare). It is
+#    one-time in effect: once a password exists, setup can never
+#    run again, so the token is useless afterwards — remove it
+#    from env after initialization anyway. A configured token
+#    shorter than 16 chars is refused outright (fail closed:
+#    a guessable setup token is worse than none).
+# 2. Env unset -> only a genuinely local request may set up.
+#    "Local" means a loopback client AND no proxy forwarding
+#    headers: behind Cloudflare Tunnel / Caddy every remote
+#    visitor arrives from 127.0.0.1, but the proxy adds
+#    CF-Connecting-IP / X-Forwarded-For, which a direct local
+#    request does not carry. Remote setup without a token is
+#    refused — the secure default.
+# Production is already initialized, so neither rule changes
+# anything there: setup stays impossible, login is untouched.
+SETUP_TOKEN_ENV = "PENPAL_ADMIN_SETUP_TOKEN"
+SETUP_TOKEN_MIN_LENGTH = 16
+_FORWARDING_HEADERS = ("cf-connecting-ip", "x-forwarded-for",
+                       "x-real-ip", "forwarded")
+
+
+def _is_local_request(request: Request) -> bool:
+    host = request.client.host if request.client else ""
+    if host not in ("127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"):
+        return False
+    return not any(request.headers.get(h) for h in _FORWARDING_HEADERS)
+
+
+def _setup_authorized(body: SetupPasswordIn, request: Request) -> bool:
+    configured = os.environ.get(SETUP_TOKEN_ENV, "")
+    if configured:
+        if len(configured) < SETUP_TOKEN_MIN_LENGTH:
+            logger.warning(
+                "%s is set but shorter than %d chars; refusing admin setup",
+                SETUP_TOKEN_ENV, SETUP_TOKEN_MIN_LENGTH)
+            return False
+        presented = body.setup_token or request.headers.get(
+            "x-admin-setup-token", "")
+        return bool(presented) and hmac.compare_digest(
+            presented, configured)
+    return _is_local_request(request)
 
 
 @router.post("/setup")
-def admin_setup(body: SetupPasswordIn, response: Response):
-    if _password_set():
+def admin_setup(body: SetupPasswordIn, response: Response,
+                request: Request):
+    # Setup-token guessing gets the same lockout as admin login
+    # (3 failures -> IP locked 10 minutes), checked before the
+    # token is compared.
+    ip = _admin_client_ip(request)
+    retry_after = database.login_lock_retry_after(
+        "admin_setup", ip, "", ADMIN_LOCK_MAX_FAILURES,
+        ADMIN_LOCK_SECONDS)
+    if retry_after:
+        logger.warning(
+            "admin setup locked out: ip=%s retry_after=%ss",
+            ip, retry_after)
+        raise ApiError(
+            429, "rate_limited", "设置尝试次数过多，请稍后再试",
+            headers={"Retry-After": str(retry_after)},
+        )
+    # Authorization BEFORE the already-set check: an unauthorized
+    # caller gets the same refusal whether or not a password
+    # exists, so setup cannot be used as an initialization oracle.
+    if not _setup_authorized(body, request):
+        database.record_login_failure("admin_setup", ip)
+        raise ApiError(
+            403, "admin_setup_forbidden",
+            "首次设置需要 setup token（服务器环境变量 "
+            "PENPAL_ADMIN_SETUP_TOKEN）或在本机访问")
+    database.clear_login_failures("admin_setup", ip)
+    # Check + write are one BEGIN IMMEDIATE transaction: two
+    # concurrent authorized setups cannot both win.
+    if not database.try_initialize_admin_password(
+            hash_password(body.password)):
         raise ApiError(400, "admin_password_already_set", "admin password already set")
-    database.set_setting("admin.password_hash", hash_password(body.password))
     _new_session(response)
     return {"ok": True}
 

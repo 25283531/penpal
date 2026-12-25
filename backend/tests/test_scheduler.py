@@ -131,8 +131,21 @@ def test_process_all_due_llm_failure_retried_next_pass():
     assert mine["failed"] == 1
     assert result["error_counts"].get("reply_generation_failed", 0) >= 1
     assert _thread(tok)[0]["status"] == "in_transit"  # not dropped
-    with patch("app.replies.generate_reply_text", return_value=FAKE_REPLY):
+    # Prelaunch B: a generic LLMError sets an exponential
+    # next_retry_at backoff, so an immediate pass is gated
+    # (queued, no generation call) instead of retrying at full
+    # cadence; after the backoff window it retries and replies.
+    with patch("app.replies.generate_reply_text",
+               side_effect=AssertionError("backoff must gate")):
         result = process_all_due_replies()
+    mine = {d["device_id"]: d for d in result["details"]}[device_id]
+    assert mine["replied"] == 0 and mine["queued"] == 1
+    assert result["error_counts"].get("llm_error_backoff", 0) >= 1
+    from datetime import datetime, timezone
+    after_backoff = (datetime.now(timezone.utc)
+                     + timedelta(hours=1)).isoformat()
+    with patch("app.replies.generate_reply_text", return_value=FAKE_REPLY):
+        result = process_all_due_replies(day=after_backoff)
     mine = {d["device_id"]: d for d in result["details"]}[device_id]
     assert mine["replied"] == 1
     assert len(_thread(tok)) == 2

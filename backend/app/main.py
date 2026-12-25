@@ -46,7 +46,10 @@ queued (never a fake reply).
 import hashlib
 import hmac
 import logging
+import math
+import os
 import re
+import threading
 import time
 import secrets
 from contextlib import asynccontextmanager
@@ -669,6 +672,13 @@ def health():
     return {
         "status": "ok",
         "version": app.version,
+        # Deploy verification: the image tag / commit actually
+        # running, injected via env (compose PENPAL_BUILD_SHA=
+        # ${IMAGE_TAG}, or baked into the image by CI). "unknown"
+        # when neither is set — never guessed.
+        "build_sha": (os.environ.get("PENPAL_BUILD_SHA", "").strip()
+                      or os.environ.get("IMAGE_TAG", "").strip()
+                      or "unknown"),
         "port": 7000,
         "billing": {
             "google_configured": billing.google_configured(),
@@ -1650,6 +1660,57 @@ def read_letter(letter_id: int, device_id: str = Depends(get_current_device)):
     return {**_public_letter(letter, plan), "points_awarded": awarded}
 
 
+# Manual process-due cooldown (prelaunch B): the App never calls
+# this endpoint — the scheduler does the real work — so a manual
+# trigger is a generation-cost lever an account could hammer
+# (each call can burn generation + review calls, and a failing
+# letter would be retried at caller speed). One manual pass per
+# account per cooldown window; the scheduler path
+# (process_all_due_replies) is deliberately NOT limited by this.
+# In-memory is enough: single container, and a restart resetting
+# the window grants at most one extra manual pass per account.
+# Env override exists for tests/ops (0 disables); production
+# default is 60s.
+PROCESS_DUE_COOLDOWN_DEFAULT_SECONDS = 60
+_process_due_last: dict[str, float] = {}
+_process_due_lock = threading.Lock()
+
+
+def _process_due_cooldown_seconds() -> float:
+    try:
+        value = float(os.environ.get(
+            "PENPAL_PROCESS_DUE_COOLDOWN_SECONDS",
+            str(PROCESS_DUE_COOLDOWN_DEFAULT_SECONDS)))
+    except ValueError:
+        return float(PROCESS_DUE_COOLDOWN_DEFAULT_SECONDS)
+    return max(0.0, value)
+
+
+def _claim_process_due_slot(device_id: str) -> int:
+    """Claim this account's manual process-due slot.
+
+    Returns 0 when the call may proceed, else the Retry-After
+    seconds. The slot is claimed BEFORE processing so concurrent
+    calls cannot both generate; a failed pass still consumes the
+    slot (the scheduler retries on its own cadence)."""
+    cooldown = _process_due_cooldown_seconds()
+    if cooldown <= 0:
+        return 0
+    now = time.monotonic()
+    with _process_due_lock:
+        # Prune expired entries so the dict cannot grow unbounded
+        # with one entry per account that ever called.
+        expired = [d for d, ts in _process_due_last.items()
+                   if now - ts >= cooldown]
+        for d in expired:
+            del _process_due_last[d]
+        last = _process_due_last.get(device_id)
+        if last is not None and now - last < cooldown:
+            return max(1, math.ceil(cooldown - (now - last)))
+        _process_due_last[device_id] = now
+        return 0
+
+
 @app.post("/api/v1/letters/process-due")
 def process_due(body: ProcessDueIn | None = None, device_id: str = Depends(get_current_device)):
     # User-device endpoint (not admin): anonymous read-only devices
@@ -1663,6 +1724,12 @@ def process_due(body: ProcessDueIn | None = None, device_id: str = Depends(get_c
             date.fromisoformat(body.date)
         except ValueError as e:
             raise ApiError(400, "invalid_date", "date must be YYYY-MM-DD") from e
+    retry_after = _claim_process_due_slot(device_id)
+    if retry_after:
+        raise ApiError(
+            429, "rate_limited", "触发过于频繁，请稍后再试",
+            headers={"Retry-After": str(retry_after)},
+        )
     return process_due_replies(device_id, datetime.now(timezone.utc).isoformat())
 
 

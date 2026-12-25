@@ -2,7 +2,13 @@
 # own data dir, loopback-only port; existing sites untouched.
 services:
   slowfriend-api:
-    image: ghcr.io/25283531/penpal-backend:latest
+    # Pin the deployed build: set IMAGE_TAG=<commit sha> in .env
+    # (CI pushes penpal-backend:<sha> alongside :latest). The
+    # :latest default only keeps an unpinned checkout runnable;
+    # production must pin, so a restart/restore cannot silently
+    # drift to a newer image. Health build_sha (below) proves
+    # which tag is actually running — see MIGRATION.md.
+    image: ghcr.io/25283531/penpal-backend:${IMAGE_TAG:-latest}
     container_name: slowfriend-api
     restart: unless-stopped
     ports:
@@ -12,6 +18,13 @@ services:
     environment:
       DATA_DIR: /app/data
       PORT: "7000"
+      PENPAL_BUILD_SHA: "${IMAGE_TAG:-latest}"
+      # First-time admin setup only: set a >=16-char random
+      # PENPAL_ADMIN_SETUP_TOKEN in .env for a fresh deployment,
+      # then remove it once the admin password exists. Already-
+      # initialized deployments (production) are unaffected —
+      # setup can never run again and login does not use it.
+      PENPAL_ADMIN_SETUP_TOKEN: "${PENPAL_ADMIN_SETUP_TOKEN:-}"
       # Production-safe defaults: overseas crisis resources and real
       # store billing. Test deployments opt in explicitly via .env
       # (CRISIS_REGION=CN / BILLING_ENVIRONMENT=sandbox).

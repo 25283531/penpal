@@ -2014,6 +2014,36 @@ def set_settings(values: dict[str, str]) -> None:
         )
 
 
+def try_initialize_admin_password(password_hash: str) -> bool:
+    """Atomically set the admin password hash iff none is set yet.
+
+    First-time setup only: the check and the write happen inside
+    one BEGIN IMMEDIATE transaction, so two concurrent setup
+    requests cannot both win (the loser sees the winner's hash
+    and returns False) and an already-initialized deployment —
+    production included — can never be re-initialized through
+    this path. An absent row or an empty value counts as unset.
+    Returns True when this call performed the initialization."""
+    conn = connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key = 'admin.password_hash'"
+        ).fetchone()
+        if row is not None and row["value"]:
+            conn.rollback()
+            return False
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('admin.password_hash', ?)"
+            " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (password_hash,),
+        )
+        conn.commit()
+        return True
+    finally:
+        conn.close()
+
+
 def get_or_create_jwt_secret() -> str:
     import os
 
@@ -6452,10 +6482,32 @@ REVIEW_MAX_ATTEMPTS = 12
 REVIEW_REJECTED_BASE_MINUTES = 5
 REVIEW_REJECTED_MAX_MINUTES = 360
 
+# Generic LLMError backoff (prelaunch B): a provider failure /
+# content-filter failure used to retry at full scheduler cadence
+# forever with no next_retry_at and no alert — a down provider
+# (or a letter that deterministically fails the filter) burned a
+# generation call every pass indefinitely. Same shape as
+# ReviewRejected: delay doubles from 5 minutes (one scheduler
+# pass), capped at 6 hours, one-time aggregate alert at
+# LLM_MAX_ATTEMPTS. The letter is never dropped; provider
+# recovery self-heals after the backoff window. State shares the
+# review_attempts row (one retry ledger per letter, one
+# next_retry_at gate in replies.py); last_error_code tells the
+# failure kinds apart, and the one-time alert is per letter
+# across kinds — a letter already alerted for review exhaustion
+# does not alert again for LLM exhaustion.
+LLM_MAX_ATTEMPTS = 12
+LLM_FAILURE_BASE_MINUTES = 5
+LLM_FAILURE_MAX_MINUTES = 360
+LLM_EXHAUSTED_ALERT = "回复生成重试耗尽告警"
+
 
 def _record_review_failure(letter_id: int, error_code: str,
                            max_attempts: int,
-                           backoff: bool) -> dict:
+                           backoff: bool,
+                           base_minutes: int = REVIEW_REJECTED_BASE_MINUTES,
+                           max_minutes: int = REVIEW_REJECTED_MAX_MINUTES,
+                           alert_type: str = "语义审核重试耗尽告警") -> dict:
     now_dt = datetime.now(timezone.utc)
     now = now_dt.isoformat()
     with connect() as conn:
@@ -6477,8 +6529,8 @@ def _record_review_failure(letter_id: int, error_code: str,
         next_retry_at = None
         if backoff:
             delay = min(
-                REVIEW_REJECTED_BASE_MINUTES * (2 ** (attempts - 1)),
-                REVIEW_REJECTED_MAX_MINUTES)
+                base_minutes * (2 ** (attempts - 1)),
+                max_minutes)
             next_retry_at = (now_dt + timedelta(minutes=delay)).isoformat()
         conn.execute(
             "UPDATE review_attempts SET next_retry_at = ?"
@@ -6489,7 +6541,7 @@ def _record_review_failure(letter_id: int, error_code: str,
             conn.execute(
                 "UPDATE review_attempts SET alerted = 1 WHERE letter_id = ?",
                 (letter_id,))
-            _record_violation(conn, "语义审核重试耗尽告警")
+            _record_violation(conn, alert_type)
             alerted_now = True
     return {"attempts": attempts,
             "exhausted": attempts >= max_attempts,
@@ -6517,6 +6569,22 @@ def record_review_rejected(letter_id: int,
     return _record_review_failure(
         letter_id, "semantic_review_rejected", max_attempts,
         backoff=True)
+
+
+def record_llm_failure(letter_id: int,
+                       error_code: str = "reply_generation_failed",
+                       max_attempts: int = LLM_MAX_ATTEMPTS) -> dict:
+    """One generic LLMError (provider failure / content-filter
+    failure) for a queued letter: counts toward the exhaustion
+    alert and sets an exponential next_retry_at backoff (5 min
+    doubling, 6 h cap) so a down provider is not retried at full
+    scheduler cadence forever. Returns attempts/exhausted/
+    alerted_now/next_retry_at, same shape as the review paths."""
+    return _record_review_failure(
+        letter_id, error_code, max_attempts, backoff=True,
+        base_minutes=LLM_FAILURE_BASE_MINUTES,
+        max_minutes=LLM_FAILURE_MAX_MINUTES,
+        alert_type=LLM_EXHAUSTED_ALERT)
 
 
 def review_attempt_state(letter_id: int) -> dict | None:
