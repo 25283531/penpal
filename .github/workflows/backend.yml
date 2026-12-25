@@ -6,17 +6,22 @@ on:
     paths:
       - "backend/**"
       - "app/**"
+      - "deploy/**"
       - ".github/workflows/backend.yml"
+      - ".github/workflows/docker.yml"
   pull_request:
     paths:
       - "backend/**"
       - "app/**"
+      - "deploy/**"
       - ".github/workflows/backend.yml"
+      - ".github/workflows/docker.yml"
   workflow_dispatch:
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 

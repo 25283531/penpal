@@ -568,16 +568,24 @@ def test_encryption_at_rest():
 ADMIN_PASSWORD = "test-admin-123"
 
 
-def test_admin_auth_and_never_returns_user_text():
+def test_admin_auth_and_never_returns_user_text(monkeypatch):
+    # First-time setup is gated by the one-time setup token
+    # (prelaunch B); anonymous status must not reveal whether a
+    # password is set.
+    monkeypatch.setenv("PENPAL_ADMIN_SETUP_TOKEN", "test-setup-token-0123456789")
     c = TestClient(app)
     r = c.get("/api/v1/admin/status")
     assert r.status_code == 200
-    assert r.json()["password_set"] is False
+    assert r.json() == {"authenticated": False}
     r = c.get("/api/v1/admin/dashboard")
     assert r.status_code == 401
-    r = c.post("/api/v1/admin/setup", json={"password": ADMIN_PASSWORD})
+    r = c.post("/api/v1/admin/setup", json={
+        "password": ADMIN_PASSWORD,
+        "setup_token": "test-setup-token-0123456789"})
     assert r.status_code == 200, r.text
-    r = c.post("/api/v1/admin/setup", json={"password": "another-one"})
+    r = c.post("/api/v1/admin/setup", json={
+        "password": "another-one",
+        "setup_token": "test-setup-token-0123456789"})
     assert r.status_code == 400
     r = c.get("/api/v1/admin/dashboard")
     assert r.status_code == 200

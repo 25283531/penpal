@@ -96,6 +96,7 @@ ERROR_CODES: dict[str, str] = {
     # admin console
     "admin_login_required": "admin login required",
     "admin_password_already_set": "admin password already set",
+    "admin_setup_forbidden": "first-time admin setup needs the setup token or a local request",
     "admin_wrong_password": "admin password is wrong",
     "admin_password_too_short": "new admin password must be at least 12 chars",
     "unknown_setting": "unknown admin setting key",
