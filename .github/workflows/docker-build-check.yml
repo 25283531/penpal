@@ -1,0 +1,33 @@
+name: Docker build check
+
+# PR-time build-only verification of the backend image (which now also
+# builds the official website). No GHCR login, no push: the first real
+# Docker build must not wait until after merge to main.
+on:
+  pull_request:
+    paths:
+      - "backend/**"
+      - "website/**"
+      - ".dockerignore"
+      - ".github/workflows/docker.yml"
+      - ".github/workflows/docker-build-check.yml"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build backend image (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: backend/Dockerfile
+          push: false
+          platforms: linux/amd64
