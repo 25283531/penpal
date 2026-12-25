@@ -9,3 +9,7 @@ backend/data/.encryption.key
 data/*.db
 data/*.db-*
 data/.encryption.key
+
+# Built website (Docker image build output, never committed)
+website/dist/
+backend/app/static/website/

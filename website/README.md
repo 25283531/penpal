@@ -7,8 +7,11 @@ toggle without reload. Zero runtime dependencies — the brief allows
 Node build script so it can be built and checked anywhere Node runs,
 with no install step.
 
-Status: **first local batch for review** (小江 reviews, owner approves
-merge). Not deployed. No DNS/Tunnel changes are part of this work.
+Status: merged to main (PR #27). Serving is fused into the backend
+Docker image: `backend/Dockerfile` stage 1 builds this site (build +
+check as a hard gate) into `app/static/website`, FastAPI serves it at
+`/` on the root/www host. Tunnel/DNS steps for go-live:
+`docs/website-tunnel-deploy.md`. Not yet deployed to production.
 
 ## Build, check, preview
 
@@ -59,22 +62,14 @@ CI (`.github/workflows/website.yml`) runs build + check on PRs touching
 2. **Copy approval.** EN/ZH copy in `COPY-DRAFT.md` is a draft,
    including Chinese motto translations and the 1998 origin story
    (facts only, nothing invented). Owner confirms, 小江 reviews.
-3. **Routing (stage 2, server/Tunnel owners).** The built `dist/` is
-   served by the existing Singapore server; Cloudflare Tunnel adds
-   `slowfriend.app` + `www` routes to it. Requirements for that stage:
-   - `/` serves `dist/index.html`; static assets under the same origin.
-   - `/privacy` and `/delete-account` must also resolve on the root
-     domain (currently live under `api.slowfriend.app`) so Play can use
-     root-domain URLs. This site only links to those paths.
-   - API paths stay separate from website paths; no API behaviour change.
-   - After the domain-zone transfer, re-verify Tunnel routes.
-   - **Pre-launch verification (required):** before the root-domain URLs
-     are submitted to Play or published anywhere, verify from outside
-     that `https://slowfriend.app/privacy` and
-     `https://slowfriend.app/delete-account` (and the `www` equivalents)
-     return HTTP 200 with the correct page content, e.g.
-     `curl -I https://slowfriend.app/privacy`. Until that check passes,
-     keep using the live `api.slowfriend.app` URLs for Play.
+3. **Routing.** Done in code: the backend image builds `dist/` and
+   FastAPI serves `/` + assets on root/www, `/privacy` and
+   `/delete-account` resolve on every host, `api.*` `/` still redirects
+   to `/admin`. Remaining go-live step is Tunnel Public Hostnames for
+   root + www in the domain account — see
+   `docs/website-tunnel-deploy.md`, including the required external
+   verification of root-domain `/privacy` + `/delete-account` before
+   Play uses those URLs.
 4. **CTA link.** Replace "Coming soon" only when the closed-testing
    link is real.
 5. **Prices.** Add numbers only from the Play store listing.

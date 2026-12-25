@@ -1,14 +1,30 @@
+# Build context is the REPO ROOT (see .github/workflows/docker.yml):
+# the official website lives in website/ and its build needs the
+# character avatars from backend/app/static/photos/. Local build:
+#   docker build -f backend/Dockerfile -t penpal-backend .
+
+# Stage 1: build the static website (zero dependencies, Node >= 18).
+# check.mjs is a hard gate: a red-line violation fails the image build.
+FROM node:20-slim AS website
+WORKDIR /build
+COPY website ./website
+COPY backend/app/static/photos ./backend/app/static/photos
+RUN cd website && node scripts/build.mjs && node scripts/check.mjs
+
+# Stage 2: backend runtime; the built site ships inside the image at
+# app/static/website and is served by FastAPI at / (see app/main.py).
 FROM python:3.12-slim
 
 WORKDIR /app
 
-COPY requirements.txt .
+COPY backend/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app ./app
+COPY backend/app ./app
 # ^ includes app/static/photos/<PID>/*.jpg (30 final photos) — the
 # image carries them; they must NOT live in the /app/data volume below.
-COPY data ./data
+COPY backend/data ./data
+COPY --from=website /build/website/dist ./app/static/website
 
 # Data (SQLite + encryption key) lives in /app/data — mount a volume over it.
 VOLUME ["/app/data"]

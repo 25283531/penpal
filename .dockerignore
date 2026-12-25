@@ -1,0 +1,22 @@
+# Docker build context is the repo root (backend/Dockerfile builds the
+# website from website/ + backend avatars). Keep the context small and
+# never ship local data/secrets into the build.
+.git
+.github
+app
+docs
+reviews
+deploy
+apk-*/
+*.apk
+**/__pycache__
+**/.pytest_cache
+backend/tests
+backend/eval
+backend/scripts
+backend/data/*.db
+backend/data/*.db-*
+backend/data/.encryption.key
+backend/data/.tombstone-hmac.key
+website/dist
+.env

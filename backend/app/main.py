@@ -209,9 +209,90 @@ async def tombstone_fail_closed_gate(request: Request, call_next):
     return await call_next(request)
 
 
+# ---------- official website (built into the image) ----------
+#
+# The static site in website/ is built by the Docker image build
+# (backend/Dockerfile stage 1) into app/static/website and served
+# here, so one container + one Tunnel serves slowfriend.app (site),
+# www (site) and api.slowfriend.app (API) — no separate Pages deploy.
+# /privacy and /delete-account below stay as-is and resolve on every
+# host. In a dev checkout without a built site, / keeps its old
+# behaviour (redirect to /admin); the api.* host always redirects,
+# so existing bookmarks/tooling on api.slowfriend.app/ are unchanged.
+WEBSITE_DIR = Path(__file__).resolve().parent / "static" / "website"
+_WEBSITE_FILES = {
+    "styles.css": "text/css",
+    "app.js": "text/javascript",
+    "favicon.svg": "image/svg+xml",
+}
+_WEBSITE_PHOTO_RE = re.compile(r"^[A-Z]{2}\d{2}\.jpg$")
+
+
+def _website_file(*parts: str) -> Path | None:
+    path = WEBSITE_DIR.joinpath(*parts)
+    return path if path.is_file() else None
+
+
 @app.get("/", include_in_schema=False)
-def root():
-    return RedirectResponse("/admin", status_code=302)
+def root(request: Request):
+    host = (request.headers.get("host") or "").split(":")[0].lower()
+    index = _website_file("index.html")
+    if index is None or host.startswith("api."):
+        return RedirectResponse("/admin", status_code=302)
+    return FileResponse(
+        index, media_type="text/html",
+        headers={"Cache-Control": "public, max-age=300"})
+
+
+def _website_asset(filename: str):
+    # Explicit routes below (no /{filename} catch-all) so /admin,
+    # /privacy and /delete-account keep matching their own handlers.
+    path = _website_file(filename)
+    if path is None:
+        raise ApiError(404, "not_found", "not found")
+    return FileResponse(
+        path, media_type=_WEBSITE_FILES[filename],
+        headers={"Cache-Control": "public, max-age=86400"})
+
+
+@app.get("/styles.css", include_in_schema=False)
+def website_styles():
+    return _website_asset("styles.css")
+
+
+@app.get("/app.js", include_in_schema=False)
+def website_script():
+    return _website_asset("app.js")
+
+
+@app.get("/favicon.svg", include_in_schema=False)
+def website_favicon():
+    return _website_asset("favicon.svg")
+
+
+@app.get("/assets/photos/{filename}", include_in_schema=False)
+def website_photo(filename: str):
+    # Public AI-labelled avatars copied into the site at build time
+    # (same files as /static/photos/<id>/avatar.jpg, which stays the
+    # app-facing URL). Strict filename shape = traversal guard.
+    if not _WEBSITE_PHOTO_RE.match(filename):
+        raise ApiError(404, "not_found", "not found")
+    path = _website_file("assets", "photos", filename)
+    if path is None:
+        raise ApiError(404, "not_found", "not found")
+    return FileResponse(
+        path, media_type="image/jpeg",
+        headers={"Cache-Control": "public, max-age=86400"})
+
+
+@app.get("/data/characters.json", include_in_schema=False)
+def website_characters():
+    path = _website_file("data", "characters.json")
+    if path is None:
+        raise ApiError(404, "not_found", "not found")
+    return FileResponse(
+        path, media_type="application/json",
+        headers={"Cache-Control": "public, max-age=86400"})
 
 
 @app.get("/admin", include_in_schema=False)

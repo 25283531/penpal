@@ -5,12 +5,16 @@ on:
     branches: [main]
     paths:
       - "backend/**"
+      - "website/**"
+      - ".dockerignore"
       - ".github/workflows/docker.yml"
   # PRs build the image (both arches) to prove the Dockerfile
   # works, but never push: only main / manual dispatch publish.
   pull_request:
     paths:
       - "backend/**"
+      - "website/**"
+      - ".dockerignore"
       - ".github/workflows/docker.yml"
   workflow_dispatch:
 
@@ -70,7 +74,10 @@ jobs:
       - name: Build (push only outside pull requests)
         uses: docker/build-push-action@v6
         with:
-          context: backend
+          # Context is the repo root: the image also builds the
+          # official website from website/ (see backend/Dockerfile).
+          context: .
+          file: backend/Dockerfile
           push: ${{ github.event_name != 'pull_request' }}
           # The home router is ARM64; build both arches so `docker pull`
           # works there (and on amd64) without a matching-manifest error.
