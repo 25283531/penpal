@@ -75,14 +75,20 @@ if [ "$WITH_TOKEN" = 1 ] && [ -f "$SRC/.tunnel-token" ]; then
   cp -p "$SRC/.tunnel-token" "$WORK/pkg/.tunnel-token"; echo "packed .tunnel-token (sensitive!)"
 fi
 
-# Pinned image tag (compose: penpal-backend:${IMAGE_TAG:-latest}).
-# IMAGE_TAG lives in .env on the server and should be a commit
-# sha in production; record it in the manifest so a restore can
-# prove which build the data was backed up under. The tag itself
-# is not a secret. Never source .env (it is data, not code).
+# Pinned image tag (compose requires IMAGE_TAG, no default).
+# IMAGE_TAG lives in .env on the server and must be a commit
+# sha; record it in the manifest so a restore can prove which
+# build the data was backed up under. The tag itself is not a
+# secret. Never source .env (it is data, not code).
 IMAGE_TAG_VALUE="${IMAGE_TAG:-}"
 if [ -z "$IMAGE_TAG_VALUE" ] && [ -f "$SRC/.env" ]; then
   IMAGE_TAG_VALUE="$(sed -n 's/^IMAGE_TAG=//p' "$SRC/.env" | tail -n1 | tr -d '"'"'"' \r')"
+fi
+if ! printf '%s' "$IMAGE_TAG_VALUE" | grep -Eq '^[0-9a-f]{7,40}$'; then
+  echo "WARNING: IMAGE_TAG is not pinned to a commit sha" >&2
+  echo "('${IMAGE_TAG_VALUE:-<empty>}'); restore.sh will REFUSE" >&2
+  echo "this pack until the operator supplies IMAGE_TAG=<sha>." >&2
+  echo "Pin IMAGE_TAG in $SRC/.env." >&2
 fi
 IMAGE_REF="ghcr.io/25283531/penpal-backend:${IMAGE_TAG_VALUE:-latest}"
 if [ "$WITH_IMAGE" = 1 ]; then

@@ -373,9 +373,93 @@ def test_restore_drops_local_tombstone_ledger_for_remote_replay():
 
 def test_compose_pins_image_tag_and_injects_build_sha():
     src = _read("deploy/slowfriend-sg/docker-compose.yml")
-    assert "penpal-backend:${IMAGE_TAG:-latest}" in src
-    assert 'PENPAL_BUILD_SHA: "${IMAGE_TAG:-latest}"' in src
+    # No :latest fallback anywhere: unpinned compose up must
+    # fail fast (ChatGPT P1 on PR #32).
+    assert "IMAGE_TAG:-latest" not in src
+    assert "penpal-backend:${IMAGE_TAG:?" in src
+    assert 'PENPAL_BUILD_SHA: "${IMAGE_TAG:?' in src
     assert "PENPAL_ADMIN_SETUP_TOKEN" in src
+    # Crisis fallback region likewise explicit, no silent US.
+    assert "CRISIS_REGION:-" not in src
+    assert 'CRISIS_REGION: "${CRISIS_REGION:?' in src
+
+
+def _make_restore_pack(tmp_path, env_text):
+    import hashlib
+    import tarfile
+    import tempfile
+    tmp_path = Path(tempfile.mkdtemp(dir=tmp_path))
+    pkg = tmp_path / "pkg"
+    (pkg / "data").mkdir(parents=True)
+    (pkg / "data" / "penpal.db").write_bytes(b"fake-db")
+    (pkg / ".env").write_text(env_text)
+    (pkg / "MANIFEST.txt").write_text("image=test\n")
+    lines = []
+    for p in sorted(pkg.rglob("*")):
+        if p.is_file():
+            digest = hashlib.sha256(p.read_bytes()).hexdigest()
+            lines.append(f"{digest}  ./{p.relative_to(pkg)}")
+    (pkg / "SHA256SUMS").write_text("\n".join(lines) + "\n")
+    pack = tmp_path / "pack.tar.gz"
+    with tarfile.open(pack, "w:gz") as tf:
+        tf.add(pkg, arcname=".")
+    # Stub docker: compose version / image inspect / compose up.
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    stub = bindir / "docker"
+    stub.write_text("#!/bin/sh\nexit 0\n")
+    stub.chmod(0o755)
+    return pack, bindir
+
+
+def _run_restore(tmp_path, env_text, extra_env=None):
+    import os
+    import subprocess
+    import tempfile
+    pack, bindir = _make_restore_pack(tmp_path, env_text)
+    dest = Path(tempfile.mkdtemp(dir=tmp_path)) / "dest"
+    dest.mkdir()
+    (dest / "keep.txt").write_text("old")
+    env = dict(os.environ)
+    env["PATH"] = f"{bindir}:{env['PATH']}"
+    env.pop("IMAGE_TAG", None)
+    env.pop("CRISIS_REGION", None)
+    env.update(extra_env or {})
+    script = REPO_ROOT / "deploy" / "slowfriend-sg" / "restore.sh"
+    proc = subprocess.run(
+        ["bash", str(script), str(pack), str(dest)],
+        capture_output=True, text=True, env=env)
+    return proc, dest
+
+
+def test_restore_refuses_unpinned_image_tag(tmp_path):
+    for env_text in ("CRISIS_REGION=CN\n",
+                     "IMAGE_TAG=latest\nCRISIS_REGION=CN\n",
+                     "IMAGE_TAG=\nCRISIS_REGION=CN\n"):
+        proc, dest = _run_restore(tmp_path, env_text)
+        assert proc.returncode == 1, proc.stdout + proc.stderr
+        assert "Refusing to restore with :latest" in proc.stderr
+        # DEST untouched: refused before moving it aside.
+        assert (dest / "keep.txt").read_text() == "old"
+
+
+def test_restore_refuses_missing_crisis_region(tmp_path):
+    sha = "a" * 40
+    proc, dest = _run_restore(tmp_path, f"IMAGE_TAG={sha}\n")
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "CRISIS_REGION must be set explicitly" in proc.stderr
+    assert (dest / "keep.txt").read_text() == "old"
+
+
+def test_restore_pinned_sha_proceeds_and_persists_env(tmp_path):
+    sha = "b" * 40
+    proc, dest = _run_restore(
+        tmp_path, "", extra_env={"IMAGE_TAG": sha,
+                                 "CRISIS_REGION": "cn"})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    env_text = (dest / ".env").read_text()
+    assert f"IMAGE_TAG={sha}" in env_text
+    assert "CRISIS_REGION=CN" in env_text
 
 
 def test_ci_docker_depends_on_tests_and_pr_never_pushes():

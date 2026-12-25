@@ -44,6 +44,37 @@ echo "== verify checksums =="
 cat "$WORK/MANIFEST.txt"
 [ -d "$WORK/data" ] || { echo "ERROR: pack has no data/" >&2; exit 1; }
 
+# Fail closed BEFORE touching DEST: the restored image must be
+# pinned to an explicit commit sha and the crisis fallback
+# region must be explicit. Empty / "latest" IMAGE_TAG used to
+# warn and restore :latest anyway — a newer image against an
+# older database can migrate/corrupt it. Operator override:
+# IMAGE_TAG=<sha> CRISIS_REGION=<CC> ./restore.sh <pack>
+# (.env inside the pack is parsed, never sourced.)
+pack_env_value() { # key -> value from the pack's .env
+  [ -f "$WORK/.env" ] || return 0
+  sed -n "s/^$1=//p" "$WORK/.env" | tail -n1 | tr -d '"'"'"' \r'
+}
+IMAGE_TAG_VALUE="${IMAGE_TAG:-$(pack_env_value IMAGE_TAG)}"
+if ! printf '%s' "$IMAGE_TAG_VALUE" | grep -Eq '^[0-9a-f]{7,40}$'; then
+  echo "ERROR: IMAGE_TAG must be an explicit commit sha (7-40" >&2
+  echo "lowercase hex), got '${IMAGE_TAG_VALUE:-<empty>}'." >&2
+  echo "Refusing to restore with :latest. Re-run as:" >&2
+  echo "  IMAGE_TAG=<commit sha> ./restore.sh <pack>" >&2
+  exit 1
+fi
+CRISIS_REGION_VALUE="${CRISIS_REGION:-$(pack_env_value CRISIS_REGION)}"
+if ! printf '%s' "$CRISIS_REGION_VALUE" | grep -Eq '^[A-Za-z]{2}$'; then
+  echo "ERROR: CRISIS_REGION must be set explicitly (2-letter" >&2
+  echo "deployment fallback region), got" >&2
+  echo "'${CRISIS_REGION_VALUE:-<empty>}'." >&2
+  echo "Refusing to guess which country's hotline missing-" >&2
+  echo "region users get. Re-run as:" >&2
+  echo "  CRISIS_REGION=<CC> ./restore.sh <pack>" >&2
+  exit 1
+fi
+CRISIS_REGION_VALUE="$(printf '%s' "$CRISIS_REGION_VALUE" | tr '[:lower:]' '[:upper:]')"
+
 if [ -e "$DEST" ]; then
   ASIDE="$DEST.pre-restore-$(date +%Y%m%d-%H%M%S)"
   echo "existing $DEST -> $ASIDE"; mv "$DEST" "$ASIDE"
@@ -56,7 +87,20 @@ for f in .env docker-compose.yml .tunnel-token \
 done
 chmod +x "$DEST"/backup.sh "$DEST"/restore.sh "$DEST"/verify.sh \
          "$DEST"/backup-r2.py 2>/dev/null || true
-[ -f "$DEST/.env" ] && chmod 600 "$DEST/.env"
+[ -f "$DEST/.env" ] || : > "$DEST/.env"
+chmod 600 "$DEST/.env"
+# Persist the validated pin/region so compose (which requires
+# both, no defaults) starts exactly what was checked above,
+# even when they came from the operator override.
+for kv in "IMAGE_TAG=$IMAGE_TAG_VALUE" \
+          "CRISIS_REGION=$CRISIS_REGION_VALUE"; do
+  key="${kv%%=*}"
+  if grep -q "^$key=" "$DEST/.env"; then
+    sed -i "s|^$key=.*|$kv|" "$DEST/.env"
+  else
+    printf '%s\n' "$kv" >> "$DEST/.env"
+  fi
+done
 [ -f "$DEST/.tunnel-token" ] && chmod 600 "$DEST/.tunnel-token"
 
 # Tombstone local ledger: do not restore it as truth when the
@@ -85,16 +129,10 @@ cd "$DEST"
 if [ -f "$WORK/backend-image.tar.gz" ]; then
   echo "== load bundled image =="; docker load < "$WORK/backend-image.tar.gz"
 fi
-# Pinned image: compose resolves penpal-backend:${IMAGE_TAG:-latest}
-# with IMAGE_TAG from .env (a commit sha in production). Pull
-# exactly that tag — never silently substitute latest for a pin.
-IMAGE_TAG_VALUE="$(env_value IMAGE_TAG)"
-IMG="ghcr.io/25283531/penpal-backend:${IMAGE_TAG_VALUE:-latest}"
-if [ -z "$IMAGE_TAG_VALUE" ] || [ "$IMAGE_TAG_VALUE" = "latest" ]; then
-  echo "WARNING: IMAGE_TAG is not pinned to a commit sha in .env;"
-  echo "restoring with :latest. Pin IMAGE_TAG=<sha> for production"
-  echo "so health build_sha proves what is running."
-fi
+# Pinned image: IMAGE_TAG_VALUE was validated as an explicit
+# commit sha before DEST was touched (empty/latest refused).
+# Pull exactly that tag — never substitute latest for a pin.
+IMG="ghcr.io/25283531/penpal-backend:$IMAGE_TAG_VALUE"
 if ! docker image inspect "$IMG" >/dev/null 2>&1; then
   echo "image $IMG not present locally; pulling it"
   docker pull "$IMG"

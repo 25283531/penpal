@@ -2,13 +2,13 @@
 # own data dir, loopback-only port; existing sites untouched.
 services:
   slowfriend-api:
-    # Pin the deployed build: set IMAGE_TAG=<commit sha> in .env
-    # (CI pushes penpal-backend:<sha> alongside :latest). The
-    # :latest default only keeps an unpinned checkout runnable;
-    # production must pin, so a restart/restore cannot silently
-    # drift to a newer image. Health build_sha (below) proves
-    # which tag is actually running — see MIGRATION.md.
-    image: ghcr.io/25283531/penpal-backend:${IMAGE_TAG:-latest}
+    # Pin the deployed build: IMAGE_TAG=<commit sha> in .env is
+    # REQUIRED (CI pushes penpal-backend:<sha> alongside
+    # :latest). No :latest fallback: an unpinned compose up
+    # fails fast instead of silently drifting to a newer image
+    # on restart/restore. Health build_sha (below) proves which
+    # tag is actually running — see MIGRATION.md.
+    image: ghcr.io/25283531/penpal-backend:${IMAGE_TAG:?IMAGE_TAG must be set to a commit sha in .env}
     container_name: slowfriend-api
     restart: unless-stopped
     ports:
@@ -18,17 +18,22 @@ services:
     environment:
       DATA_DIR: /app/data
       PORT: "7000"
-      PENPAL_BUILD_SHA: "${IMAGE_TAG:-latest}"
+      PENPAL_BUILD_SHA: "${IMAGE_TAG:?IMAGE_TAG must be set to a commit sha in .env}"
       # First-time admin setup only: set a >=16-char random
       # PENPAL_ADMIN_SETUP_TOKEN in .env for a fresh deployment,
       # then remove it once the admin password exists. Already-
       # initialized deployments (production) are unaffected —
       # setup can never run again and login does not use it.
       PENPAL_ADMIN_SETUP_TOKEN: "${PENPAL_ADMIN_SETUP_TOKEN:-}"
-      # Production-safe defaults: overseas crisis resources and real
-      # store billing. Test deployments opt in explicitly via .env
-      # (CRISIS_REGION=CN / BILLING_ENVIRONMENT=sandbox).
-      CRISIS_REGION: "${CRISIS_REGION:-US}"
+      # CRISIS_REGION is the deployment fallback region for
+      # users whose device region is missing; it decides which
+      # country's hotline they get, so it must be set explicitly
+      # in .env — no silent default that can mismatch the real
+      # deployment (current test server: CN; overseas
+      # production: set the intended fallback, e.g. US).
+      # BILLING_ENVIRONMENT defaults to real store billing;
+      # test deployments opt in via .env (=sandbox).
+      CRISIS_REGION: "${CRISIS_REGION:?CRISIS_REGION must be set explicitly in .env}"
       BILLING_ENVIRONMENT: "${BILLING_ENVIRONMENT:-production}"
       # Batch 2 deletion tombstones (docs/memory-batch2.md): set
       # the object-store vars in .env for a real independent fault

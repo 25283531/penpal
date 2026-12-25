@@ -12,16 +12,23 @@ Cloudflare Tunnel（`api.slowfriend.app` → `127.0.0.1:7001`），与服务器 
 ## 镜像钉版（IMAGE_TAG / build_sha）
 
 `docker-compose.yml` 的镜像是
-`ghcr.io/25283531/penpal-backend:${IMAGE_TAG:-latest}`，并把
+`ghcr.io/25283531/penpal-backend:${IMAGE_TAG:?...}`，并把
 `PENPAL_BUILD_SHA=${IMAGE_TAG}` 注入容器，`GET /api/v1/health`
-返回 `build_sha`。生产 `.env` 必须钉版：
+返回 `build_sha`。`.env` 必须钉版且显式写危机回退区，
+**没有 latest / 默认地区兜底**，缺了 compose 直接报错不起：
 
 ```bash
 IMAGE_TAG=<已部署的 commit 全 sha>
+CRISIS_REGION=<部署回退区，如 CN 测试服 / 海外生产按目标定>
 ```
 
 部署/恢复后用 `EXPECTED_BUILD_SHA=<sha> ./verify.sh` 核对正在跑的
-正是钉的版本。`latest` 只作未钉版时的兜底，verify 会警告。
+正是钉的版本。`restore.sh` 在动目标目录前先校验：`IMAGE_TAG`
+为空/`latest`/非 sha 或 `CRISIS_REGION` 缺失直接退出拒绝恢复；
+旧包 `.env` 没写时可用
+`IMAGE_TAG=<sha> CRISIS_REGION=<CC> ./restore.sh <包>` 覆盖，
+校验值会写回还原后的 `.env`。`backup.sh` 打包时若未钉版会
+大声警告（包仍可打，但恢复会被拒）。
 
 ## 每日加密备份到 R2（backup-r2.py）
 
@@ -126,7 +133,11 @@ EXPECTED_BUILD_SHA=<sha> ./verify.sh   # 再核 build_sha == 钉版
 
 - `.env` 里是测试/生产开关（CRISIS_REGION / BILLING_ENVIRONMENT /
   IMAGE_TAG / 墓碑对象存储），随包迁移，换机不改变计费与危机区
-  配置；正式上线前确认已切 production 且 IMAGE_TAG 已钉 sha。
+  配置；正式上线前确认已切 production、IMAGE_TAG 已钉 sha、
+  CRISIS_REGION 已按目标部署显式设置（当前测试服为 CN，海外
+  生产上线时改定）。合并本批后首次在生产机 `docker compose up`
+  前，先确认服务器 `.env` 已有 IMAGE_TAG=<当前 sha> 与
+  CRISIS_REGION，否则 compose 会 fail-closed 拒绝启动。
 - 全新部署首次设管理员密码需要一次性 setup token：在 `.env` 设
   `PENPAL_ADMIN_SETUP_TOKEN=<至少 16 位随机串>`，在 /admin 选
   “首次使用”并填 token，设好后从 `.env` 删除该行。已初始化的
