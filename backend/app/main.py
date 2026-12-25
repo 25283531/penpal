@@ -1344,8 +1344,14 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
     # letter's text is never sent to the judges.
     keyword_hit = crisis.detect_crisis(body.text)
     is_crisis = keyword_hit
+    # Hotlines follow the user's device-reported region, not the
+    # deployment region: an overseas user must not get CN numbers.
+    # Unknown/unset region falls back inside crisis_resources.
+    user_region = (database.device_region(device_id)["region_country"]
+                   if is_crisis else None)
     crisis_extra = (
         {"crisis_resources": crisis.crisis_resources(
+            region=user_region,
             language=detect_language(body.text))} if is_crisis else None
     )
     # Sending needs an email-registered account: anonymous browsing is
@@ -1458,6 +1464,7 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
     result = _public_letter(letter, device["plan"])
     if is_crisis:
         result["crisis_resources"] = crisis.crisis_resources(
+            region=user_region,
             language=detect_language(body.text))
     return result
 

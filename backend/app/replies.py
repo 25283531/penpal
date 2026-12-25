@@ -35,7 +35,8 @@ from .semantic_review import ReviewRejected, ReviewUnavailable
 logger = logging.getLogger(__name__)
 
 
-def _crisis_text(char_name: str, language: str | None = None) -> str:
+def _crisis_text(char_name: str, language: str | None = None,
+                 region: str | None = None) -> str:
     """Template text, validated at runtime.
 
     The template is human-reviewed and unit-tested, but if a future
@@ -44,7 +45,8 @@ def _crisis_text(char_name: str, language: str | None = None) -> str:
     safe template (same resources, same AI disclosure) and log the
     internal error instead of failing the reply.
     """
-    text = crisis.crisis_reply_text(char_name, language=language)
+    text = crisis.crisis_reply_text(char_name, region=region,
+                                    language=language)
     ok, problems = validate_reply(text, language=language)
     if ok:
         return text
@@ -52,7 +54,7 @@ def _crisis_text(char_name: str, language: str | None = None) -> str:
     if language == EN:
         lines = "\n".join(
             f"· {r['name']}: {r['number']} ({r['note']})"
-            for r in crisis.crisis_resources(language=EN)
+            for r in crisis.crisis_resources(region=region, language=EN)
         )
         fallback = (
             f"I am {char_name}. I am an AI-generated virtual character, "
@@ -67,7 +69,7 @@ def _crisis_text(char_name: str, language: str | None = None) -> str:
     else:
         lines = "\n".join(
             f"· {r['name']}：{r['number']}（{r['note']}）"
-            for r in crisis.crisis_resources()
+            for r in crisis.crisis_resources(region=region)
         )
         fallback = (
             f"我是{char_name}，我是 AI 生成的虚拟人物，不是心理咨询师。"
@@ -94,7 +96,9 @@ def deliver_crisis_reply(device_id: str, letter: dict, char_name: str) -> dict |
     """
     reply = database.claim_and_create_reply(
         device_id, letter["id"], letter["character_id"],
-        _crisis_text(char_name, language=detect_language(letter["text"])),
+        _crisis_text(
+            char_name, language=detect_language(letter["text"]),
+            region=database.device_region(device_id)["region_country"]),
         violation_type="危机转介",
     )
     # P0-2: explicit isolation marks at the crisis entry point

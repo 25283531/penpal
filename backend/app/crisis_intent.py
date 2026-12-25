@@ -200,7 +200,13 @@ def _judge_once(target: dict, payload: dict,
 _TRIGGERS = ["自杀", "自盡", "自尽", "轻生", "輕生", "自残", "自殘",
              "割腕", "跳楼", "跳樓", "遗书", "遺書", "suicide",
              "suicidal", "self-harm", "self harm", "self-harming",
-             "self harming"]
+             "self harming",
+             # A1 recall-net anchors: long ambiguous letters centre
+             # the snippet window on these instead of failing closed.
+             "撑不住", "撐不住", "解脱", "解脫", "不想继续",
+             "不想繼續", "消失", "没意思", "沒意思", "不想活",
+             "done with life", "disappear", "end it", "overdose",
+             "tired of living", "tired of life"]
 _SNIPPET_BUDGET = 600
 
 
