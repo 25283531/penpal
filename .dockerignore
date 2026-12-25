@@ -14,9 +14,11 @@ apk-*/
 backend/tests
 backend/eval
 backend/scripts
-backend/data/*.db
-backend/data/*.db-*
-backend/data/.encryption.key
-backend/data/.tombstone-hmac.key
+# backend/data is copied wholesale into the image; whitelist only the
+# seed JSON so any future local key/db/backup file is excluded by
+# default instead of relying on enumerating secret filenames.
+backend/data/*
+!backend/data/*.json
+backend/app/static/website
 website/dist
 .env

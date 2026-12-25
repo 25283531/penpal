@@ -58,9 +58,17 @@ def test_root_without_built_site_falls_back_to_admin(tmp_path, monkeypatch):
 
 
 def test_website_assets_and_photo(site):
-    assert client.get("/styles.css").status_code == 200
-    assert client.get("/app.js").status_code == 200
-    assert client.get("/favicon.svg").status_code == 200
+    # Fixed-URL CSS/JS cache short (300s) so deploys don't pair a fresh
+    # homepage with stale assets; favicon/photos keep the 1-day cache.
+    r = client.get("/styles.css")
+    assert r.status_code == 200
+    assert r.headers["cache-control"] == "public, max-age=300"
+    r = client.get("/app.js")
+    assert r.status_code == 200
+    assert r.headers["cache-control"] == "public, max-age=300"
+    r = client.get("/favicon.svg")
+    assert r.status_code == 200
+    assert r.headers["cache-control"] == "public, max-age=86400"
     r = client.get("/assets/photos/US01.jpg")
     assert r.status_code == 200
     assert r.headers["content-type"].startswith("image/jpeg")

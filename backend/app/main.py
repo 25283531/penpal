@@ -244,7 +244,7 @@ def root(request: Request):
         headers={"Cache-Control": "public, max-age=300"})
 
 
-def _website_asset(filename: str):
+def _website_asset(filename: str, max_age: int = 86400):
     # Explicit routes below (no /{filename} catch-all) so /admin,
     # /privacy and /delete-account keep matching their own handlers.
     path = _website_file(filename)
@@ -252,17 +252,20 @@ def _website_asset(filename: str):
         raise ApiError(404, "not_found", "not found")
     return FileResponse(
         path, media_type=_WEBSITE_FILES[filename],
-        headers={"Cache-Control": "public, max-age=86400"})
+        headers={"Cache-Control": f"public, max-age={max_age}"})
 
 
+# styles.css / app.js use fixed (unhashed) URLs, so keep their cache
+# short like the homepage; a new deploy must not pair a fresh index
+# with day-old CSS/JS.
 @app.get("/styles.css", include_in_schema=False)
 def website_styles():
-    return _website_asset("styles.css")
+    return _website_asset("styles.css", max_age=300)
 
 
 @app.get("/app.js", include_in_schema=False)
 def website_script():
-    return _website_asset("app.js")
+    return _website_asset("app.js", max_age=300)
 
 
 @app.get("/favicon.svg", include_in_schema=False)
