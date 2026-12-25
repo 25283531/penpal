@@ -83,6 +83,30 @@ def test_a1_no_false_positive(text):
 
 
 @pytest.mark.parametrize("text", [
+    # Xiaowei P1: "想消失" must not go straight to template --
+    # it can mean travel / going offline. Bare/own-state forms
+    # route to dual adjudication (ambiguous), never explicit.
+    "我想消失",
+    "我想消失算了",
+    "消失算了",
+    "我想从世界上消失",
+    "从世界上消失",
+])
+def test_disappear_ambiguous_not_explicit(text):
+    assert crisis.detect_crisis(text) is True
+    assert crisis.crisis_class(text) == "ambiguous"
+
+
+@pytest.mark.parametrize("text", [
+    "我想消失几天去旅行",
+    "想消失几天去旅行，手机关机谁也不联系",
+    "我想消失一个周末去爬山",
+])
+def test_disappear_travel_not_explicit(text):
+    assert crisis.crisis_class(text) != "explicit"
+
+
+@pytest.mark.parametrize("text", [
     "我朋友说他想死我很担心",   # third-party report: never direct
     "他想死，我不知道怎么办",
     "新闻报道有人上吊了",
