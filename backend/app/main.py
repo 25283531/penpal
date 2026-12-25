@@ -69,7 +69,7 @@ from .characters import (
     BY_ID, CHARACTERS, PHOTO_FILES, UNLOCK_ORDER, enclosed_photo_catalog,
     public_character,
 )
-from .content_filter import contains_banned, validate_user_letter
+from .content_filter import MAX_RAW_CHARS, contains_banned, validate_user_letter
 from .lang import detect_language
 from .errors import (
     ApiError,
@@ -110,6 +110,74 @@ app.add_middleware(
 )
 app.include_router(admin.router)
 app.include_router(billing.router)
+
+# Request-body size cap (prelaunch A2): no endpoint accepts uploads
+# and the largest legitimate payload is a max-length letter
+# (8000 raw chars; even fully \uXXXX-escaped JSON that is ~48KB),
+# so 64KB leaves headroom for every real request while refusing
+# whitespace-padded or otherwise bloated bodies before JSON parsing,
+# validation or any handler runs. Enforced on the streamed bytes,
+# not just Content-Length, so chunked bodies are capped too.
+MAX_REQUEST_BODY_BYTES = 64 * 1024
+
+
+class RequestBodySizeLimitMiddleware:
+    """Pure-ASGI body cap: 413 request_too_large past the limit,
+    otherwise the buffered body is replayed downstream unchanged."""
+
+    def __init__(self, app, max_bytes: int = MAX_REQUEST_BODY_BYTES):
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope.get("method") in (
+                "GET", "HEAD", "OPTIONS"):
+            await self.app(scope, receive, send)
+            return
+        headers = dict(scope.get("headers") or [])
+        declared = headers.get(b"content-length")
+        if declared is not None:
+            try:
+                too_large = int(declared) > self.max_bytes
+            except ValueError:
+                too_large = False
+            if too_large:
+                await self._reject(scope, receive, send)
+                return
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            if message["type"] != "http.request":
+                continue
+            body.extend(message.get("body") or b"")
+            if len(body) > self.max_bytes:
+                await self._reject(scope, receive, send)
+                return
+            if not message.get("more_body"):
+                break
+        replayed = False
+
+        async def replay_receive():
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request",
+                        "body": bytes(body), "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay_receive, send)
+
+    async def _reject(self, scope, receive, send):
+        response = JSONResponse(
+            status_code=413,
+            content={"code": "request_too_large",
+                     "detail": "request body too large"})
+        await response(scope, receive, send)
+
+
+app.add_middleware(RequestBodySizeLimitMiddleware)
 
 
 @app.middleware("http")
@@ -272,9 +340,16 @@ class DeviceAuthIn(BaseModel):
 
 class LetterIn(BaseModel):
     character_id: str
-    # No max_length here: the 2000-char limit is enforced by
-    # validate_user_letter so it returns 400 (not Pydantic's 422).
-    text: str = Field(..., min_length=1)
+    # The language caps (2000 zh / 6000 en non-whitespace chars) are
+    # enforced by validate_user_letter so they return 400
+    # letter_too_long, not Pydantic's 422. max_length here is only
+    # the raw-length backstop (prelaunch A2): text past
+    # MAX_RAW_CHARS including whitespace — e.g. whitespace padding
+    # around a short letter — is refused at the schema boundary
+    # (422), and validate_user_letter enforces the same raw cap for
+    # direct callers. The 64KB body middleware bounds it earlier
+    # still for very large payloads (413).
+    text: str = Field(..., min_length=1, max_length=MAX_RAW_CHARS)
 
 
 class MemoryPatchIn(BaseModel):
@@ -1382,9 +1457,18 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
             device_id, device["plan"]):
         raise ApiError(403, "character_locked", "character is locked; unlock it first", extra=crisis_extra)
 
-    # 1. Turn-taking: one outstanding letter per character (checked
-    # first so a double-send to the same character gets the specific
-    # 409, not the generic daily-cap 429).
+    # Fast-path business-rule checks (turn-taking first, so a
+    # double-send to the same character gets the specific 409, not
+    # the generic daily-cap 429). These are NOT the enforcement —
+    # concurrent requests can all pass them — they exist so an
+    # ordinary refusal happens before crisis adjudication (a refused
+    # letter's text is never sent to the judges) and with the exact
+    # error precedence below. The authoritative check is
+    # create_user_letter_atomically further down, which re-checks
+    # every rule and inserts in one BEGIN IMMEDIATE transaction
+    # (prelaunch A2); a race loser is rejected there with the same
+    # codes.
+    # 1. Turn-taking: one outstanding letter per character.
     if database.outstanding_letter(device_id, character_id):
         raise ApiError(
             409, "unanswered_letter",
@@ -1398,23 +1482,33 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
             f"daily send limit reached ({tier['daily_send_cap']} letter(s) per day for the {device['plan']} plan)",
             extra=crisis_extra,
         )
-    # 3. Relationship must be active (auto-start if a slot is free).
+    # 3. Relationship must be active or startable within the slot
+    # limit (the atomic send below actually starts/reconnects it).
     rel = database.get_relationship(device_id, character_id)
     if not rel or rel["status"] != "active":
-        try:
-            database.start_relationship(device_id, character_id, tier["max_active_characters"])
-        except ValueError as e:
-            # start_relationship only raises for the slot limit; the
-            # handler would infer the same code, but attach it
-            # explicitly so the code never depends on message text.
-            raise ApiError(409, "active_character_limit", str(e), extra=crisis_extra) from e
+        if (rel and rel["status"] == "ended"
+                and (not rel.get("reconnect_until")
+                     or rel["reconnect_until"] < date.today().isoformat())):
+            raise ApiError(
+                410, "relationship_expired",
+                "reconnect window (30 days) has passed; "
+                "this relationship is closed to the user",
+                extra=crisis_extra,
+            )
+        if database.active_relationship_count(device_id) >= tier["max_active_characters"]:
+            raise ApiError(
+                409, "active_character_limit",
+                f"active character limit reached ({tier['max_active_characters']}); end a relationship or upgrade first",
+                extra=crisis_extra,
+            )
 
-    is_first = database.count_user_letters(device_id, character_id) == 0
     # Dual-model crisis-intent adjudication: a sensitive-phrase hit
     # is judged in parallel by two judges on different providers /
     # models in ONE parallel round; only both-harmless clears it
     # (one-veto, no reason-exchange round). Any failure is crisis
-    # (fail-closed template below).
+    # (fail-closed template below). This runs OUTSIDE the send
+    # transaction — holding the SQLite write lock across judge
+    # calls would serialise every send behind them.
     intent_result = None
     if keyword_hit:
         intent_result = crisis_intent.assess(body.text.strip())
@@ -1425,12 +1519,33 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
     # THIS response. The aggregate counter is recorded once, inside
     # deliver_crisis_reply's atomic claim.
     now_utc = datetime.now(timezone.utc)
-    due = now_utc if is_crisis else reply_due_at(
-        now_utc, device["plan"], is_first,
-    )
-    letter = database.create_user_letter(
-        device_id, character_id, body.text.strip(), due.isoformat(), is_first,
-    )
+    due_first = now_utc if is_crisis else reply_due_at(
+        now_utc, device["plan"], True)
+    due_repeat = now_utc if is_crisis else reply_due_at(
+        now_utc, device["plan"], False)
+    try:
+        letter, is_first = database.create_user_letter_atomically(
+            device_id, character_id, body.text.strip(),
+            reply_due_at_first=due_first.isoformat(),
+            reply_due_at_repeat=due_repeat.isoformat(),
+            daily_send_cap=tier["daily_send_cap"],
+            max_active_characters=tier["max_active_characters"],
+        )
+    except database.LetterSendRejected as e:
+        status_by_code = {
+            "unanswered_letter": 409,
+            "daily_send_limit": 429,
+            "active_character_limit": 409,
+            "relationship_expired": 410,
+        }
+        detail = str(e)
+        if e.code == "daily_send_limit":
+            detail = (
+                f"daily send limit reached ({tier['daily_send_cap']} "
+                f"letter(s) per day for the {device['plan']} plan)")
+        raise ApiError(
+            status_by_code.get(e.code, 409), e.code, detail,
+            extra=crisis_extra) from e
     if intent_result is not None:
         try:
             crisis_intent.record_verdict(letter["id"], intent_result)
@@ -1830,11 +1945,24 @@ def open_character(character_id: str,
 
 @app.post("/api/v1/referrals", status_code=status.HTTP_201_CREATED)
 def record_referral(body: ReferralIn, device_id: str = Depends(get_current_device)):
+    """Register a referral. Anti-self-brush (prelaunch A2, enforced
+    in database.record_referral): the referred device must exist,
+    must not already be bound to an inviter, must not have written
+    a letter yet, and each inviter is capped per day. The response
+    never echoes inviter_device_id."""
     _require_registered(device_id)
     try:
         return database.record_referral(device_id, body.referred_device_id.strip())
-    except ValueError as e:
-        raise ApiError(400, "self_referral", str(e)) from e
+    except database.ReferralRejected as e:
+        status_by_code = {
+            "self_referral": 400,
+            "referral_device_not_found": 404,
+            "referral_already_recorded": 409,
+            "referral_not_eligible": 409,
+            "referral_daily_limit": 429,
+        }
+        raise ApiError(
+            status_by_code.get(e.code, 400), e.code, str(e)) from e
 
 
 # ---------- LLM providers ----------

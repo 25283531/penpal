@@ -41,6 +41,7 @@ Tables:
 import difflib
 import hashlib
 import json
+import logging
 import re
 import secrets
 import sqlite3
@@ -59,6 +60,8 @@ from .lang import EN as LANG_EN, detect_language
 from .config import settings
 from .crypto import (decrypt_or_keep, decrypt_text,
                      encrypt_text, hmac_digest, is_encrypted)
+
+logger = logging.getLogger(__name__)
 
 CHARACTERS_TABLE_SQL = """CREATE TABLE characters (
     id TEXT PRIMARY KEY,
@@ -131,6 +134,10 @@ def _letters_table_sql(name: str = "letters") -> str:
     recipient_country TEXT,
     cadence_state_snapshot TEXT,
     cadence_gap_days_snapshot INTEGER,
+    -- Prelaunch A2: 1 only for user letters created through the
+    -- atomic API send path; the one-in-transit partial unique index
+    -- is scoped to these rows (see _ensure_one_in_transit_index).
+    one_outstanding_guard INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     replied_at TEXT,
     UNIQUE (id, device_id, character_id)
@@ -1005,6 +1012,55 @@ def init_db() -> None:
     # down (or before this entry point existed) must not leave
     # derived memories deletion_pending forever.
     reevaluate_deletion_pending_memories()
+    # Last: earlier migrations may rebuild the letters table (which
+    # drops its indexes), so the one-in-transit index is (re)created
+    # only once the final table shape is in place.
+    _ensure_one_in_transit_index()
+
+
+ONE_IN_TRANSIT_INDEX = "idx_letters_one_in_transit_per_character"
+
+
+def _ensure_one_in_transit_index() -> bool:
+    """Partial unique index: at most one in-transit user letter per
+    (device, character) — the turn-taking rule as a storage-level
+    backstop behind create_user_letter_atomically's BEGIN IMMEDIATE
+    checks (prelaunch A2).
+
+    The index is scoped to one_outstanding_guard = 1 rows, i.e.
+    letters created through the atomic API send path. Scoping is
+    what makes it migration-safe: a legacy database may already
+    hold duplicate in-transit letters for one pair (the pre-A2 send
+    path checked and inserted in separate transactions, so
+    concurrent sends could create them; internal history seeding
+    does the same). A literal index over every in-transit row would
+    fail to create on such a database — and forcing it through by
+    deleting/rewriting user letters is not acceptable. Legacy rows
+    carry guard = 0, so the index always creates; the atomic send
+    transaction's outstanding check covers ALL in-transit rows
+    (guarded or not), so a legacy outstanding letter still blocks
+    the next send, and every letter the API creates from now on is
+    index-enforced as well.
+
+    Creation failure for any other reason must NOT crash startup:
+    it is logged and skipped, and the atomic send transaction
+    remains the enforcement. Returns True when the index exists
+    after the call."""
+    try:
+        with connect() as conn:
+            conn.execute(
+                f"CREATE UNIQUE INDEX IF NOT EXISTS {ONE_IN_TRANSIT_INDEX}"
+                " ON letters (device_id, character_id)"
+                " WHERE direction = 'user' AND status = 'in_transit'"
+                " AND one_outstanding_guard = 1")
+    except (sqlite3.IntegrityError, sqlite3.OperationalError):
+        logger.warning(
+            "could not create %s; continuing without it — the atomic"
+            " send transaction still enforces one outstanding letter"
+            " and the daily cap",
+            ONE_IN_TRANSIT_INDEX, exc_info=True)
+        return False
+    return True
 
 
 def _recover_tombstones() -> dict:
@@ -1031,6 +1087,7 @@ def _migrate_columns() -> None:
             ("recipient_country", "TEXT"),
             ("cadence_state_snapshot", "TEXT"),
             ("cadence_gap_days_snapshot", "INTEGER"),
+            ("one_outstanding_guard", "INTEGER NOT NULL DEFAULT 0"),
         ],
         "characters": [
             ("interaction_personality", "TEXT"),
@@ -2967,26 +3024,119 @@ def list_relationships(device_id: str, include_expired_ended: bool = False) -> l
     return out
 
 
-def start_relationship(device_id: str, character_id: str, max_active: int) -> dict:
-    """Start (or resume) a relationship. Raises ValueError when the
-    tier's active-slot limit is reached."""
-    rel = get_relationship(device_id, character_id)
-    now = _now_iso()
+def _relationship_row(conn, device_id: str, character_id: str) -> dict | None:
+    row = conn.execute(
+        "SELECT device_id, character_id, status, ended_at, reconnect_until,"
+        " created_at, updated_at FROM relationships"
+        " WHERE device_id = ? AND character_id = ?",
+        (device_id, character_id),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def _active_relationship_count_conn(conn, device_id: str) -> int:
+    return conn.execute(
+        "SELECT COUNT(*) FROM relationships"
+        " WHERE device_id = ? AND status = 'active'",
+        (device_id,),
+    ).fetchone()[0]
+
+
+def _slot_limit_error(max_active: int) -> ValueError:
+    return ValueError(
+        f"active character limit reached ({max_active}); "
+        "end a relationship or upgrade first")
+
+
+def _reconnect_relationship_conn(conn, device_id: str, character_id: str,
+                                 max_active: int) -> dict:
+    """Reconnect inside the caller's transaction (see
+    reconnect_relationship for the rules)."""
+    rel = _relationship_row(conn, device_id, character_id)
+    if not rel:
+        raise ValueError("relationship not found")
+    if rel["status"] == "active":
+        return rel
+    if not rel.get("reconnect_until") or rel["reconnect_until"] < _today():
+        raise ValueError(
+            "reconnect window (30 days) has passed; "
+            "this relationship is closed to the user")
+    if _active_relationship_count_conn(conn, device_id) >= max_active:
+        raise _slot_limit_error(max_active)
+    conn.execute(
+        "UPDATE relationships SET status = 'active', ended_at = NULL,"
+        " reconnect_until = NULL, updated_at = ?"
+        " WHERE device_id = ? AND character_id = ? AND status = 'ended'",
+        (_now_iso(), device_id, character_id),
+    )
+    return _relationship_row(conn, device_id, character_id)
+
+
+def _ensure_relationship_conn(conn, device_id: str, character_id: str,
+                              max_active: int) -> dict:
+    """Make the relationship active inside the caller's transaction:
+    already active -> as-is; ended -> reconnect rules; missing ->
+    slot check + INSERT ... ON CONFLICT DO NOTHING, then re-read.
+    The ON CONFLICT arm means a racing creator can never surface an
+    IntegrityError (500) here — under BEGIN IMMEDIATE writers are
+    serialised anyway, this is the belt to that braces (prelaunch
+    A2: concurrent first sends used to 500 on the relationships PK).
+    Raises ValueError for the slot limit / expired reconnect window."""
+    rel = _relationship_row(conn, device_id, character_id)
     if rel and rel["status"] == "active":
         return rel
     if rel and rel["status"] == "ended":
-        return reconnect_relationship(device_id, character_id, max_active)
-    if active_relationship_count(device_id) >= max_active:
-        raise ValueError(
-            f"active character limit reached ({max_active}); end a relationship or upgrade first"
-        )
-    with connect() as conn:
-        conn.execute(
-            "INSERT INTO relationships (device_id, character_id, status, ended_at,"
-            " reconnect_until, created_at, updated_at) VALUES (?, ?, 'active', NULL, NULL, ?, ?)",
-            (device_id, character_id, now, now),
-        )
-    return get_relationship(device_id, character_id)
+        return _reconnect_relationship_conn(
+            conn, device_id, character_id, max_active)
+    if _active_relationship_count_conn(conn, device_id) >= max_active:
+        raise _slot_limit_error(max_active)
+    now = _now_iso()
+    conn.execute(
+        "INSERT INTO relationships (device_id, character_id, status,"
+        " ended_at, reconnect_until, created_at, updated_at)"
+        " VALUES (?, ?, 'active', NULL, NULL, ?, ?)"
+        " ON CONFLICT(device_id, character_id) DO NOTHING",
+        (device_id, character_id, now, now),
+    )
+    rel = _relationship_row(conn, device_id, character_id)
+    if rel is None or rel["status"] != "active":
+        # Only reachable if the row was ended/removed by a writer
+        # outside this transaction's lock; surface the reconnect
+        # rules instead of pretending the relationship is active.
+        return _reconnect_relationship_conn(
+            conn, device_id, character_id, max_active)
+    return rel
+
+
+def _immediate_txn(fn):
+    """Run fn(conn) in one BEGIN IMMEDIATE transaction: the write
+    lock is taken before any check reads, so check-then-write
+    sequences serialise instead of racing (same pattern as
+    grant_member_choice_unlock)."""
+    conn = connect()
+    conn.isolation_level = None
+    try:
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            result = fn(conn)
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        conn.execute("COMMIT")
+        return result
+    finally:
+        conn.close()
+
+
+def start_relationship(device_id: str, character_id: str, max_active: int) -> dict:
+    """Start (or resume) a relationship, atomically. Raises
+    ValueError when the tier's active-slot limit is reached or the
+    reconnect window has passed. Concurrent starts of the same
+    relationship all succeed idempotently — never an IntegrityError."""
+    return _immediate_txn(
+        lambda conn: _ensure_relationship_conn(
+            conn, device_id, character_id, max_active))
 
 
 def end_relationship(device_id: str, character_id: str) -> dict | None:
@@ -3009,29 +3159,13 @@ def end_relationship(device_id: str, character_id: str) -> dict | None:
 
 
 def reconnect_relationship(device_id: str, character_id: str, max_active: int) -> dict:
-    """Reconnect inside the 30-day window (letters + memories intact).
+    """Reconnect inside the 30-day window (letters + memories intact),
+    atomically (window + slot checks and the update serialise).
     Past the window the relationship is user-side gone (410 in the API);
     the encrypted server data is retained for legal/audit only."""
-    rel = get_relationship(device_id, character_id)
-    if not rel:
-        raise ValueError("relationship not found")
-    if rel["status"] == "active":
-        return rel
-    if not rel.get("reconnect_until") or rel["reconnect_until"] < _today():
-        raise ValueError("reconnect window (30 days) has passed; this relationship is closed to the user")
-    if active_relationship_count(device_id) >= max_active:
-        raise ValueError(
-            f"active character limit reached ({max_active}); end a relationship or upgrade first"
-        )
-    now = _now_iso()
-    with connect() as conn:
-        conn.execute(
-            "UPDATE relationships SET status = 'active', ended_at = NULL,"
-            " reconnect_until = NULL, updated_at = ?"
-            " WHERE device_id = ? AND character_id = ?",
-            (now, device_id, character_id),
-        )
-    return get_relationship(device_id, character_id)
+    return _immediate_txn(
+        lambda conn: _reconnect_relationship_conn(
+            conn, device_id, character_id, max_active))
 
 
 # ---- letters ----
@@ -3085,23 +3219,116 @@ def _user_place(conn, device_id: str) -> tuple[str | None, str | None]:
     return place, row["region_country"]
 
 
+def _insert_user_letter_conn(conn, device_id: str, character_id: str,
+                             text: str, reply_due_at: str,
+                             is_first: bool, guarded: bool = False) -> int:
+    """Insert one in-transit user letter inside the caller's
+    transaction; returns the new letter id. `guarded` marks the
+    letter as created through the atomic API send path, bringing
+    it under the one-in-transit partial unique index."""
+    sender_place, sender_country = _user_place(conn, device_id)
+    recipient_place, recipient_country = _character_place(conn, character_id)
+    cur = conn.execute(
+        "INSERT INTO letters (device_id, character_id, direction, text, status,"
+        " reply_due_at, is_first, ai_generated, sender_place, sender_country,"
+        " recipient_place, recipient_country, one_outstanding_guard, created_at)"
+        " VALUES (?, ?, 'user', ?, 'in_transit', ?, ?, 0, ?, ?, ?, ?, ?, datetime('now'))",
+        (device_id, character_id, encrypt_text(text), reply_due_at,
+         1 if is_first else 0, sender_place, sender_country,
+         recipient_place, recipient_country, 1 if guarded else 0),
+    )
+    return cur.lastrowid
+
+
 def create_user_letter(
     device_id: str, character_id: str, text: str, reply_due_at: str, is_first: bool,
 ) -> dict:
+    """Direct insert with NO send-rule checks. The API send path
+    must use create_user_letter_atomically instead; this remains for
+    internal seeding/tests that construct letter history directly."""
     with connect() as conn:
-        sender_place, sender_country = _user_place(conn, device_id)
-        recipient_place, recipient_country = _character_place(conn, character_id)
-        cur = conn.execute(
-            "INSERT INTO letters (device_id, character_id, direction, text, status,"
-            " reply_due_at, is_first, ai_generated, sender_place, sender_country,"
-            " recipient_place, recipient_country, created_at)"
-            " VALUES (?, ?, 'user', ?, 'in_transit', ?, ?, 0, ?, ?, ?, ?, datetime('now'))",
-            (device_id, character_id, encrypt_text(text), reply_due_at,
-             1 if is_first else 0, sender_place, sender_country,
-             recipient_place, recipient_country),
-        )
-        letter_id = cur.lastrowid
+        letter_id = _insert_user_letter_conn(
+            conn, device_id, character_id, text, reply_due_at, is_first)
     return get_letter(device_id, letter_id)
+
+
+class LetterSendRejected(ValueError):
+    """A send-rule rejection from create_user_letter_atomically.
+    `code` is the stable API error code; the API layer owns the
+    HTTP status/detail wording per code."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def create_user_letter_atomically(
+        device_id: str, character_id: str, text: str, *,
+        reply_due_at_first: str, reply_due_at_repeat: str,
+        daily_send_cap: int, max_active_characters: int,
+) -> tuple[dict, bool]:
+    """Send one user letter with every send rule enforced in ONE
+    BEGIN IMMEDIATE transaction (prelaunch A2): outstanding-letter
+    (turn-taking) check, per-user daily cap, relationship
+    start/reconnect (slot limit), is_first determination and the
+    letter insert commit or roll back together. Concurrent sends
+    serialise on the write lock, so exactly the sends within the
+    caps succeed — the old check-then-insert sequence let N
+    concurrent requests all pass the checks and all insert.
+
+    `reply_due_at_first` / `reply_due_at_repeat` are precomputed by
+    the caller (plan/crisis dependent); the one matching the
+    in-transaction is_first is stored. Returns (letter, is_first).
+    Raises LetterSendRejected (unanswered_letter / daily_send_limit
+    / active_character_limit / relationship_expired)."""
+    def _send(conn) -> tuple[int, bool]:
+        outstanding = conn.execute(
+            "SELECT 1 FROM letters WHERE device_id = ?"
+            " AND character_id = ? AND direction = 'user'"
+            " AND status = 'in_transit' LIMIT 1",
+            (device_id, character_id)).fetchone()
+        if outstanding:
+            raise LetterSendRejected(
+                "unanswered_letter",
+                "this character has an unanswered letter; "
+                "wait for the reply before writing again")
+        sent_today = conn.execute(
+            "SELECT COUNT(*) FROM letters WHERE device_id = ?"
+            " AND direction = 'user' AND substr(created_at, 1, 10) = ?",
+            (device_id, _today())).fetchone()[0]
+        if sent_today >= daily_send_cap:
+            raise LetterSendRejected(
+                "daily_send_limit",
+                f"daily send limit reached ({daily_send_cap} "
+                "letter(s) per day)")
+        try:
+            _ensure_relationship_conn(
+                conn, device_id, character_id, max_active_characters)
+        except ValueError as e:
+            code = ("relationship_expired" if "30 days" in str(e)
+                    else "active_character_limit")
+            raise LetterSendRejected(code, str(e)) from e
+        is_first = conn.execute(
+            "SELECT COUNT(*) FROM letters WHERE device_id = ?"
+            " AND character_id = ? AND direction = 'user'",
+            (device_id, character_id)).fetchone()[0] == 0
+        try:
+            letter_id = _insert_user_letter_conn(
+                conn, device_id, character_id, text,
+                reply_due_at_first if is_first else reply_due_at_repeat,
+                is_first, guarded=True)
+        except sqlite3.IntegrityError as e:
+            # The one-in-transit partial unique index fired despite
+            # the checks above (a writer outside this transaction's
+            # lock): that is the turn-taking rejection, never a 500.
+            raise LetterSendRejected(
+                "unanswered_letter",
+                "this character has an unanswered letter; "
+                "wait for the reply before writing again") from e
+        return letter_id, is_first
+
+    letter_id, is_first = _immediate_txn(_send)
+    return get_letter(device_id, letter_id), is_first
 
 
 def set_letter_cadence_snapshot(letter_id: int, cadence_state: str,
@@ -5911,33 +6138,112 @@ def referral_count(device_id: str) -> int:
     return row[0]
 
 
+# Prelaunch A2 anti-self-brush: at most this many NEW referral
+# registrations per inviter per day (UTC date of created_at). The
+# top milestone is 50 successful referrals, so 10/day still lets a
+# genuinely viral inviter reach it inside a week while making
+# scripted self-referral farming take days, not minutes.
+REFERRAL_REGISTRATIONS_PER_DAY = 10
+
+
+class ReferralRejected(ValueError):
+    """A referral-registration rejection. `code` is the stable API
+    error code; the API layer owns the HTTP status per code."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
 def record_referral(inviter_device_id: str, referred_device_id: str) -> dict:
     """Record a referral (inviter claims a referred device). Success
     flips when the referred device writes its first letter (see
-    mark_referral_successful). No referral UI in M0 — counters only."""
+    mark_referral_successful). No referral UI in M0 — counters only.
+
+    Anti-self-brush rules (prelaunch A2), checked and inserted in
+    one BEGIN IMMEDIATE transaction so concurrent claims serialise:
+    - the referred device must EXIST (invented device ids cannot be
+      pre-registered and later "activated" by their inventor);
+    - it must not already be bound to an inviter — a repeat claim by
+      the SAME inviter is idempotent and returns the existing row,
+      a claim by a different inviter is rejected without revealing
+      who the existing inviter is;
+    - it must not have written any letter yet — an established
+      writer cannot be claimed retroactively, and success can only
+      flip on a first letter written after registration. (Being
+      email-registered is fine and is the normal flow: the referred
+      user registers, the inviter records the referral, then the
+      referred user writes their first letter.)
+    - each inviter may register at most
+      REFERRAL_REGISTRATIONS_PER_DAY new referrals per day.
+
+    The returned row deliberately omits inviter_device_id: the old
+    response echoed it, so probing a device id revealed who had
+    invited them."""
     if inviter_device_id == referred_device_id:
-        raise ValueError("cannot refer yourself")
-    now = _now_iso()
-    with connect() as conn:
-        conn.execute(
-            "INSERT OR IGNORE INTO referrals (inviter_device_id, referred_device_id, successful, created_at)"
+        raise ReferralRejected("self_referral", "cannot refer yourself")
+
+    def _record(conn) -> dict:
+        if not conn.execute(
+                "SELECT 1 FROM devices WHERE device_id = ?",
+                (referred_device_id,)).fetchone():
+            raise ReferralRejected(
+                "referral_device_not_found",
+                "referred device does not exist")
+        existing = conn.execute(
+            "SELECT id, inviter_device_id, referred_device_id,"
+            " successful, created_at FROM referrals"
+            " WHERE referred_device_id = ?",
+            (referred_device_id,)).fetchone()
+        if existing is not None:
+            if existing["inviter_device_id"] == inviter_device_id:
+                row = dict(existing)
+                row.pop("inviter_device_id")
+                return row
+            raise ReferralRejected(
+                "referral_already_recorded",
+                "this device has already been referred")
+        if conn.execute(
+                "SELECT 1 FROM letters WHERE device_id = ?"
+                " AND direction = 'user' LIMIT 1",
+                (referred_device_id,)).fetchone():
+            raise ReferralRejected(
+                "referral_not_eligible",
+                "this device has already written a letter and can "
+                "no longer be referred")
+        today_utc = datetime.now(timezone.utc).date().isoformat()
+        registered_today = conn.execute(
+            "SELECT COUNT(*) FROM referrals"
+            " WHERE inviter_device_id = ?"
+            " AND substr(created_at, 1, 10) = ?",
+            (inviter_device_id, today_utc)).fetchone()[0]
+        if registered_today >= REFERRAL_REGISTRATIONS_PER_DAY:
+            raise ReferralRejected(
+                "referral_daily_limit",
+                f"referral registration limit reached "
+                f"({REFERRAL_REGISTRATIONS_PER_DAY} per day)")
+        cur = conn.execute(
+            "INSERT INTO referrals (inviter_device_id,"
+            " referred_device_id, successful, created_at)"
             " VALUES (?, ?, 0, ?)",
-            (inviter_device_id, referred_device_id, now),
-        )
+            (inviter_device_id, referred_device_id, _now_iso()))
         row = conn.execute(
-            "SELECT id, inviter_device_id, referred_device_id, successful, created_at"
-            " FROM referrals WHERE referred_device_id = ?",
-            (referred_device_id,),
-        ).fetchone()
-    return dict(row)
+            "SELECT id, referred_device_id, successful, created_at"
+            " FROM referrals WHERE id = ?",
+            (cur.lastrowid,)).fetchone()
+        return dict(row)
+
+    return _immediate_txn(_record)
 
 
 def mark_referral_successful(referred_device_id: str) -> None:
     """A referral succeeds when the referred device writes its first
-    letter. Called from the send-letter flow."""
+    letter. Called from the send-letter flow. A self-referral row
+    (however it came to exist) can never succeed."""
     with connect() as conn:
         cur = conn.execute(
-            "UPDATE referrals SET successful = 1 WHERE referred_device_id = ? AND successful = 0",
+            "UPDATE referrals SET successful = 1 WHERE referred_device_id = ?"
+            " AND successful = 0 AND inviter_device_id != referred_device_id",
             (referred_device_id,),
         )
         if cur.rowcount:
@@ -6720,7 +7026,8 @@ def merge_device_data(source_device_id: str, target_device_id: str,
             (target_device_id, source_device_id),
         )
         src_refd = conn.execute(
-            "SELECT id FROM referrals WHERE referred_device_id = ?",
+            "SELECT id, inviter_device_id FROM referrals"
+            " WHERE referred_device_id = ?",
             (source_device_id,),
         ).fetchall()
         for r in src_refd:
@@ -6728,13 +7035,32 @@ def merge_device_data(source_device_id: str, target_device_id: str,
                 "SELECT 1 FROM referrals WHERE referred_device_id = ?",
                 (target_device_id,),
             ).fetchone()
-            if tgt is None:
+            # Prelaunch A2: a merge must not launder eligibility.
+            # Moving the row onto the target is refused (row dropped)
+            # when it would become a self-referral (inviter merging
+            # their own referred anonymous device into themselves) or
+            # when the target has already written a letter (an
+            # established writer cannot be claimed retroactively —
+            # the same rule record_referral enforces; letters were
+            # moved above, so this also covers source letters).
+            target_wrote = conn.execute(
+                "SELECT 1 FROM letters WHERE device_id = ?"
+                " AND direction = 'user' LIMIT 1",
+                (target_device_id,)).fetchone()
+            if (tgt is None and not target_wrote
+                    and r["inviter_device_id"] != target_device_id):
                 conn.execute(
                     "UPDATE referrals SET referred_device_id = ? WHERE id = ?",
                     (target_device_id, r["id"]),
                 )
             else:
                 conn.execute("DELETE FROM referrals WHERE id = ?", (r["id"],))
+        # The inviter-side move above can likewise create a
+        # self-referral (source had invited the target); never keep one.
+        conn.execute(
+            "DELETE FROM referrals WHERE inviter_device_id = ?"
+            " AND referred_device_id = ?",
+            (target_device_id, target_device_id))
 
         # Batch 6: journal disclosure/usage + private-guard
         # ownership follow the merged account (conflicts keep the

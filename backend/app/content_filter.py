@@ -207,6 +207,16 @@ def contains_banned(text: str) -> bool:
 
 MAX_CHARS = 2000        # Chinese: non-space characters
 MAX_CHARS_EN = 6000     # English: non-space characters (~1200 words)
+# Raw-length cap (including whitespace) for user letters, prelaunch
+# A2: the non-space caps alone let a letter carry unbounded padding
+# (300k spaces validated fine, then rode into storage and the reply
+# prompt). 8000 raw chars is generous for every legitimate letter —
+# a max-length English letter (6000 non-space, ~1200 words) needs
+# roughly 1200 spaces plus paragraph breaks, and a max-length
+# Chinese letter (2000 non-space) gets 6000 chars of formatting
+# headroom — while bounding storage/prompt size. LetterIn.text uses
+# the same constant as its Pydantic max_length.
+MAX_RAW_CHARS = 8000
 
 
 def max_chars_for(language: str) -> int:
@@ -262,7 +272,14 @@ def validate_reply(text: str, language: str | None = None) -> tuple[bool, list[s
 
 
 def validate_user_letter(text: str) -> tuple[bool, list[str]]:
-    """Validate a user-sent letter; cap follows its own language."""
+    """Validate a user-sent letter; cap follows its own language.
+    Both the non-whitespace length (2000 zh / 6000 en) and the raw
+    length including whitespace (MAX_RAW_CHARS) are enforced — the
+    raw cap is checked first so whitespace padding cannot bypass
+    the length limit (prelaunch A2)."""
+    if len(text) > MAX_RAW_CHARS:
+        return (False, [f"raw length {len(text)} chars, must be at "
+                        f"most {MAX_RAW_CHARS} including whitespace"])
     clean = _clean(text)
     if not clean:
         return (False, ["letter is empty"])

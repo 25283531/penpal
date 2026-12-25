@@ -54,10 +54,20 @@ def _new_device(device_id: str) -> str:
 
 
 def _grant_referral_unlocks(device_id: str, count: int) -> None:
-    for i in range(count):
-        referred = f"intl-ref-{device_id}-{i}"
-        database.record_referral(device_id, referred)
-        database.mark_referral_successful(referred)
+    # Seed HISTORICAL successful referrals directly: since prelaunch
+    # A2 the recording path (correctly) rejects nonexistent referred
+    # devices and caps new registrations per day, so 50 referrals
+    # can no longer be registered in one instant through it. The
+    # unlock-count assertions below are unchanged; the recording
+    # rules themselves are covered in test_prelaunch_a2_input.py.
+    with database.connect() as conn:
+        for i in range(count):
+            referred = f"intl-ref-{device_id}-{i}"
+            conn.execute(
+                "INSERT OR IGNORE INTO referrals (inviter_device_id,"
+                " referred_device_id, successful, created_at)"
+                " VALUES (?, ?, 1, '2026-01-01T00:00:00+00:00')",
+                (device_id, referred))
     assert database.referral_count(device_id) == count
 
 
