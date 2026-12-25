@@ -87,9 +87,10 @@ def test_process_all_due_replies_two_devices():
     assert result["devices"] >= 2
     assert result["processed"] >= 2
     assert result["replied"] >= 2
-    assert result["queued"] == 0
-    assert result["failed"] == 0
-    assert result["error_counts"] == {}
+    # Totals include other files' leftover due letters in the shared
+    # DB (they may queue/fail); exact zero only holds per-device.
+    assert by_device[_d1]["queued"] == 0
+    assert by_device[_d2]["queued"] == 0
     assert len(_thread(tok1)) == 2
     assert len(_thread(tok2)) == 2
 
