@@ -198,6 +198,8 @@ def test_balance_low_line_currency_and_unknown():
 def test_balance_validation_400s():
     for bad in ('{"deepinfra": {"balance": -1, "currency": "USD"}}',
                 '{"deepinfra": {"balance": true, "currency": "USD"}}',
+                '{"deepinfra": {"balance": 5, "low": true,'
+                ' "currency": "USD"}}',
                 '{"deepinfra": {"balance": 1, "currency": "US"}}',
                 '{"Bad Provider!": {"balance": 1, "currency": "USD"}}',
                 'not json', '[1,2]'):
@@ -209,6 +211,13 @@ def test_balance_validation_400s():
          {"deepinfra": {"balance": 5, "currency": "usd"}}})
     stored = json.loads(ok["wallet.provider_balances_json"])
     assert stored["deepinfra"]["currency"] == "USD"
+    # Read side: hand-written stored bool low/balance is dropped,
+    # not float(True)==1.0.
+    database.set_setting(
+        "wallet.provider_balances_json",
+        '{"deepinfra": {"balance": 5, "low": true,'
+        ' "currency": "USD"}}')
+    assert ul.provider_balances() == {}
 
 
 def test_unpriced_rows_flag_cost_incomplete():
@@ -217,6 +226,50 @@ def test_unpriced_rows_flag_cost_incomplete():
     by = {p["provider"]: p for p in rep["providers"]}
     assert by["qwen"]["unpriced_requests_7d"] == 1
     assert by["qwen"]["cost_incomplete"] is True
+    assert by["qwen"]["status"] == "cost_incomplete"
+    assert by["qwen"]["estimated_days_remaining"] is None
+
+
+def test_cost_incomplete_refuses_runway_not_ok():
+    # ChatGPT W3-01: known cost $7 over 7 days + unpriced rows
+    # must not yield a confident 14-day "ok" runway.
+    for i in range(7):
+        day = (NOW - timedelta(days=i)).strftime("%Y-%m-%d")
+        _site(day, total=1000, cost_v=1.0)
+    _record(1, 100, provider="deepinfra")  # model m unpriced
+    database.set_setting(
+        "wallet.provider_balances_json",
+        json.dumps({"deepinfra": {"balance": 14, "low": 0,
+                                  "currency": "USD"}}))
+    rep = ul.wallet_report()
+    p = {x["provider"]: x for x in rep["providers"]}["deepinfra"]
+    assert p["cost_incomplete"] is True
+    assert p["estimated_days_remaining"] is None
+    assert p["status"] == "cost_incomplete"
+    assert rep["overall_level"] == "warn"
+    assert any(a["code"] == "provider_cost_incomplete"
+               for a in rep["alerts"])
+
+
+def test_zero_balance_emergency_outranks_mixed_and_incomplete():
+    # ChatGPT W3-02: mixed currencies / incomplete cost refuse a
+    # runway but must not mask a known zero balance.
+    _site(TODAY, total=10, cost_v=1.0, currency="USD")
+    _site(TODAY, model="m2", total=10, cost_v=1.0, currency="CNY")
+    _record(1, 100, provider="deepinfra")  # also unpriced
+    database.set_setting(
+        "wallet.provider_balances_json",
+        json.dumps({"deepinfra": {"balance": 0, "low": 0,
+                                  "currency": "USD"}}))
+    rep = ul.wallet_report()
+    p = {x["provider"]: x for x in rep["providers"]}["deepinfra"]
+    assert p["status"] == "emergency"
+    assert p["estimated_days_remaining"] == 0.0
+    assert p["cost_currency"] is None
+    assert rep["overall_level"] == "emergency"
+    assert any(a["level"] == "emergency"
+               and a["code"] == "provider_balance"
+               for a in rep["alerts"])
 
 
 # --- health zone + hashed top ------------------------------------

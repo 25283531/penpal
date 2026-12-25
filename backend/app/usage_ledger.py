@@ -1325,6 +1325,9 @@ def provider_balances() -> dict:
     for provider, entry in data.items():
         if not isinstance(entry, dict):
             continue
+        if isinstance(entry.get("balance"), bool) or \
+                isinstance(entry.get("low"), bool):
+            continue
         try:
             balance = float(entry["balance"])
             low = float(entry.get("low") or 0)
@@ -1487,18 +1490,37 @@ def wallet_report(now=None) -> dict:
             "estimated_days_remaining": None,
             "status": "unknown",
         }
-        if len(p["_currencies"]) > 1:
+        # Priority: a known zero/negative balance is a fact, not
+        # an estimate — it outranks every reason to refuse a
+        # runway (mixed currencies, incomplete cost, mismatch),
+        # which must never mask it down to a mere warn.
+        if bal is not None and bal["balance"] <= 0:
+            if len(p["_currencies"]) > 1:
+                entry["cost_currency"] = None
+            entry["status"] = "emergency"
+            entry["estimated_days_remaining"] = 0.0
+            alert("emergency", "provider_balance",
+                  provider=p["provider"],
+                  estimated_days_remaining=0.0)
+        elif len(p["_currencies"]) > 1:
             # Same provider priced in two currencies: summed cost
             # is not a single-currency figure; refuse a runway.
             entry["cost_currency"] = None
             entry["status"] = "currency_mixed"
             alert("warn", "provider_cost_currency_mixed",
                   provider=p["provider"])
+        elif entry["cost_incomplete"]:
+            # Unpriced rows are missing from cost_7d but their
+            # days are in the denominator: any runway computed
+            # from the partial cost overstates the days left.
+            # Refuse the number, keep known cost + count visible.
+            entry["status"] = "cost_incomplete"
+            alert("warn", "provider_cost_incomplete",
+                  provider=p["provider"],
+                  unpriced_requests_7d=entry[
+                      "unpriced_requests_7d"])
         elif bal is not None:
-            if bal["balance"] <= 0:
-                entry["status"] = "emergency"
-                entry["estimated_days_remaining"] = 0.0
-            elif p["currency"] and bal["currency"] and \
+            if p["currency"] and bal["currency"] and \
                     bal["currency"] != p["currency"]:
                 entry["status"] = "currency_mismatch"
             elif avg_daily_cost > 0:

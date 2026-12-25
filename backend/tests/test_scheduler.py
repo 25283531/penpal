@@ -91,6 +91,8 @@ def test_process_all_due_replies_two_devices():
     # DB (they may queue/fail); exact zero only holds per-device.
     assert by_device[_d1]["queued"] == 0
     assert by_device[_d2]["queued"] == 0
+    assert by_device[_d1]["failed"] == 0
+    assert by_device[_d2]["failed"] == 0
     assert len(_thread(tok1)) == 2
     assert len(_thread(tok2)) == 2
 

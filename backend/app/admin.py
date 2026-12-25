@@ -562,6 +562,7 @@ def _validate_provider_balances(raw) -> str:
                            f"balance for {provider} must be a "
                            "number")
         if isinstance(entry.get("balance"), bool) or \
+                isinstance(entry.get("low"), bool) or \
                 not math.isfinite(balance) or balance < 0 or \
                 not math.isfinite(low) or low < 0:
             raise ApiError(400, "invalid_provider_balances",
