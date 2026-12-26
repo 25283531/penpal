@@ -577,7 +577,8 @@ CREATE TABLE IF NOT EXISTS issues (
 );
 CREATE TABLE IF NOT EXISTS issue_characters (
     issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
-    character_id TEXT NOT NULL REFERENCES characters(id),
+    character_id TEXT NOT NULL,  -- no FK: roster history must
+    -- survive character-row surgery, like letters/unlocks
     sort_order INTEGER NOT NULL DEFAULT 0,
     is_new INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (issue_id, character_id)
@@ -7101,6 +7102,10 @@ def unlocked_character_ids(device_id: str, plan: str = "free") -> list[str]:
             "SELECT id, unlocked_by_default,"
             " COALESCE(listing_status, 'ready') AS listing_status"
             " FROM characters ORDER BY id").fetchall()]
+    # Seed dossier order first (callers/tests rely on it), then any
+    # admin-created pen pals by id.
+    _order = {c["id"]: i for i, c in enumerate(CHARACTERS)}
+    roster.sort(key=lambda r: (_order.get(r["id"], 999), r["id"]))
     if not roster:  # pre-seed call: fall back to the seed cast
         roster = [{"id": c["id"],
                    "unlocked_by_default": c.get("unlocked_by_default"),
