@@ -229,7 +229,19 @@ def test_locked_character_open_paths_explicit():
     assert paths["premium_all_open"] is False
 
 
+def _archive_all_issues():
+    """Monthly issue: member choice redeems archive pen pals;
+    current/grace listing already grants writing. Move the
+    seeded inaugural issue into the past for choice tests."""
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE issues SET starts_at = '2020-01-01T00:00:00+08:00',"
+            " ends_at = '2020-02-01T00:00:00+08:00',"
+            " grace_until = '2020-02-08T00:00:00+08:00'")
+
+
 def test_member_choice_open_and_never_relock():
+    _archive_all_issues()
     tok, device_id = _registered("p2-member@example.com")
     # Free: explicit refusal code.
     r = client.post("/api/v1/unlocks/HK01/open", headers=_auth(tok))
@@ -317,6 +329,7 @@ def test_can_open_now_reflects_member_choice_quota():
 
 def test_open_already_unlocked_writes_no_choice_row_or_quota():
     """Round 2 C: re-opening an already-open pen pal (default /
+    _archive_all_issues()
     points / communicated / earlier member choice) returns it
     as-is — no member_choice row, no quota consumed — even when
     the quota is exhausted."""
