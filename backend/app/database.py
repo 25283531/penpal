@@ -3391,19 +3391,40 @@ def create_issue(issue_key: str, title: str, starts_at, ends_at,
     return get_issue(issue_id)
 
 
+def _immediate_conn():
+    """Connection holding the SQLite write lock (BEGIN IMMEDIATE):
+    status re-check + validation + write are atomic vs other
+    writers, closing the publish/edit/delete TOCTOU (review P2).
+    Caller must COMMIT/ROLLBACK and close."""
+    conn = connect()
+    conn.isolation_level = None
+    conn.execute("BEGIN IMMEDIATE")
+    return conn
+
+
+def _get_issue_conn(conn, issue_id: int) -> dict | None:
+    row = conn.execute(
+        "SELECT * FROM issues WHERE id = ?", (issue_id,)).fetchone()
+    if row is None:
+        return None
+    return _issue_dict(dict(row), _issue_roster(conn, issue_id))
+
+
 def update_issue(issue_id: int, title=None, character_ids=None,
                  new_character_ids=None) -> dict | None:
     """Drafts are freely editable. A published issue's roster and
-    window are history (archive cards, republish gaps and who could
-    write when all derive from them) — only its title may change."""
-    issue = get_issue(issue_id)
-    if issue is None:
-        return None
-    if issue["status"] == "published" and character_ids is not None:
-        raise IssueValidationError(
-            ["a published issue's roster cannot be changed; "
-             "create the next issue instead"])
-    with connect() as conn:
+    window are history — only its title may change. Status is
+    re-read inside the write transaction (TOCTOU-safe)."""
+    conn = _immediate_conn()
+    try:
+        issue = _get_issue_conn(conn, issue_id)
+        if issue is None:
+            conn.execute("ROLLBACK")
+            return None
+        if issue["status"] == "published" and character_ids is not None:
+            raise IssueValidationError(
+                ["a published issue's roster cannot be changed; "
+                 "create the next issue instead"])
         if title is not None:
             if not title.strip():
                 raise IssueValidationError(["title is required"])
@@ -3430,23 +3451,42 @@ def update_issue(issue_id: int, title=None, character_ids=None,
             conn.execute(
                 "UPDATE issues SET updated_at = ? WHERE id = ?",
                 (_now_iso(), issue_id))
+        conn.execute("COMMIT")
+    except BaseException:
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
     return get_issue(issue_id)
 
-
 def delete_issue(issue_id: int) -> bool:
-    """Only drafts can be deleted; published history is kept."""
-    issue = get_issue(issue_id)
-    if issue is None:
-        return False
-    if issue["status"] == "published":
-        raise IssueValidationError(
-            ["a published issue cannot be deleted"])
-    with connect() as conn:
+    """Only drafts can be deleted; published history is kept.
+    Status re-read inside the write transaction."""
+    conn = _immediate_conn()
+    try:
+        issue = _get_issue_conn(conn, issue_id)
+        if issue is None:
+            conn.execute("ROLLBACK")
+            return False
+        if issue["status"] == "published":
+            raise IssueValidationError(
+                ["a published issue cannot be deleted"])
         conn.execute("DELETE FROM issue_characters WHERE issue_id = ?",
                      (issue_id,))
         conn.execute("DELETE FROM issues WHERE id = ?", (issue_id,))
-    return True
-
+        conn.execute("COMMIT")
+        return True
+    except BaseException:
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
 
 def validate_issue_publish(issue: dict) -> tuple[list[str], list[str]]:
     """(problems, warnings) for publishing. Problems block; warnings
@@ -3492,12 +3532,14 @@ def validate_issue_publish(issue: dict) -> tuple[list[str], list[str]]:
                       "life_history"):
             if not str(char.get(field) or "").strip():
                 problems.append(f"{cid}: {field} is empty")
-        for field in ("occupation_en", "city_en", "motto_en",
-                      "personality_en", "writing_style_en"):
-            # Seed characters carry motto only in Chinese; the motto
-            # is a card line, so EN motto is required only for
-            # admin-created characters (no seed EN fields at all).
-            if field == "motto_en" and cid in BY_ID:
+        for field in ("name_en", "occupation_en", "city_en",
+                      "motto_en", "personality_en", "writing_style_en",
+                      "boundaries_en", "life_history_en"):
+            # Seed characters carry name/motto only in the original
+            # (names are already romanised for most); those two are
+            # required only for admin-created characters. The other
+            # six EN fields exist for every seed character.
+            if field in ("name_en", "motto_en") and cid in BY_ID:
                 continue
             if not str(char.get(field) or "").strip():
                 problems.append(f"{cid}: {field} is empty")
@@ -3559,24 +3601,39 @@ def validate_issue_publish(issue: dict) -> tuple[list[str], list[str]]:
 
 
 def publish_issue(issue_id: int) -> dict | None:
-    issue = get_issue(issue_id)
-    if issue is None:
-        return None
-    if issue["status"] == "published":
-        return {**issue, "warnings": []}
-    problems, warnings = validate_issue_publish(issue)
-    if problems:
-        raise IssueValidationError(problems)
-    ends = _parse_issue_dt(issue["ends_at"])
-    with connect() as conn:
+    """Validate + publish atomically: the write lock is held from
+    re-reading the issue through validation (which reads other
+    issues/characters on separate connections — no other writer
+    can change them meanwhile) to the status update."""
+    conn = _immediate_conn()
+    try:
+        issue = _get_issue_conn(conn, issue_id)
+        if issue is None:
+            conn.execute("ROLLBACK")
+            return None
+        if issue["status"] == "published":
+            conn.execute("ROLLBACK")
+            return {**issue, "warnings": []}
+        problems, warnings = validate_issue_publish(issue)
+        if problems:
+            raise IssueValidationError(problems)
+        ends = _parse_issue_dt(issue["ends_at"])
         conn.execute(
             "UPDATE issues SET status = 'published', published_at = ?,"
             " grace_until = ?, updated_at = ? WHERE id = ?",
             (_now_iso(),
              (ends + timedelta(days=ISSUE_GRACE_DAYS)).isoformat(),
              _now_iso(), issue_id))
+        conn.execute("COMMIT")
+    except BaseException:
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
     return {**get_issue(issue_id), "warnings": warnings}
-
 
 def _seed_inaugural_issue(now: datetime | None = None) -> None:
     """First boot with the monthly-issue feature: the current month
@@ -6978,7 +7035,12 @@ def evaluate_unlocks(device_id: str, grant: bool = True) -> list[str]:
         return entitled
     now = _now_iso()
     with connect() as conn:
+        closed = {r[0] for r in conn.execute(
+            "SELECT id FROM characters WHERE"
+            " COALESCE(listing_status, 'ready') != 'ready'")}
         for cid in entitled:
+            if cid in closed:
+                continue  # retired/draft: no NEW points/referral ticket
             conn.execute(
                 "INSERT OR IGNORE INTO unlocks (device_id, character_id, source, created_at)"
                 " VALUES (?, ?, 'points_or_referral', ?)",
@@ -7131,11 +7193,9 @@ def unlocked_character_ids(device_id: str, plan: str = "free") -> list[str]:
         # default seat or an explicit ticket (points/referral
         # permanent, member/premium choice while subscribed)
         # earned before retirement stays open (review P1).
-        for r in roster:
-            if (r["unlocked_by_default"]
-                    and r["listing_status"] != "draft"
-                    and r["id"] not in ids):
-                ids.append(r["id"])
+        # Default seat is not an earned right: retirement closes it
+        # for everyone who has not communicated / holds no ticket
+        # (new users must not auto-gain a retired pen pal).
         for r in rows:
             if r["character_id"] not in ids:
                 ids.append(r["character_id"])
@@ -7145,7 +7205,7 @@ def unlocked_character_ids(device_id: str, plan: str = "free") -> list[str]:
         return ids
     ids = [r["id"] for r in roster
            if r["unlocked_by_default"]
-           and r["listing_status"] != "draft"]
+           and r["listing_status"] == "ready"]
     for r in rows:
         # Choice grants are subscription-scoped: after expiry they
         # re-lock unless actually written to (communicated arm

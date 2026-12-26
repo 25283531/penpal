@@ -391,9 +391,9 @@ def test_unpublished_character_not_writable():
 
 
 def test_retired_rights_survive_premium_upgrade():
-    """Retired + default seat / member-choice / points ticket:
-    upgrading to premium must not drop rights held on a lower
-    tier (review P1: premium branch skipped unlocks/default)."""
+    """Retired + member-choice / points ticket: upgrading to
+    premium must not drop earned rights. The default seat is NOT
+    earned — retirement closes it (no auto-gain for new users)."""
     _archive_setup()
     tok, device_id = _registered()
     _subscribe(device_id, "member")
@@ -405,12 +405,16 @@ def test_retired_rights_survive_premium_upgrade():
             conn.execute(
                 "UPDATE characters SET listing_status = 'retired'"
                 " WHERE id IN (?, ?, ?)", retired)
-        for cid in retired:
-            assert cid in database.unlocked_character_ids(
-                device_id, "member")
+        member_unlocked = database.unlocked_character_ids(
+            device_id, "member")
+        assert "US01" not in member_unlocked  # default seat closed
+        for cid in ("US02", "US03"):
+            assert cid in member_unlocked
         _subscribe(device_id, "premium")
         unlocked = database.unlocked_character_ids(device_id, "premium")
-        for cid in retired:
+        assert "US01" not in unlocked
+        assert _char(tok, "US01")["can_write"] is False
+        for cid in ("US02", "US03"):
             assert cid in unlocked
             fields = _char(tok, cid)
             assert fields["unlocked"] is True
@@ -591,7 +595,9 @@ def test_admin_character_entry_draft_then_ready(admin_client):
     r = admin_client.put("/api/v1/admin/characters/ZZ01", json={
         "name_en": "Test Pen Pal", "occupation_en": "Gardener",
         "city_en": "Test City", "motto_en": "Slowly",
-        "personality_en": "Gentle", "writing_style_en": "Short lines"})
+        "personality_en": "Gentle", "writing_style_en": "Short lines",
+        "boundaries_en": "Confidant, never a lover",
+        "life_history_en": "A settled life story."})
     assert r.status_code == 200, r.text
     r = admin_client.post(f"/api/v1/admin/issues/{draft_id}/validate")
     assert r.json()["valid"] is True, r.text
@@ -604,3 +610,103 @@ def test_admin_issues_require_login():
     assert fresh.get("/api/v1/admin/issues").status_code == 401
     assert fresh.post("/api/v1/admin/characters",
                       json={}).status_code in (401, 422)
+
+
+def test_retired_no_new_choice_ticket():
+    """Member/premium without an existing right cannot newly open
+    a retired pen pal; no ticket row is written; can_open_now
+    agrees. Existing ticket still opens (early return)."""
+    _archive_setup()  # US02 archive
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE characters SET listing_status = 'retired'"
+            " WHERE id = 'US02'")
+    try:
+        for tier in ("member", "premium"):
+            tok, device_id = _registered()
+            _subscribe(device_id, tier)
+            fields = _char(tok, "US02")
+            assert fields["can_open_now"] is False
+            assert fields["open_paths"]["member_choice"] is False
+            r = client.post("/api/v1/unlocks/US02/open",
+                            headers=_auth(tok))
+            assert r.status_code == 403, r.text
+            assert r.json()["code"] == "character_retired"
+            assert "US02" not in database.unlock_sources(device_id)
+            assert _send(tok, "US02").status_code == 403
+        # Existing points ticket survives retirement + /open.
+        tok, device_id = _registered()
+        _subscribe(device_id, "member")
+        database.grant_unlock(device_id, "US02", "points_or_referral")
+        r = client.post("/api/v1/unlocks/US02/open", headers=_auth(tok))
+        assert r.status_code == 200, r.text
+        assert _char(tok, "US02")["can_write"] is True
+    finally:
+        with database.connect() as conn:
+            conn.execute(
+                "UPDATE characters SET listing_status = 'ready'"
+                " WHERE id = 'US02'")
+
+
+def test_unpublished_can_open_now_false_and_current_roster_retired():
+    _clear_issues()
+    _insert_issue(0, ROSTER_B)  # US02 unpublished, US01 current
+    tok, device_id = _registered()
+    _subscribe(device_id, "member")
+    fields = _char(tok, "US02")
+    assert fields["issue_status"] == "unpublished"
+    assert fields["can_open_now"] is False
+    # Retired current-roster pen pal leaves the current roster.
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE characters SET listing_status = 'retired'"
+            " WHERE id = 'US01'")
+    try:
+        body = client.get("/api/v1/issues/current",
+                          headers=_auth(tok)).json()
+        assert "US01" not in [c["id"] for c in body["characters"]]
+    finally:
+        with database.connect() as conn:
+            conn.execute(
+                "UPDATE characters SET listing_status = 'ready'"
+                " WHERE id = 'US01'")
+
+
+def test_publish_vs_update_race_roster_immutable():
+    """Concurrent publish + roster edit: whichever wins, a
+    published issue's roster is one consistent version and a
+    later edit is refused (TOCTOU)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    _clear_issues()
+    _insert_issue(0, ROSTER_B, inaugural=True)
+    key, starts, ends = _month(1)
+    draft = database.create_issue(
+        key, f"{key}号", starts.isoformat(), ends.isoformat(),
+        ROSTER_A)
+
+    def publish():
+        try:
+            return ("pub", database.publish_issue(draft["id"])["status"])
+        except database.IssueValidationError as e:
+            return ("pub-err", e.problems)
+
+    def edit():
+        try:
+            database.update_issue(draft["id"], character_ids=ROSTER_B)
+            return ("edit", "ok")
+        except database.IssueValidationError as e:
+            return ("edit-err", e.problems)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda f: f(), [publish, edit]))
+    final = database.get_issue(draft["id"])
+    if final["status"] == "published":
+        # Roster is exactly the version that was validated.
+        assert final["character_ids"] in (ROSTER_A, ROSTER_B)
+        try:
+            database.update_issue(draft["id"], character_ids=ROSTER_A)
+            raise AssertionError("published roster edit must fail")
+        except database.IssueValidationError:
+            pass
+    assert results  # both completed without deadlock

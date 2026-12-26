@@ -282,6 +282,9 @@ def test_can_open_now_reflects_member_choice_quota():
             "sources": {}, "communicated": set(),
             "entitled": [], "points": 0,
             "member_choice_remaining": remaining,
+            # Published (archive) pen pal: unpublished/retired
+            # have no choice path at all (monthly-issue review).
+            "issue_status": {"HK01": {"issue_status": "archive"}},
         })
 
     for remaining in (3, 1):

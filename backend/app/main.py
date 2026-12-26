@@ -646,6 +646,8 @@ def _character_unlock_fields(char: dict, ctx: dict) -> dict:
             and char.get("listing_status") not in ("draft", "retired")))
     member_choice_available = bool(
         not unlocked
+        and issue_status != "unpublished"
+        and char.get("listing_status") not in ("draft", "retired")
         and ctx["tier"]["can_choose_open"]
         and (ctx["plan"] == "premium"
              or (remaining is not None and remaining > 0)))
@@ -1641,7 +1643,8 @@ def current_issue(lang: str | None = None,
         return [_public_character_for(chars[cid], ctx, lang=lang)
                 for cid in issue["character_ids"]
                 if cid in chars and cid not in exclude
-                and chars[cid].get("listing_status") != "draft"]
+                and chars[cid].get("listing_status")
+                not in ("draft", "retired")]
 
     current_ids = set(current["character_ids"]) if current else set()
     return {
@@ -2307,6 +2310,12 @@ def open_character(character_id: str,
             "this pen pal has not been published in an issue yet")
     if character_id in database.unlocked_character_ids(device_id, plan):
         return _public_character_for(char, _unlock_context(device_id))
+    if char.get("listing_status") == "retired":
+        # Retired: existing contact/ticket returned above; no NEW
+        # member/premium choice ticket may reopen them (P1).
+        raise ApiError(
+            403, "character_retired",
+            "this pen pal has retired and cannot be newly opened")
     if plan not in ("member", "premium"):
         raise ApiError(
             403, "member_required_for_early_open",
