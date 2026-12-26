@@ -644,9 +644,12 @@ def _character_unlock_fields(char: dict, ctx: dict) -> dict:
             unlocked and not premium_only_unpublished) or (
             issue_status in ("current", "grace")
             and char.get("listing_status") not in ("draft", "retired")))
+    # Choice tickets only redeem archive pen pals: current/grace
+    # listing already grants write access, so offering a choice
+    # there would burn member quota for nothing (review P2).
     member_choice_available = bool(
         not unlocked
-        and issue_status != "unpublished"
+        and issue_status == "archive"
         and char.get("listing_status") not in ("draft", "retired")
         and ctx["tier"]["can_choose_open"]
         and (ctx["plan"] == "premium"
@@ -2309,6 +2312,11 @@ def open_character(character_id: str,
             403, "character_not_in_current_issue",
             "this pen pal has not been published in an issue yet")
     if character_id in database.unlocked_character_ids(device_id, plan):
+        return _public_character_for(char, _unlock_context(device_id))
+    if (issue.get("issue_status") in ("current", "grace")
+            and char.get("listing_status") not in ("draft", "retired")):
+        # Already writable via this issue's listing: return as-is,
+        # no member/premium choice ticket, no quota consumed (P2).
         return _public_character_for(char, _unlock_context(device_id))
     if char.get("listing_status") == "retired":
         # Retired: existing contact/ticket returned above; no NEW

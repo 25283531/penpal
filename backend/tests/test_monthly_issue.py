@@ -710,3 +710,55 @@ def test_publish_vs_update_race_roster_immutable():
         except database.IssueValidationError:
             pass
     assert results  # both completed without deadlock
+
+
+def test_current_grace_no_choice_ticket_or_quota():
+    """Current/grace listing already grants writing: can_open_now
+    false and /open writes no member/premium choice ticket and
+    consumes no quota. Archive still redeems via member choice."""
+    # current: US02 in current roster A
+    _clear_issues()
+    _insert_issue(0, ROSTER_A)
+    for tier in ("member", "premium"):
+        tok, device_id = _registered()
+        _subscribe(device_id, tier)
+        fields = _char(tok, "US02")
+        assert fields["issue_status"] == "current"
+        assert fields["can_write"] is True
+        assert fields["can_open_now"] is False
+        assert fields["open_paths"]["member_choice"] is False
+        before = database.member_choice_remaining(device_id)
+        r = client.post("/api/v1/unlocks/US02/open", headers=_auth(tok))
+        assert r.status_code == 200, r.text
+        assert "US02" not in database.unlock_sources(device_id)
+        assert database.member_choice_remaining(device_id) == before
+    # grace: US02 in grace window
+    _clear_issues()
+    now = database.issue_now()
+    ends = now - timedelta(days=1)
+    _insert_issue(-1, ROSTER_A, starts=ends - timedelta(days=30),
+                  ends=ends)
+    for tier in ("member", "premium"):
+        tok, device_id = _registered()
+        _subscribe(device_id, tier)
+        fields = _char(tok, "US02")
+        assert fields["issue_status"] == "grace"
+        assert fields["can_write"] is True
+        assert fields["can_open_now"] is False
+        before = database.member_choice_remaining(device_id)
+        r = client.post("/api/v1/unlocks/US02/open", headers=_auth(tok))
+        assert r.status_code == 200, r.text
+        assert "US02" not in database.unlock_sources(device_id)
+        assert database.member_choice_remaining(device_id) == before
+    # archive: member choice still works and consumes quota
+    _archive_setup()
+    tok, device_id = _registered()
+    _subscribe(device_id, "member")
+    fields = _char(tok, "US02")
+    assert fields["issue_status"] == "archive"
+    assert fields["can_open_now"] is True
+    before = database.member_choice_remaining(device_id)
+    r = client.post("/api/v1/unlocks/US02/open", headers=_auth(tok))
+    assert r.status_code == 200, r.text
+    assert database.unlock_sources(device_id)["US02"] == "member_choice"
+    assert database.member_choice_remaining(device_id) == before - 1
