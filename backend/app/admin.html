@@ -433,7 +433,32 @@
         <p class="muted">每位人物回信时长期遵守的交流方式，注入回信上下文。清空保存即恢复种子定稿。</p>
         <div id="characters-list"></div>
 
-        <h3><span class="no">三</span>活动管理</h3>
+        <h3><span class="no">三</span>月度征友启事（刊期编排）</h3>
+        <p class="muted">每月一期、统一阵容，每期 10–12 人且 Ari（AI01）常驻；换刊后上一期有 7 天补寄期。复刊：每人每年最多 3 期、两次刊登至少间隔 2 期（创刊号不计）。发布前先点「校验」，问题清单一次看全。已发布刊期的阵容不可改。</p>
+        <div id="issues-list"></div>
+        <label>刊号（YYYY-MM）</label><input type="text" id="new-issue-key" placeholder="2027-02">
+        <label>刊名</label><input type="text" id="new-issue-title" placeholder="2027年2月号">
+        <label>生效（当月 1 日 00:00，Asia/Shanghai）</label><input type="text" id="new-issue-starts" placeholder="2027-02-01T00:00:00+08:00">
+        <label>结束（次月 1 日 00:00）</label><input type="text" id="new-issue-ends" placeholder="2027-03-01T00:00:00+08:00">
+        <label>阵容（人物 ID，逗号/空格分隔，含 AI01）</label><textarea id="new-issue-chars" rows="2" placeholder="US01, UK02, CA03, AU02, SG02, TW01, HK01, US04, UK03, AI01"></textarea>
+        <label>其中新刊登（可选）</label><input type="text" id="new-issue-new" placeholder="US04">
+        <br><button class="btn" id="new-issue-btn">创建草稿</button>
+
+        <h3><span class="no">四</span>新增人物（人物库）</h3>
+        <p class="muted">新建默认草稿（draft），用户看不到；双语档案定稿、照片就绪后在上方人物列表改为 ready，才能排进刊期。照片文件仍随镜像/数据卷发布，这里只管状态门。</p>
+        <label>ID（如 US07）</label><input type="text" id="new-char-id">
+        <label>姓名 / Name</label><input type="text" id="new-char-name"><input type="text" id="new-char-name-en" placeholder="English name">
+        <label>性别</label><input type="text" id="new-char-gender" placeholder="女 / 男">
+        <label>职业 / Occupation</label><input type="text" id="new-char-occ"><input type="text" id="new-char-occ-en" placeholder="Occupation (EN)">
+        <label>城市 / City</label><input type="text" id="new-char-city"><input type="text" id="new-char-city-en" placeholder="City (EN)">
+        <label>宣言 / Motto</label><input type="text" id="new-char-motto"><input type="text" id="new-char-motto-en" placeholder="Motto (EN)">
+        <label>性格 / Personality</label><textarea id="new-char-personality" rows="2"></textarea><textarea id="new-char-personality-en" rows="2" placeholder="Personality (EN)"></textarea>
+        <label>写信风格 / Writing style</label><textarea id="new-char-style" rows="2"></textarea><textarea id="new-char-style-en" rows="2" placeholder="Writing style (EN)"></textarea>
+        <label>边界（知己，非恋人）</label><textarea id="new-char-boundaries" rows="2"></textarea>
+        <label>人生经历（定稿）</label><textarea id="new-char-life" rows="3"></textarea>
+        <br><button class="btn" id="new-char-btn">创建人物（草稿）</button>
+
+        <h3><span class="no">五</span>活动管理</h3>
         <div id="activities-list"></div>
         <label>标题</label><input type="text" id="new-act-title">
         <label>内容</label><textarea id="new-act-body"></textarea>
@@ -758,9 +783,12 @@ async function loadOps() {
 async function loadCharacters() {
   const chars = await api("/api/v1/admin/characters");
   $("characters-list").innerHTML = chars.map(c =>
-    `<div class="item char-item"><div class="char-head"><b>${esc(c.id)} · ${esc(c.name)}</b> <span class="muted">${esc(c.occupation || "")}</span></div>` +
+    `<div class="item char-item"><div class="char-head"><b>${esc(c.id)} · ${esc(c.name)}</b> <span class="muted">${esc(c.occupation || "")} · ${esc(c.listing_status || "ready")} · 照片 ${esc(c.photo_status || "")}</span></div>` +
     `<textarea id="ip-${esc(c.id)}" rows="2" maxlength="500">${esc(c.interaction_personality)}</textarea>` +
-    `<button class="btn" data-ip-save="${esc(c.id)}">保存</button></div>`
+    `<button class="btn" data-ip-save="${esc(c.id)}">保存</button> ` +
+    `<button class="btn secondary" data-listing="${esc(c.id)}:ready">设为 ready</button> ` +
+    `<button class="btn secondary" data-listing="${esc(c.id)}:draft">设为草稿</button> ` +
+    `<button class="btn secondary" data-listing="${esc(c.id)}:retired">退役</button></div>`
   ).join("") || `<p class="muted">暂无人物</p>`;
   document.querySelectorAll("[data-ip-save]").forEach(b => b.addEventListener("click", async () => {
     const id = b.getAttribute("data-ip-save");
@@ -769,6 +797,49 @@ async function loadCharacters() {
         { method: "PUT", body: JSON.stringify({ text: $("ip-" + id).value }) });
       toast("已保存 " + id);
     } catch (e) { toast("保存失败：" + e.message); }
+  }));
+  document.querySelectorAll("[data-listing]").forEach(b => b.addEventListener("click", async () => {
+    const [id, status] = b.getAttribute("data-listing").split(":");
+    try {
+      await api(`/api/v1/admin/characters/${id}`,
+        { method: "PUT", body: JSON.stringify({ listing_status: status }) });
+      toast(id + " → " + status); await loadCharacters();
+    } catch (e) { toast("更新失败：" + e.message); }
+  }));
+}
+
+async function loadIssues() {
+  const issues = await api("/api/v1/admin/issues");
+  $("issues-list").innerHTML = issues.map(i =>
+    `<div class="item"><b>${esc(i.issue_key)} · ${esc(i.title)}</b> ` +
+    `<span class="muted">${esc(i.status)} / ${esc(i.phase)} · ${i.character_count} 人 · ${esc(i.starts_at)} → ${esc(i.ends_at)}（补寄至 ${esc(i.grace_until)}）</span>` +
+    `<div class="muted">${esc((i.character_ids || []).join(", "))}</div>` +
+    (i.status === "draft"
+      ? `<button class="btn secondary small" data-issue-validate="${i.id}">校验</button> ` +
+        `<button class="btn small" data-issue-publish="${i.id}">发布</button> ` +
+        `<button class="btn secondary small" data-issue-delete="${i.id}">删除草稿</button>`
+      : `<button class="btn secondary small" data-issue-validate="${i.id}">校验</button>`) +
+    `</div>`
+  ).join("") || `<p class="muted">暂无刊期</p>`;
+  document.querySelectorAll("[data-issue-validate]").forEach(b => b.addEventListener("click", async () => {
+    try {
+      const r = await api(`/api/v1/admin/issues/${b.getAttribute("data-issue-validate")}/validate`, { method: "POST" });
+      toast(r.valid ? ("校验通过" + (r.warnings.length ? "（提醒：" + r.warnings.join("；") + "）" : ""))
+                    : ("校验未通过：" + r.problems.join("；")));
+    } catch (e) { toast("校验失败：" + e.message); }
+  }));
+  document.querySelectorAll("[data-issue-publish]").forEach(b => b.addEventListener("click", async () => {
+    try {
+      const r = await api(`/api/v1/admin/issues/${b.getAttribute("data-issue-publish")}/publish`, { method: "POST" });
+      toast("已发布 " + r.issue_key + ((r.warnings || []).length ? "（提醒：" + r.warnings.join("；") + "）" : ""));
+      await loadIssues();
+    } catch (e) { toast("发布失败：" + e.message); }
+  }));
+  document.querySelectorAll("[data-issue-delete]").forEach(b => b.addEventListener("click", async () => {
+    try {
+      await api(`/api/v1/admin/issues/${b.getAttribute("data-issue-delete")}`, { method: "DELETE" });
+      toast("草稿已删除"); await loadIssues();
+    } catch (e) { toast("删除失败：" + e.message); }
   }));
 }
 
@@ -790,6 +861,7 @@ async function loadAll() {
   await loadStoreConfig();
   await loadOps();
   await loadCharacters();
+  await loadIssues();
   await loadKeyStatus();
   await loadLetters();
   await loadAudit();
@@ -946,6 +1018,32 @@ document.querySelectorAll("#tabs button").forEach(b => b.addEventListener("click
 }));
 $("new-msg-btn").addEventListener("click", async () => {
   try { await api("/api/v1/admin/messages", { method: "POST", body: JSON.stringify({ title: $("new-msg-title").value, body: $("new-msg-body").value }) }); toast("已创建"); await loadAll(); } catch (e) { toast("创建失败：" + e.message); }
+});
+const splitIds = v => v.split(/[\s,，]+/).map(x => x.trim().toUpperCase()).filter(Boolean);
+$("new-issue-btn").addEventListener("click", async () => {
+  try {
+    await api("/api/v1/admin/issues", { method: "POST", body: JSON.stringify({
+      issue_key: $("new-issue-key").value.trim(), title: $("new-issue-title").value.trim(),
+      starts_at: $("new-issue-starts").value.trim(), ends_at: $("new-issue-ends").value.trim(),
+      character_ids: splitIds($("new-issue-chars").value),
+      new_character_ids: splitIds($("new-issue-new").value) }) });
+    toast("草稿已创建，先校验再发布"); await loadIssues();
+  } catch (e) { toast("创建失败：" + e.message); }
+});
+$("new-char-btn").addEventListener("click", async () => {
+  const v = id => $(id).value.trim();
+  try {
+    await api("/api/v1/admin/characters", { method: "POST", body: JSON.stringify({
+      id: v("new-char-id").toUpperCase(), name: v("new-char-name"), name_en: v("new-char-name-en") || null,
+      gender: v("new-char-gender"), occupation: v("new-char-occ"), occupation_en: v("new-char-occ-en") || null,
+      city: v("new-char-city") || null, city_en: v("new-char-city-en") || null,
+      motto: v("new-char-motto") || null, motto_en: v("new-char-motto-en") || null,
+      personality: v("new-char-personality"), personality_en: v("new-char-personality-en") || null,
+      writing_style: v("new-char-style"), writing_style_en: v("new-char-style-en") || null,
+      boundaries: v("new-char-boundaries"), life_history: v("new-char-life"),
+      listing_status: "draft", photo_status: "pending" }) });
+    toast("人物草稿已创建"); await loadCharacters();
+  } catch (e) { toast("创建失败：" + e.message); }
 });
 $("new-act-btn").addEventListener("click", async () => {
   try { await api("/api/v1/admin/activities", { method: "POST", body: JSON.stringify({ title: $("new-act-title").value, body: $("new-act-body").value }) }); toast("已创建"); await loadAll(); } catch (e) { toast("创建失败：" + e.message); }

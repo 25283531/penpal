@@ -45,7 +45,14 @@ data class CharacterEntity(
     val unlockState: String? = null,
     val unlockSource: String? = null,
     val canOpenNow: Boolean? = null,
-    val openPathsJson: String? = null
+    val openPathsJson: String? = null,
+    // Monthly issue state, cached exactly as served.
+    val issueStatus: String? = null,
+    val issueKey: String? = null,
+    val isNewInIssue: Boolean? = null,
+    val isResident: Boolean? = null,
+    val communicated: Boolean? = null,
+    val canWrite: Boolean? = null
 )
 
 @Entity(tableName = "letters")
@@ -120,6 +127,8 @@ interface LetterDao {
 
 // ---------- Database ----------
 
+// v6 adds monthly-issue state (issueStatus / canWrite / communicated)
+// to the character cache (destructive migration as before).
 // v5 adds P2 photo layers / enclosed photo / unlock state / postmark
 // places to the cache (destructive migration as before: rebuilt from
 // the server on next refresh).
@@ -134,7 +143,7 @@ interface LetterDao {
 // user_read_at / character_read_at / expected_reply_at /
 // delivery_stage(_text). Pre-release app: destructive migration is fine
 // (the cache is rebuilt from the server on next refresh).
-@Database(entities = [CharacterEntity::class, LetterEntity::class], version = 5, exportSchema = false)
+@Database(entities = [CharacterEntity::class, LetterEntity::class], version = 6, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun characterDao(): CharacterDao
     abstract fun letterDao(): LetterDao

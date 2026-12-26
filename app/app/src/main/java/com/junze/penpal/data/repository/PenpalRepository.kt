@@ -590,7 +590,13 @@ class PenpalRepository(
         unlockState = unlockState,
         unlockSource = unlockSource,
         canOpenNow = canOpenNow,
-        openPathsJson = openPaths?.let { cacheGson.toJson(it) }
+        openPathsJson = openPaths?.let { cacheGson.toJson(it) },
+        issueStatus = issueStatus,
+        issueKey = issueKey,
+        isNewInIssue = isNewInIssue,
+        isResident = isResident,
+        communicated = communicated,
+        canWrite = canWrite
     )
 
     private fun CharacterEntity.toDto(): CharacterDto {
@@ -630,6 +636,12 @@ class PenpalRepository(
             unlockState = unlockState,
             unlockSource = unlockSource,
             canOpenNow = canOpenNow,
+            issueStatus = issueStatus,
+            issueKey = issueKey,
+            isNewInIssue = isNewInIssue,
+            isResident = isResident,
+            communicated = communicated,
+            canWrite = canWrite,
             openPaths = openPathsJson?.let { json ->
                 runCatching {
                     cacheGson.fromJson(json, OpenPathsDto::class.java)

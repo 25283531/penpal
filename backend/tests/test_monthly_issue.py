@@ -1,0 +1,527 @@
+"""Monthly issue (月度征友启事): inaugural seed, current/grace/archive
+write gate (server-enforced), archive cards vs premium full detail,
+redeem via the existing unlock paths (points/invite permanent,
+member/premium choice re-locks uncommunicated), admin CRUD + publish
+validation, admin character entry.
+
+Issue rows are global state, so every test snapshots and restores
+them (and any character it created) — other suites must see the
+seeded inaugural issue exactly as before.
+"""
+import hashlib
+import os
+import tempfile
+import uuid
+from datetime import datetime, timedelta, timezone
+
+os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="penpal-issue-test-")
+os.environ["JWT_SECRET"] = "test-secret"
+
+import pytest  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+from app import admin, billing, database  # noqa: E402
+from app.main import app  # noqa: E402
+
+database.init_db()
+client = TestClient(app)
+
+ROSTER_A = ["US02", "US03", "UK02", "CA02", "AU02",
+            "SG02", "TW01", "HK01", "US04", "AI01"]
+ROSTER_B = ["US01", "UK01", "CA01", "AU01", "SG01",
+            "US05", "UK03", "CA03", "AU03", "AI01"]
+
+
+@pytest.fixture(autouse=True)
+def restore_issues():
+    with database.connect() as conn:
+        issues = [dict(r) for r in conn.execute("SELECT * FROM issues")]
+        roster = [dict(r) for r in conn.execute(
+            "SELECT * FROM issue_characters")]
+        char_ids = {r[0] for r in conn.execute("SELECT id FROM characters")}
+    yield
+    with database.connect() as conn:
+        conn.execute("DELETE FROM issue_characters")
+        conn.execute("DELETE FROM issues")
+        for row in issues:
+            cols = ", ".join(row)
+            conn.execute(
+                f"INSERT INTO issues ({cols})"
+                f" VALUES ({', '.join('?' * len(row))})",
+                tuple(row.values()))
+        for row in roster:
+            cols = ", ".join(row)
+            conn.execute(
+                f"INSERT INTO issue_characters ({cols})"
+                f" VALUES ({', '.join('?' * len(row))})",
+                tuple(row.values()))
+        for cid in {r[0] for r in conn.execute(
+                "SELECT id FROM characters")} - char_ids:
+            conn.execute("DELETE FROM unlocks WHERE character_id = ?",
+                         (cid,))
+            conn.execute("DELETE FROM characters WHERE id = ?", (cid,))
+
+
+@pytest.fixture()
+def admin_client():
+    database.set_setting("admin.password_hash",
+                         admin.hash_password("issue-test-password"))
+    r = client.post("/api/v1/admin/login",
+                    json={"password": "issue-test-password"})
+    assert r.status_code == 200, r.text
+    yield client
+    database.set_setting("admin.password_hash", "")
+    with database.connect() as conn:
+        conn.execute("DELETE FROM admin_sessions")
+
+
+def _auth(token):
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _registered():
+    from app import email_auth
+
+    token, code, _png = email_auth.create_captcha()
+    r = client.post("/api/v1/auth/register", json={
+        "email": f"issue-{uuid.uuid4().hex[:10]}@example.com",
+        "password": "password123", "birth_date": "1996-06-15",
+        "display_name": "阿辉",
+        "captcha_token": token, "captcha_text": code,
+    })
+    assert r.status_code == 200, r.text
+    return r.json()["token"], r.json()["device_id"]
+
+
+def _subscribe(device_id, tier, expired=False):
+    database.upsert_subscription(
+        device_id=device_id, platform="google",
+        product_id=f"penpal_{tier}_monthly", tier=tier,
+        purchase_token_hash=hashlib.sha256(
+            f"issue-{device_id}-{tier}".encode()).hexdigest(),
+        original_transaction_id=None,
+        status="expired" if expired else "active",
+        expires_at=(datetime.now(timezone.utc)
+                    + timedelta(days=-1 if expired else 30)).isoformat(),
+        auto_renew=not expired,
+    )
+    assert billing.current_tier(device_id) == ("free" if expired else tier)
+
+
+def _month(offset):
+    now = database.issue_now()
+    total = now.year * 12 + (now.month - 1) + offset
+    year, month = total // 12, total % 12 + 1
+    starts, ends = database._month_window(year, month)
+    return f"{year:04d}-{month:02d}", starts, ends
+
+
+def _insert_issue(offset, roster, title=None, inaugural=False,
+                  starts=None, ends=None):
+    key, m_starts, m_ends = _month(offset)
+    starts = starts or m_starts
+    ends = ends or m_ends
+    with database.connect() as conn:
+        cur = conn.execute(
+            "INSERT INTO issues (issue_key, title, status, starts_at,"
+            " ends_at, grace_until, is_inaugural, published_at,"
+            " created_at, updated_at) VALUES (?, ?, 'published', ?, ?,"
+            " ?, ?, ?, ?, ?)",
+            (key, title or f"{key}号", starts.isoformat(),
+             ends.isoformat(),
+             (ends + timedelta(days=7)).isoformat(),
+             1 if inaugural else 0, database._now_iso(),
+             database._now_iso(), database._now_iso()))
+        for i, cid in enumerate(roster):
+            conn.execute(
+                "INSERT INTO issue_characters"
+                " (issue_id, character_id, sort_order, is_new)"
+                " VALUES (?, ?, ?, 0)", (cur.lastrowid, cid, i))
+    return cur.lastrowid
+
+
+def _clear_issues():
+    with database.connect() as conn:
+        conn.execute("DELETE FROM issue_characters")
+        conn.execute("DELETE FROM issues")
+
+
+def _archive_setup():
+    """US02 only in a past issue; current issue is roster B."""
+    _clear_issues()
+    _insert_issue(-2, ROSTER_A)
+    _insert_issue(0, ROSTER_B)
+
+
+def _send(token, cid):
+    return client.post("/api/v1/letters",
+                       json={"character_id": cid,
+                             "text": "你好，我想和你通信。"},
+                       headers=_auth(token))
+
+
+def _char(token, cid):
+    r = client.get(f"/api/v1/characters/{cid}", headers=_auth(token))
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+# ---------- inaugural seed ----------
+
+def test_inaugural_issue_seeded_current_month_all_21():
+    _clear_issues()
+    database.init_db()
+    database.init_db()  # idempotent
+    issues = database.list_issues()
+    assert len(issues) == 1
+    issue = issues[0]
+    key, _s, _e = _month(0)
+    assert issue["issue_key"] == key
+    assert issue["is_inaugural"] is True
+    assert issue["character_count"] == 21
+    assert database.issue_phase(issue) == "current"
+
+    tok, _device = _registered()
+    r = client.get("/api/v1/issues/current", headers=_auth(tok))
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["timezone"] == "Asia/Shanghai"
+    assert body["issue"]["issue_key"] == key
+    assert len(body["characters"]) == 21
+    us02 = [c for c in body["characters"] if c["id"] == "US02"][0]
+    # Current listing opens the first letter even though the legacy
+    # unlock ticket has not been earned yet.
+    assert us02["issue_status"] == "current"
+    assert us02["unlocked"] is False
+    assert us02["can_write"] is True
+    assert _send(tok, "US02").status_code == 201
+
+
+def test_current_issue_is_unified_for_everyone():
+    _archive_setup()
+    tok1, _ = _registered()
+    tok2, _ = _registered()
+    a = client.get("/api/v1/issues/current", headers=_auth(tok1)).json()
+    b = client.get("/api/v1/issues/current", headers=_auth(tok2)).json()
+    assert a["issue"]["character_ids"] == b["issue"]["character_ids"] \
+        == ROSTER_B
+    assert [c["id"] for c in a["characters"]] == ROSTER_B
+
+
+# ---------- archive gate + redeem paths ----------
+
+def test_archive_write_blocked_and_cards_for_free():
+    _archive_setup()
+    tok, _device = _registered()
+    fields = _char(tok, "US02")
+    assert fields["issue_status"] == "archive"
+    assert fields["can_write"] is False
+    assert fields["open_paths"]["archive_redeem"] is True
+
+    r = _send(tok, "US02")
+    assert r.status_code == 403, r.text
+    assert r.json()["code"] == "character_not_in_current_issue"
+
+    r = client.get("/api/v1/issues/archive", headers=_auth(tok))
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["access"] == "cards"
+    assert len(body["issues"]) == 1
+    card = [c for c in body["issues"][0]["characters"]
+            if c["id"] == "US02"][0]
+    assert card["detail_locked"] is True
+    assert card["name"] and card["city"] and card["occupation"]
+    assert card["motto"] and card["photo_url"]
+    assert "personality" not in card and "hobbies" not in card
+    # The character detail/list must not leak what the archive
+    # endpoint withholds.
+    assert fields["detail_locked"] is True
+    assert fields["personality"] is None
+    assert fields["hobbies"] == []
+    listed = [c for c in client.get(
+        "/api/v1/characters", headers=_auth(tok)).json()
+        if c["id"] == "US02"][0]
+    assert listed["detail_locked"] is True
+    assert listed["personality"] is None
+
+
+def test_archive_redeem_points_ticket_is_permanent():
+    _archive_setup()
+    tok, device_id = _registered()
+    # Points/invite entitlement materialises as this unlock source.
+    database.grant_unlock(device_id, "US02", "points_or_referral")
+    fields = _char(tok, "US02")
+    assert fields["can_write"] is True
+    assert _send(tok, "US02").status_code == 201
+
+
+def test_archive_redeem_member_choice_relocks_uncommunicated():
+    _archive_setup()
+    tok, device_id = _registered()
+    _subscribe(device_id, "member")
+    # Member still sees archive cards, not full detail.
+    body = client.get("/api/v1/issues/archive",
+                      headers=_auth(tok)).json()
+    assert body["access"] == "cards"
+    r = client.post("/api/v1/unlocks/US02/open", headers=_auth(tok))
+    assert r.status_code == 200, r.text
+    assert r.json()["can_write"] is True
+    # Downgrade before writing: the choice re-locks.
+    _subscribe(device_id, "member", expired=True)
+    assert _char(tok, "US02")["can_write"] is False
+    r = _send(tok, "US02")
+    assert r.status_code == 403
+    assert r.json()["code"] == "character_not_in_current_issue"
+
+
+def test_unpublished_cannot_be_redeemed_early():
+    _clear_issues()
+    _insert_issue(0, ROSTER_B)  # US02 never published
+    tok, device_id = _registered()
+    _subscribe(device_id, "member")
+    r = client.post("/api/v1/unlocks/US02/open", headers=_auth(tok))
+    assert r.status_code == 403, r.text
+    assert r.json()["code"] == "character_not_in_current_issue"
+    assert database.member_choice_remaining(device_id) == 3
+    # Premium access is archive access, not early access either.
+    _subscribe(device_id, "premium")
+    fields = _char(tok, "US02")
+    assert fields["can_write"] is False
+    assert _send(tok, "US02").status_code == 403
+
+
+def test_premium_full_archive_and_relock_uncommunicated():
+    _archive_setup()
+    tok, device_id = _registered()
+    _subscribe(device_id, "premium")
+    body = client.get("/api/v1/issues/archive",
+                      headers=_auth(tok)).json()
+    assert body["access"] == "full"
+    entry = [c for c in body["issues"][0]["characters"]
+             if c["id"] == "US02"][0]
+    assert entry["detail_locked"] is False
+    assert entry["personality"]
+    assert entry["can_write"] is True
+    # Premium -> free without writing: archive access is gone.
+    _subscribe(device_id, "premium", expired=True)
+    assert _char(tok, "US02")["can_write"] is False
+    assert _send(tok, "US02").status_code == 403
+
+
+def test_premium_can_write_archive():
+    _archive_setup()
+    tok, device_id = _registered()
+    _subscribe(device_id, "premium")
+    assert _send(tok, "US02").status_code == 201
+
+
+# ---------- grace + communicated ----------
+
+def test_grace_window_then_archive():
+    _clear_issues()
+    now = database.issue_now()
+    ends = now - timedelta(days=1)
+    starts = ends - timedelta(days=30)
+    _insert_issue(-1, ROSTER_A, starts=starts, ends=ends)
+    tok, _device = _registered()
+    fields = _char(tok, "US02")
+    assert fields["issue_status"] == "grace"
+    assert fields["can_write"] is True
+    body = client.get("/api/v1/issues/current", headers=_auth(tok)).json()
+    assert body["issue"] is None
+    assert body["grace_issue"]["phase"] == "grace"
+    assert "US02" in [c["id"] for c in body["grace_characters"]]
+    assert _send(tok, "US02").status_code == 201
+
+    # After grace_until the same listing is archive-only.
+    tok2, _ = _registered()
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE issues SET grace_until = ?",
+            ((now - timedelta(hours=1)).isoformat(),))
+    assert _char(tok2, "US02")["issue_status"] == "archive"
+    assert _send(tok2, "US02").status_code == 403
+
+
+def test_communicated_contact_survives_archive_and_downgrade():
+    _clear_issues()
+    _insert_issue(0, ROSTER_A)
+    tok, device_id = _registered()
+    _subscribe(device_id, "member")
+    assert _send(tok, "US02").status_code == 201
+    # Issue ends, subscription ends: the contact stays.
+    _archive_setup()
+    _subscribe(device_id, "member", expired=True)
+    fields = _char(tok, "US02")
+    assert fields["issue_status"] == "archive"
+    assert fields["communicated"] is True
+    assert fields["can_write"] is True
+    # Reply + backdate so turn-taking/daily cap do not mask the gate.
+    database.create_reply_letter(device_id, "US02", "回信，慢慢读。")
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE letters SET created_at = ?, status = 'replied'"
+            " WHERE device_id = ? AND direction = 'user'",
+            ((datetime.now(timezone.utc)
+              - timedelta(days=2)).isoformat(), device_id))
+    assert _send(tok, "US02").status_code == 201
+
+
+def test_unpublished_character_not_writable():
+    _clear_issues()
+    _insert_issue(0, ROSTER_B)  # US02 never listed
+    tok, _device = _registered()
+    fields = _char(tok, "US02")
+    assert fields["issue_status"] == "unpublished"
+    assert fields["can_write"] is False
+    assert _send(tok, "US02").status_code == 403
+
+
+# ---------- admin CRUD / publish validation ----------
+
+def _issue_payload(offset, roster):
+    key, starts, ends = _month(offset)
+    return {"issue_key": key, "title": f"{key}号",
+            "starts_at": starts.isoformat(),
+            "ends_at": ends.isoformat(),
+            "character_ids": roster, "new_character_ids": []}
+
+
+def test_admin_issue_crud_and_publish_validation(admin_client):
+    _clear_issues()
+    _insert_issue(0, ROSTER_B, inaugural=True)
+    # 9 pen pals: draft is fine, publish validation is not.
+    r = admin_client.post("/api/v1/admin/issues",
+                          json=_issue_payload(1, ROSTER_A[:9]))
+    assert r.status_code == 201, r.text
+    draft_id = r.json()["id"]
+    r = admin_client.post(f"/api/v1/admin/issues/{draft_id}/validate")
+    assert r.json()["valid"] is False
+    assert any("10-12" in p for p in r.json()["problems"])
+    r = admin_client.post(f"/api/v1/admin/issues/{draft_id}/publish")
+    assert r.status_code == 400
+    assert r.json()["code"] == "issue_invalid"
+    # Fix the roster (10 incl. resident Ari) and publish.
+    r = admin_client.put(f"/api/v1/admin/issues/{draft_id}",
+                         json={"character_ids": ROSTER_A})
+    assert r.status_code == 200, r.text
+    r = admin_client.post(f"/api/v1/admin/issues/{draft_id}/publish")
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "published"
+    assert r.json()["phase"] == "future"
+    # Published history is immutable / undeletable.
+    r = admin_client.put(f"/api/v1/admin/issues/{draft_id}",
+                         json={"character_ids": ROSTER_B})
+    assert r.status_code == 400
+    r = admin_client.delete(f"/api/v1/admin/issues/{draft_id}")
+    assert r.status_code == 400
+    # Duplicate month and unknown character are refused at create.
+    r = admin_client.post("/api/v1/admin/issues",
+                          json=_issue_payload(1, ROSTER_B))
+    assert r.status_code == 400
+    payload = _issue_payload(2, ROSTER_B + ["ZZ99"])
+    r = admin_client.post("/api/v1/admin/issues", json=payload)
+    assert r.status_code == 400
+    assert "ZZ99" in r.text
+
+
+def test_admin_publish_requires_ari_and_republish_gap(admin_client):
+    _clear_issues()
+    _insert_issue(0, ROSTER_A)
+    # No Ari.
+    roster = [c for c in ROSTER_B if c != "AI01"] + ["US02"]
+    r = admin_client.post("/api/v1/admin/issues",
+                          json=_issue_payload(1, roster))
+    draft_id = r.json()["id"]
+    problems = admin_client.post(
+        f"/api/v1/admin/issues/{draft_id}/validate").json()["problems"]
+    assert any("AI01" in p for p in problems)
+    admin_client.delete(f"/api/v1/admin/issues/{draft_id}")
+    # Same roster next month: republish gap blocks everyone but Ari.
+    r = admin_client.post("/api/v1/admin/issues",
+                          json=_issue_payload(1, ROSTER_A))
+    draft_id = r.json()["id"]
+    problems = admin_client.post(
+        f"/api/v1/admin/issues/{draft_id}/validate").json()["problems"]
+    assert any("gap of at least 2" in p for p in problems)
+    assert not any(p.startswith("AI01") for p in problems)
+
+
+def test_republish_year_cap():
+    _clear_issues()
+    year = database.issue_now().year
+    # Three appearances this year, spaced so only the cap can block.
+    for month in (1, 4, 7):
+        starts, ends = database._month_window(year, month)
+        with database.connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO issues (issue_key, title, status,"
+                " starts_at, ends_at, grace_until, is_inaugural,"
+                " published_at, created_at, updated_at) VALUES"
+                " (?, ?, 'published', ?, ?, ?, 0, ?, ?, ?)",
+                (f"{year}-{month:02d}", "x", starts.isoformat(),
+                 ends.isoformat(),
+                 (ends + timedelta(days=7)).isoformat(),
+                 database._now_iso(), database._now_iso(),
+                 database._now_iso()))
+            for i, cid in enumerate(ROSTER_A):
+                conn.execute(
+                    "INSERT INTO issue_characters"
+                    " (issue_id, character_id, sort_order, is_new)"
+                    " VALUES (?, ?, ?, 0)", (cur.lastrowid, cid, i))
+    starts, ends = database._month_window(year, 10)
+    draft = database.create_issue(
+        f"{year}-10", "十月号", starts.isoformat(), ends.isoformat(),
+        ROSTER_A)
+    problems, _warnings = database.validate_issue_publish(draft)
+    assert any("max 3 per year" in p for p in problems)
+
+
+def test_admin_character_entry_draft_then_ready(admin_client):
+    _clear_issues()
+    _insert_issue(0, ROSTER_B, inaugural=True)
+    payload = {
+        "id": "ZZ01", "name": "测试笔友", "gender": "女",
+        "occupation": "园艺师", "city": "测试市", "motto": "慢慢来",
+        "personality": "温和", "writing_style": "短句",
+        "boundaries": "知己，非恋人", "life_history": "定稿人生经历。",
+    }
+    r = admin_client.post("/api/v1/admin/characters", json=payload)
+    assert r.status_code == 201, r.text
+    assert r.json()["listing_status"] == "draft"
+    # Draft is invisible to users.
+    tok, _device = _registered()
+    ids = [c["id"] for c in client.get(
+        "/api/v1/characters", headers=_auth(tok)).json()]
+    assert "ZZ01" not in ids
+    assert client.get("/api/v1/characters/ZZ01",
+                      headers=_auth(tok)).status_code == 404
+    # Ready + photo ready, but bilingual fields missing: an issue
+    # listing ZZ01 cannot publish yet.
+    r = admin_client.put("/api/v1/admin/characters/ZZ01", json={
+        "listing_status": "ready", "photo_status": "ready"})
+    assert r.status_code == 200, r.text
+    roster = ["ZZ01"] + ROSTER_B[:8] + ["AI01"]
+    r = admin_client.post("/api/v1/admin/issues",
+                          json=_issue_payload(1, roster))
+    draft_id = r.json()["id"]
+    problems = admin_client.post(
+        f"/api/v1/admin/issues/{draft_id}/validate").json()["problems"]
+    assert any("ZZ01" in p and "_en" in p for p in problems)
+    # Complete the bilingual dossier: validation passes.
+    r = admin_client.put("/api/v1/admin/characters/ZZ01", json={
+        "name_en": "Test Pen Pal", "occupation_en": "Gardener",
+        "city_en": "Test City", "motto_en": "Slowly",
+        "personality_en": "Gentle", "writing_style_en": "Short lines"})
+    assert r.status_code == 200, r.text
+    r = admin_client.post(f"/api/v1/admin/issues/{draft_id}/validate")
+    assert r.json()["valid"] is True, r.text
+    r = admin_client.post(f"/api/v1/admin/issues/{draft_id}/publish")
+    assert r.status_code == 200, r.text
+
+
+def test_admin_issues_require_login():
+    fresh = TestClient(app)
+    assert fresh.get("/api/v1/admin/issues").status_code == 401
+    assert fresh.post("/api/v1/admin/characters",
+                      json={}).status_code in (401, 422)

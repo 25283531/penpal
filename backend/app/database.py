@@ -19,7 +19,11 @@ Tables:
   entitlement.
 - users: email accounts; birth_date likewise encrypted, NULL for
   legacy accounts (old accounts are never re-gated).
-- characters: seeded overseas 21 from app/characters.py (fixed text).
+- characters: seeded overseas 21 from app/characters.py (fixed text)
+  plus admin-created rows (listing_status draft/ready/retired).
+- issues / issue_characters: monthly pen-pal issue (统一刊物). Contacts
+  (letters), access (subscription tier) and tickets (unlocks) stay
+  separate; an issue only adds discovery/write access for its window.
 - relationships: one row per (device, character); status active/ended;
   ended_at + reconnect_until (+30 days). Ended rows stay user-visible
   for 30 days, then user-invisible; letters/memories stay encrypted
@@ -89,7 +93,16 @@ CHARACTERS_TABLE_SQL = """CREATE TABLE characters (
     photos TEXT,
     candid_photos TEXT,
     relationship TEXT NOT NULL DEFAULT '知己',
-    unlocked_by_default INTEGER NOT NULL DEFAULT 1
+    unlocked_by_default INTEGER NOT NULL DEFAULT 1,
+    listing_status TEXT NOT NULL DEFAULT 'ready',
+    name_en TEXT,
+    occupation_en TEXT,
+    city_en TEXT,
+    motto_en TEXT,
+    personality_en TEXT,
+    writing_style_en TEXT,
+    boundaries_en TEXT,
+    life_history_en TEXT
 )"""
 
 # ---- Batch 2 (B+J) memory schema: immutable revisions (定稿 §2.1) ----
@@ -397,7 +410,16 @@ CREATE TABLE IF NOT EXISTS characters (
     photos TEXT,
     candid_photos TEXT,
     relationship TEXT NOT NULL DEFAULT '知己',
-    unlocked_by_default INTEGER NOT NULL DEFAULT 1
+    unlocked_by_default INTEGER NOT NULL DEFAULT 1,
+    listing_status TEXT NOT NULL DEFAULT 'ready',
+    name_en TEXT,
+    occupation_en TEXT,
+    city_en TEXT,
+    motto_en TEXT,
+    personality_en TEXT,
+    writing_style_en TEXT,
+    boundaries_en TEXT,
+    life_history_en TEXT
 );
 CREATE TABLE IF NOT EXISTS relationships (
     device_id TEXT NOT NULL,
@@ -536,6 +558,32 @@ CREATE TABLE IF NOT EXISTS unlocks (
     created_at TEXT NOT NULL,
     PRIMARY KEY (device_id, character_id)
 );
+-- Monthly issue (月度征友启事): one unified roster for everyone.
+-- status: draft (admin only) / published (phase derived from the
+-- server clock: future / current / grace / archive). grace_until is
+-- always ends_at + 7 days, computed server-side, never client-set.
+CREATE TABLE IF NOT EXISTS issues (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    issue_key TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'draft',
+    starts_at TEXT NOT NULL,
+    ends_at TEXT NOT NULL,
+    grace_until TEXT NOT NULL,
+    is_inaugural INTEGER NOT NULL DEFAULT 0,
+    published_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS issue_characters (
+    issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+    character_id TEXT NOT NULL REFERENCES characters(id),
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    is_new INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (issue_id, character_id)
+);
+CREATE INDEX IF NOT EXISTS idx_issue_characters_character
+    ON issue_characters (character_id);
 CREATE TABLE IF NOT EXISTS referrals (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     inviter_device_id TEXT NOT NULL,
@@ -1004,6 +1052,7 @@ def init_db() -> None:
     _migrate_memory_revisions()
     _migrate_remove_domestic_characters()
     _seed_characters()
+    _seed_inaugural_issue()
     _migrate_enclosed_photos()
     _seed_content()
     # Deletion tombstones (定稿 §2.5): replay committed deletions
@@ -1107,6 +1156,15 @@ def _migrate_columns() -> None:
             ("motto", "TEXT"),
             ("photos", "TEXT"),
             ("candid_photos", "TEXT"),
+            ("listing_status", "TEXT NOT NULL DEFAULT 'ready'"),
+            ("name_en", "TEXT"),
+            ("occupation_en", "TEXT"),
+            ("city_en", "TEXT"),
+            ("motto_en", "TEXT"),
+            ("personality_en", "TEXT"),
+            ("writing_style_en", "TEXT"),
+            ("boundaries_en", "TEXT"),
+            ("life_history_en", "TEXT"),
         ],
         "memories": [
             ("disabled", "INTEGER NOT NULL DEFAULT 0"),
@@ -2944,7 +3002,9 @@ def _decode_character(row: dict) -> dict:
     # English seed fields live in characters.py (not DB columns): the
     # seed is their source of truth, attached on every read.
     for field, value in EN_FIELDS.get(row.get("id") or "", {}).items():
-        row[field] = value
+        if not row.get(field):
+            row[field] = value
+    row["listing_status"] = row.get("listing_status") or "ready"
     if seed and not row.get("interaction_personality"):
         row["interaction_personality"] = seed.get("interaction_personality")
     if seed:
@@ -2979,10 +3039,14 @@ def _decode_character(row: dict) -> dict:
     return row
 
 
-def list_characters() -> list[dict]:
+def list_characters(include_draft: bool = False) -> list[dict]:
     with connect() as conn:
         rows = conn.execute("SELECT * FROM characters ORDER BY id").fetchall()
-    return [_decode_character(dict(r)) for r in rows]
+    chars = [_decode_character(dict(r)) for r in rows]
+    if not include_draft:
+        # Draft characters are admin work-in-progress: never public.
+        chars = [c for c in chars if c.get("listing_status") != "draft"]
+    return chars
 
 
 def get_character(character_id: str) -> dict | None:
@@ -3004,6 +3068,602 @@ def update_character_interaction_personality(
         if cur.rowcount == 0:
             return None
     return get_character(character_id)
+
+
+
+
+# Admin character entry (人物库): new pen pals are created as drafts
+# and only become public / listable in an issue once an admin marks
+# them ready (publish validation then re-checks bilingual fields and
+# photo_status). Photo files themselves still ship with the image /
+# DATA_DIR pipeline — photo_status is the gate, not an upload here.
+CHARACTER_EDITABLE_FIELDS = (
+    "name", "name_en", "age", "gender", "occupation", "occupation_en",
+    "city", "city_en", "motto", "motto_en", "personality",
+    "personality_en", "writing_style", "writing_style_en",
+    "interaction_personality", "boundaries", "boundaries_en",
+    "life_history", "life_history_en", "photo_url", "photo_status",
+    "listing_status",
+)
+
+
+def create_character(fields: dict) -> dict:
+    cid = str(fields.get("id") or "").strip().upper()
+    problems = []
+    if not re.fullmatch(r"[A-Z]{2}\d{2}", cid):
+        problems.append("id must look like US07 (2 letters + 2 digits)")
+    for field in ("name", "gender", "occupation", "personality",
+                  "writing_style", "boundaries", "life_history"):
+        if not str(fields.get(field) or "").strip():
+            problems.append(f"{field} is required")
+    listing = fields.get("listing_status") or "draft"
+    if listing not in CHARACTER_LISTING_STATUSES:
+        problems.append(
+            f"listing_status must be one of {CHARACTER_LISTING_STATUSES}")
+    photo_status = fields.get("photo_status") or "pending"
+    if photo_status not in ("pending", "ready"):
+        problems.append("photo_status must be pending or ready")
+    if problems:
+        raise IssueValidationError(problems)
+    hobbies = fields.get("hobbies") or []
+    topics = fields.get("topics") or []
+    with connect() as conn:
+        if conn.execute("SELECT 1 FROM characters WHERE id = ?",
+                        (cid,)).fetchone():
+            raise IssueValidationError([f"character {cid} already exists"])
+        conn.execute(
+            "INSERT INTO characters (id, name, name_en, age, gender,"
+            " occupation, occupation_en, appearance, personality,"
+            " personality_en, hobbies, writing_style, writing_style_en,"
+            " interaction_personality, topics, boundaries,"
+            " boundaries_en, life_history, life_history_en, photo_prompt,"
+            " photo_url, photo_status, city, city_en, motto, motto_en,"
+            " photos, candid_photos, relationship, unlocked_by_default,"
+            " is_ai_persona, listing_status)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,"
+            "?,?,?,?,?,?,?)",
+            (cid, fields["name"].strip(),
+             (fields.get("name_en") or "").strip() or None,
+             fields.get("age"), fields["gender"].strip(),
+             fields["occupation"].strip(),
+             (fields.get("occupation_en") or "").strip() or None,
+             (fields.get("appearance") or "AI 生成人物照（定版），虚拟人物。"),
+             fields["personality"].strip(),
+             (fields.get("personality_en") or "").strip() or None,
+             json.dumps(hobbies, ensure_ascii=False),
+             fields["writing_style"].strip(),
+             (fields.get("writing_style_en") or "").strip() or None,
+             (fields.get("interaction_personality") or "").strip() or None,
+             json.dumps(topics, ensure_ascii=False),
+             fields["boundaries"].strip(),
+             (fields.get("boundaries_en") or "").strip() or None,
+             fields["life_history"].strip(),
+             (fields.get("life_history_en") or "").strip() or None,
+             (fields.get("photo_prompt") or "admin-created"),
+             (fields.get("photo_url") or "").strip() or None,
+             photo_status,
+             (fields.get("city") or "").strip() or None,
+             (fields.get("city_en") or "").strip() or None,
+             (fields.get("motto") or "").strip() or None,
+             (fields.get("motto_en") or "").strip() or None,
+             json.dumps(placeholder_photos(), ensure_ascii=False),
+             "[]", "知己", 0, 0, listing))
+    return get_character(cid)
+
+
+def update_character_fields(character_id: str,
+                            fields: dict) -> dict | None:
+    updates = {k: v for k, v in fields.items()
+               if k in CHARACTER_EDITABLE_FIELDS and v is not None}
+    if "listing_status" in updates and \
+            updates["listing_status"] not in CHARACTER_LISTING_STATUSES:
+        raise IssueValidationError(
+            [f"listing_status must be one of "
+             f"{CHARACTER_LISTING_STATUSES}"])
+    if "photo_status" in updates and \
+            updates["photo_status"] not in ("pending", "ready"):
+        raise IssueValidationError(
+            ["photo_status must be pending or ready"])
+    if not updates:
+        return get_character(character_id)
+    sets = ", ".join(f"{k} = ?" for k in updates)
+    with connect() as conn:
+        cur = conn.execute(
+            f"UPDATE characters SET {sets} WHERE id = ?",
+            (*updates.values(), character_id))
+        if cur.rowcount == 0:
+            return None
+    return get_character(character_id)
+
+# ---- monthly issues (月度征友启事) ----
+#
+# One unified issue for every user (no per-user first issue). Three
+# things stay separate (第二家评审): contacts = letters actually
+# written (communicated, permanent), access = subscription tier
+# (premium reads the full archive), tickets = unlocks rows earned by
+# points / referrals (permanent) or member/premium choice (re-locks
+# after expiry unless communicated — see unlocked_character_ids).
+# An issue only adds a time window in which anyone may write a first
+# letter to a listed pen pal; it never removes a contact, a ticket,
+# or a subscription right.
+#
+# Clock: server-unified Asia/Shanghai (fixed UTC+8, no DST). The
+# client clock is never consulted for current/grace/archive.
+
+ISSUE_TZ = timezone(timedelta(hours=8))
+ISSUE_GRACE_DAYS = 7
+ISSUE_MIN_CHARACTERS = 10
+ISSUE_MAX_CHARACTERS = 12
+ISSUE_RESIDENT_ID = "AI01"  # Ari is resident in every issue
+ISSUE_MAX_PER_YEAR = 3
+ISSUE_MIN_GAP_ISSUES = 2  # republish: skip at least 2 issues
+CHARACTER_LISTING_STATUSES = ("draft", "ready", "retired")
+
+
+class IssueValidationError(ValueError):
+    """Publish/CRUD validation failure with every problem listed, so
+    the admin sees the whole checklist at once, not one drip at a
+    time."""
+
+    def __init__(self, problems: list[str]):
+        super().__init__("; ".join(problems))
+        self.problems = problems
+
+
+def issue_now() -> datetime:
+    return datetime.now(ISSUE_TZ)
+
+
+def _parse_issue_dt(value) -> datetime | None:
+    if isinstance(value, datetime):
+        dt = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    else:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=ISSUE_TZ)
+    return dt.astimezone(ISSUE_TZ)
+
+
+def _month_window(year: int, month: int) -> tuple[datetime, datetime]:
+    starts = datetime(year, month, 1, tzinfo=ISSUE_TZ)
+    ends = (datetime(year + 1, 1, 1, tzinfo=ISSUE_TZ) if month == 12
+            else datetime(year, month + 1, 1, tzinfo=ISSUE_TZ))
+    return starts, ends
+
+
+def _issue_dict(row: dict, roster: list[dict]) -> dict:
+    return {
+        "id": row["id"],
+        "issue_key": row["issue_key"],
+        "title": row["title"],
+        "status": row["status"],
+        "starts_at": row["starts_at"],
+        "ends_at": row["ends_at"],
+        "grace_until": row["grace_until"],
+        "grace_days": ISSUE_GRACE_DAYS,
+        "is_inaugural": bool(row.get("is_inaugural")),
+        "published_at": row.get("published_at"),
+        "created_at": row.get("created_at"),
+        "updated_at": row.get("updated_at"),
+        "character_ids": [r["character_id"] for r in roster],
+        "characters": [
+            {"character_id": r["character_id"],
+             "sort_order": r["sort_order"],
+             "is_new": bool(r["is_new"]),
+             "is_resident": r["character_id"] == ISSUE_RESIDENT_ID}
+            for r in roster
+        ],
+        "character_count": len(roster),
+    }
+
+
+def _issue_roster(conn, issue_id: int) -> list[dict]:
+    return [dict(r) for r in conn.execute(
+        "SELECT character_id, sort_order, is_new FROM issue_characters"
+        " WHERE issue_id = ? ORDER BY sort_order, character_id",
+        (issue_id,)).fetchall()]
+
+
+def list_issues() -> list[dict]:
+    with connect() as conn:
+        rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM issues ORDER BY starts_at, id").fetchall()]
+        return [_issue_dict(r, _issue_roster(conn, r["id"])) for r in rows]
+
+
+def get_issue(issue_id: int) -> dict | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM issues WHERE id = ?", (issue_id,)).fetchone()
+        if row is None:
+            return None
+        return _issue_dict(dict(row), _issue_roster(conn, issue_id))
+
+
+def issue_phase(issue: dict, now: datetime | None = None) -> str:
+    """draft / future / current / grace / archive, from the server
+    clock only. Grace is the 7 days after ends_at (补寄期): the
+    previous issue's pen pals can still be written to for a first
+    letter, then they become archive."""
+    if issue.get("status") != "published":
+        return "draft"
+    now = _parse_issue_dt(now) or issue_now()
+    starts = _parse_issue_dt(issue["starts_at"])
+    ends = _parse_issue_dt(issue["ends_at"])
+    grace = _parse_issue_dt(issue["grace_until"])
+    if now < starts:
+        return "future"
+    if now < ends:
+        return "current"
+    if grace is not None and now < grace:
+        return "grace"
+    return "archive"
+
+
+def _normalise_roster(character_ids, new_ids=None) -> list[dict]:
+    new_set = set(new_ids or [])
+    roster, seen = [], set()
+    for i, cid in enumerate(character_ids or []):
+        cid = str(cid).strip()
+        if not cid or cid in seen:
+            continue
+        seen.add(cid)
+        roster.append({"character_id": cid, "sort_order": i,
+                       "is_new": cid in new_set})
+    return roster
+
+
+def _validate_issue_shape(issue_key: str, starts, ends,
+                          roster: list[dict]) -> list[str]:
+    problems = []
+    if not re.fullmatch(r"\d{4}-\d{2}", issue_key or ""):
+        problems.append("issue_key must be YYYY-MM")
+        return problems
+    year, month = int(issue_key[:4]), int(issue_key[5:7])
+    if not 1 <= month <= 12:
+        problems.append("issue_key month must be 01-12")
+        return problems
+    want_starts, want_ends = _month_window(year, month)
+    if starts is None or ends is None:
+        problems.append("starts_at/ends_at must be ISO datetimes")
+    else:
+        if starts != want_starts:
+            problems.append(
+                f"starts_at must be {want_starts.isoformat()} "
+                "(1st of the issue month, Asia/Shanghai)")
+        if ends != want_ends:
+            problems.append(
+                f"ends_at must be {want_ends.isoformat()} "
+                "(1st of the next month, Asia/Shanghai)")
+    ids = [r["character_id"] for r in roster]
+    if len(ids) != len(set(ids)):
+        problems.append("character_ids contains duplicates")
+    return problems
+
+
+def create_issue(issue_key: str, title: str, starts_at, ends_at,
+                 character_ids, new_character_ids=None) -> dict:
+    starts, ends = _parse_issue_dt(starts_at), _parse_issue_dt(ends_at)
+    roster = _normalise_roster(character_ids, new_character_ids)
+    problems = _validate_issue_shape(issue_key, starts, ends, roster)
+    if not (title or "").strip():
+        problems.append("title is required")
+    with connect() as conn:
+        known = {r[0] for r in conn.execute("SELECT id FROM characters")}
+        unknown = [r["character_id"] for r in roster
+                   if r["character_id"] not in known]
+        if unknown:
+            problems.append(f"unknown character_ids: {', '.join(unknown)}")
+        if conn.execute("SELECT 1 FROM issues WHERE issue_key = ?",
+                        (issue_key,)).fetchone():
+            problems.append(f"issue {issue_key} already exists")
+        if problems:
+            raise IssueValidationError(problems)
+        now = _now_iso()
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO issues (issue_key, title, status, starts_at,"
+            " ends_at, grace_until, is_inaugural, created_at, updated_at)"
+            " VALUES (?, ?, 'draft', ?, ?, ?, 0, ?, ?)",
+            (issue_key, title.strip(), starts.isoformat(),
+             ends.isoformat(),
+             (ends + timedelta(days=ISSUE_GRACE_DAYS)).isoformat(),
+             now, now))
+        issue_id = cur.lastrowid
+        for r in roster:
+            conn.execute(
+                "INSERT INTO issue_characters"
+                " (issue_id, character_id, sort_order, is_new)"
+                " VALUES (?, ?, ?, ?)",
+                (issue_id, r["character_id"], r["sort_order"],
+                 1 if r["is_new"] else 0))
+    return get_issue(issue_id)
+
+
+def update_issue(issue_id: int, title=None, character_ids=None,
+                 new_character_ids=None) -> dict | None:
+    """Drafts are freely editable. A published issue's roster and
+    window are history (archive cards, republish gaps and who could
+    write when all derive from them) — only its title may change."""
+    issue = get_issue(issue_id)
+    if issue is None:
+        return None
+    if issue["status"] == "published" and character_ids is not None:
+        raise IssueValidationError(
+            ["a published issue's roster cannot be changed; "
+             "create the next issue instead"])
+    with connect() as conn:
+        if title is not None:
+            if not title.strip():
+                raise IssueValidationError(["title is required"])
+            conn.execute(
+                "UPDATE issues SET title = ?, updated_at = ? WHERE id = ?",
+                (title.strip(), _now_iso(), issue_id))
+        if character_ids is not None:
+            roster = _normalise_roster(character_ids, new_character_ids)
+            known = {r[0] for r in conn.execute("SELECT id FROM characters")}
+            unknown = [r["character_id"] for r in roster
+                       if r["character_id"] not in known]
+            if unknown:
+                raise IssueValidationError(
+                    [f"unknown character_ids: {', '.join(unknown)}"])
+            conn.execute("DELETE FROM issue_characters WHERE issue_id = ?",
+                         (issue_id,))
+            for r in roster:
+                conn.execute(
+                    "INSERT INTO issue_characters"
+                    " (issue_id, character_id, sort_order, is_new)"
+                    " VALUES (?, ?, ?, ?)",
+                    (issue_id, r["character_id"], r["sort_order"],
+                     1 if r["is_new"] else 0))
+            conn.execute(
+                "UPDATE issues SET updated_at = ? WHERE id = ?",
+                (_now_iso(), issue_id))
+    return get_issue(issue_id)
+
+
+def delete_issue(issue_id: int) -> bool:
+    """Only drafts can be deleted; published history is kept."""
+    issue = get_issue(issue_id)
+    if issue is None:
+        return False
+    if issue["status"] == "published":
+        raise IssueValidationError(
+            ["a published issue cannot be deleted"])
+    with connect() as conn:
+        conn.execute("DELETE FROM issue_characters WHERE issue_id = ?",
+                     (issue_id,))
+        conn.execute("DELETE FROM issues WHERE id = ?", (issue_id,))
+    return True
+
+
+def validate_issue_publish(issue: dict) -> tuple[list[str], list[str]]:
+    """(problems, warnings) for publishing. Problems block; warnings
+    (region crowding, gender imbalance) are advice for the editor.
+    The inaugural issue is exempt from the 10-12 cap and from
+    republish history — it lists the whole cast once, and counting
+    it would block every pen pal from the next two issues."""
+    problems: list[str] = []
+    warnings: list[str] = []
+    starts = _parse_issue_dt(issue["starts_at"])
+    ends = _parse_issue_dt(issue["ends_at"])
+    roster = issue["characters"]
+    problems += _validate_issue_shape(
+        issue["issue_key"], starts, ends,
+        [{"character_id": r["character_id"]} for r in roster])
+    ids = issue["character_ids"]
+    if issue["is_inaugural"]:
+        if len(ids) < ISSUE_MIN_CHARACTERS:
+            problems.append("inaugural issue must list the full cast")
+    elif not ISSUE_MIN_CHARACTERS <= len(ids) <= ISSUE_MAX_CHARACTERS:
+        problems.append(
+            f"an issue lists {ISSUE_MIN_CHARACTERS}-"
+            f"{ISSUE_MAX_CHARACTERS} pen pals (this one has {len(ids)})")
+    if ISSUE_RESIDENT_ID not in ids:
+        problems.append(
+            f"{ISSUE_RESIDENT_ID} (Ari) is resident and must be in "
+            "every issue")
+    chars = {}
+    for cid in ids:
+        char = get_character(cid)
+        if char is None:
+            problems.append(f"{cid}: character not found")
+            continue
+        chars[cid] = char
+        if (char.get("listing_status") or "ready") != "ready":
+            problems.append(
+                f"{cid}: listing_status is "
+                f"{char.get('listing_status')}, must be ready")
+        if char.get("photo_status") != "ready":
+            problems.append(f"{cid}: photo_status must be ready")
+        for field in ("name", "occupation", "city", "motto",
+                      "personality", "writing_style", "boundaries",
+                      "life_history"):
+            if not str(char.get(field) or "").strip():
+                problems.append(f"{cid}: {field} is empty")
+        for field in ("occupation_en", "city_en", "motto_en",
+                      "personality_en", "writing_style_en"):
+            # Seed characters carry motto only in Chinese; the motto
+            # is a card line, so EN motto is required only for
+            # admin-created characters (no seed EN fields at all).
+            if field == "motto_en" and cid in BY_ID:
+                continue
+            if not str(char.get(field) or "").strip():
+                problems.append(f"{cid}: {field} is empty")
+    others = [i for i in list_issues()
+              if i["id"] != issue["id"] and i["status"] == "published"]
+    for other in others:
+        o_starts = _parse_issue_dt(other["starts_at"])
+        o_ends = _parse_issue_dt(other["ends_at"])
+        if starts and ends and starts < o_ends and ends > o_starts:
+            problems.append(
+                f"window overlaps published issue {other['issue_key']}")
+    if not issue["is_inaugural"]:
+        # Republish rules (复刊): at most 3 issues per calendar year
+        # and at least 2 issues between appearances, Ari exempt.
+        history = sorted(
+            (i for i in others if not i["is_inaugural"]),
+            key=lambda i: i["starts_at"])
+        before = [i for i in history if i["starts_at"] < issue["starts_at"]]
+        after = [i for i in history if i["starts_at"] > issue["starts_at"]]
+        neighbours = before[-ISSUE_MIN_GAP_ISSUES:] + \
+            after[:ISSUE_MIN_GAP_ISSUES]
+        year = issue["issue_key"][:4]
+        for cid in ids:
+            if cid == ISSUE_RESIDENT_ID:
+                continue
+            same_year = [i for i in history
+                         if i["issue_key"][:4] == year
+                         and cid in i["character_ids"]]
+            if len(same_year) >= ISSUE_MAX_PER_YEAR:
+                problems.append(
+                    f"{cid}: already listed {len(same_year)} times in "
+                    f"{year} (max {ISSUE_MAX_PER_YEAR} per year)")
+            clash = [i["issue_key"] for i in neighbours
+                     if cid in i["character_ids"]]
+            if clash:
+                problems.append(
+                    f"{cid}: listed in {', '.join(clash)}; republish "
+                    f"needs a gap of at least {ISSUE_MIN_GAP_ISSUES} "
+                    "issues")
+    regions: dict[str, int] = {}
+    genders: dict[str, int] = {}
+    for cid, char in chars.items():
+        if cid == ISSUE_RESIDENT_ID:
+            continue
+        region = re.match(r"[A-Z]+", cid)
+        if region:
+            regions[region.group(0)] = regions.get(region.group(0), 0) + 1
+        g = char.get("gender") or ""
+        if g:
+            genders[g] = genders.get(g, 0) + 1
+    for region, n in sorted(regions.items()):
+        if n > 3:
+            warnings.append(f"region {region} has {n} pen pals (>3)")
+    if len(genders) >= 2:
+        counts = sorted(genders.values())
+        if counts[-1] - counts[0] > 4:
+            warnings.append(f"gender balance is uneven: {genders}")
+    return problems, warnings
+
+
+def publish_issue(issue_id: int) -> dict | None:
+    issue = get_issue(issue_id)
+    if issue is None:
+        return None
+    if issue["status"] == "published":
+        return {**issue, "warnings": []}
+    problems, warnings = validate_issue_publish(issue)
+    if problems:
+        raise IssueValidationError(problems)
+    ends = _parse_issue_dt(issue["ends_at"])
+    with connect() as conn:
+        conn.execute(
+            "UPDATE issues SET status = 'published', published_at = ?,"
+            " grace_until = ?, updated_at = ? WHERE id = ?",
+            (_now_iso(),
+             (ends + timedelta(days=ISSUE_GRACE_DAYS)).isoformat(),
+             _now_iso(), issue_id))
+    return {**get_issue(issue_id), "warnings": warnings}
+
+
+def _seed_inaugural_issue(now: datetime | None = None) -> None:
+    """First boot with the monthly-issue feature: the current month
+    is the inaugural issue listing the whole ready cast (创刊号 21
+    人全刊登), so nobody loses access on upgrade day. Runs only when
+    no issue exists at all — later months are the admin's job, and a
+    missing next issue simply means current=None (contacts/tickets
+    still work), never a silently invented roster."""
+    with connect() as conn:
+        if conn.execute("SELECT COUNT(*) FROM issues").fetchone()[0]:
+            return
+        roster = [r[0] for r in conn.execute(
+            "SELECT id FROM characters"
+            " WHERE COALESCE(listing_status, 'ready') = 'ready'"
+            " ORDER BY id")]
+        # Keep seed dossier order (Ari last) when the cast is the seed.
+        order = {c["id"]: i for i, c in enumerate(CHARACTERS)}
+        roster.sort(key=lambda cid: order.get(cid, 999))
+        if not roster:
+            return
+        now = _parse_issue_dt(now) or issue_now()
+        starts, ends = _month_window(now.year, now.month)
+        issue_key = f"{now.year:04d}-{now.month:02d}"
+        title = f"创刊号 · {now.year}年{now.month}月号"
+        ts = _now_iso()
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO issues (issue_key, title, status, starts_at,"
+            " ends_at, grace_until, is_inaugural, published_at,"
+            " created_at, updated_at)"
+            " VALUES (?, ?, 'published', ?, ?, ?, 1, ?, ?, ?)",
+            (issue_key, title, starts.isoformat(), ends.isoformat(),
+             (ends + timedelta(days=ISSUE_GRACE_DAYS)).isoformat(),
+             ts, ts, ts))
+        if cur.rowcount == 0:
+            return  # a concurrent first boot seeded it already
+        for i, cid in enumerate(roster):
+            conn.execute(
+                "INSERT OR IGNORE INTO issue_characters"
+                " (issue_id, character_id, sort_order, is_new)"
+                " VALUES (?, ?, ?, 0)", (cur.lastrowid, cid, i))
+
+
+def issue_status_by_character(
+        now: datetime | None = None) -> dict[str, dict]:
+    """character_id -> {issue_status, issue_key, is_new, is_resident}
+    for every character that has ever been published. Precedence:
+    current > grace > archive (most recent archive appearance).
+    Characters in no published issue are absent (= unpublished)."""
+    now = _parse_issue_dt(now) or issue_now()
+    rank = {"current": 3, "grace": 2, "archive": 1}
+    out: dict[str, dict] = {}
+    for issue in list_issues():
+        phase = issue_phase(issue, now)
+        if phase not in rank:
+            continue
+        for entry in issue["characters"]:
+            cid = entry["character_id"]
+            prev = out.get(cid)
+            if prev is None or rank[phase] >= rank[prev["issue_status"]]:
+                out[cid] = {
+                    "issue_status": phase,
+                    "issue_key": issue["issue_key"],
+                    "issue_id": issue["id"],
+                    "is_new": entry["is_new"],
+                    "is_resident": entry["is_resident"],
+                }
+    return out
+
+
+def current_and_grace_issues(
+        now: datetime | None = None) -> tuple[dict | None, dict | None]:
+    now = _parse_issue_dt(now) or issue_now()
+    current = grace = None
+    for issue in list_issues():
+        phase = issue_phase(issue, now)
+        if phase == "current":
+            current = issue
+        elif phase == "grace":
+            grace = issue
+    return current, grace
+
+
+def archive_issues(now: datetime | None = None) -> list[dict]:
+    """Published issues whose window has ended (grace phase first,
+    then archive), newest first. Drafts and future issues are never
+    public."""
+    now = _parse_issue_dt(now) or issue_now()
+    out = []
+    for issue in list_issues():
+        phase = issue_phase(issue, now)
+        if phase in ("grace", "archive"):
+            out.append({**issue, "phase": phase})
+    out.sort(key=lambda i: i["starts_at"], reverse=True)
+    return out
 
 
 def character_for_llm(character_id: str, device_id: str) -> dict | None:
@@ -6433,9 +7093,28 @@ def unlocked_character_ids(device_id: str, plan: str = "free") -> list[str]:
     — while premium — the whole roster. `plan` is the store-verified
     tier from billing.current_tier; database.py never trusts the
     devices.plan cache itself."""
+    # Roster comes from the DB so admin-created pen pals count too;
+    # drafts are never open, retired pen pals only stay open via a
+    # contact/ticket below (premium does not resurrect them).
+    with connect() as conn:
+        roster = [dict(r) for r in conn.execute(
+            "SELECT id, unlocked_by_default,"
+            " COALESCE(listing_status, 'ready') AS listing_status"
+            " FROM characters ORDER BY id").fetchall()]
+    if not roster:  # pre-seed call: fall back to the seed cast
+        roster = [{"id": c["id"],
+                   "unlocked_by_default": c.get("unlocked_by_default"),
+                   "listing_status": "ready"} for c in CHARACTERS]
     if plan == "premium":
-        return [c["id"] for c in CHARACTERS]
-    ids = [c["id"] for c in CHARACTERS if c.get("unlocked_by_default")]
+        ids = [r["id"] for r in roster
+               if r["listing_status"] == "ready"]
+        for cid in communicated_character_ids(device_id):
+            if cid not in ids:
+                ids.append(cid)
+        return ids
+    ids = [r["id"] for r in roster
+           if r["unlocked_by_default"]
+           and r["listing_status"] != "draft"]
     communicated = communicated_character_ids(device_id)
     with connect() as conn:
         rows = conn.execute(

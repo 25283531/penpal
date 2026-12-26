@@ -222,7 +222,7 @@
     <string name="err_character_limit">已达到同时交往的人物上限（%1$d 位），请先结束一段关系或升级会员</string>
     <string name="err_daily_limit">今天的写信额度已用完，明天再写吧</string>
     <string name="err_too_frequent">操作太频繁，请稍后再试</string>
-    <string name="err_character_locked">这位笔友尚未解锁，请先解锁再写信</string>
+    <string name="err_character_locked">这位笔友不在当期启事里，可用积分、邀请、会员任选或高级会员补选往期笔友</string>
     <string name="err_letter_empty">信件内容不能为空</string>
     <string name="err_letter_too_long">信件最多 2000 字，请删减后再寄出</string>
     <string name="err_letter_invalid">信件内容不符合要求，请修改后再寄出</string>
@@ -375,6 +375,10 @@
     <string name="penpals_no">No. %1$s</string>
     <string name="penpals_can_write">可通信</string>
     <string name="penpals_not_yet">待开放</string>
+    <string name="issue_current">本期刊登</string>
+    <string name="issue_grace">补寄期</string>
+    <string name="issue_archive">往期启事</string>
+    <string name="issue_communicated">已通信</string>
     <string name="character_about">关于 TA</string>
     <string name="character_topics_title">爱聊的话题</string>
     <string name="character_photos_from">TA 寄来的相片</string>
