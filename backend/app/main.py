@@ -114,8 +114,10 @@ app.add_middleware(
 app.include_router(admin.router)
 app.include_router(billing.router)
 
-# Request-body size cap (prelaunch A2): no endpoint accepts uploads
-# and the largest legitimate payload is a max-length letter
+# Request-body size cap (prelaunch A2): the only upload endpoint is
+# the admin character-zip import (own 20MB streaming cap in the
+# handler, exempted below); otherwise the largest legitimate
+# payload is a max-length letter
 # (8000 raw chars; even fully \uXXXX-escaped JSON that is ~48KB),
 # so 64KB leaves headroom for every real request while refusing
 # whitespace-padded or otherwise bloated bodies before JSON parsing,
@@ -135,6 +137,14 @@ class RequestBodySizeLimitMiddleware:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http" or scope.get("method") in (
                 "GET", "HEAD", "OPTIONS"):
+            await self.app(scope, receive, send)
+            return
+        if (scope.get("method") == "POST" and scope.get("path")
+                == "/api/v1/admin/characters/import-zip"):
+            # Sole upload route: pass the stream through untouched;
+            # the handler enforces its own 20MB cap while streaming
+            # (after admin auth), so no 20MB buffer sits here and
+            # every other route keeps the 64KB cap.
             await self.app(scope, receive, send)
             return
         headers = dict(scope.get("headers") or [])
@@ -364,7 +374,7 @@ def _photo_open_for(device_id: str, character_id: str,
                     filename: str) -> bool:
     """Per-user layer check (review2 P1): enclosed to THIS user, or
     grandfathered by their (non-crisis) reply count."""
-    char = BY_ID.get(character_id) or {}
+    char = BY_ID.get(character_id) or {"id": character_id}
     entry = next((e for e in enclosed_photo_catalog(char)
                   if e["filename"] == filename), None)
     if entry is None:
@@ -379,9 +389,23 @@ def _photo_open_for(device_id: str, character_id: str,
 def character_photo(character_id: str, filename: str,
                     exp: int | None = None, sig: str | None = None,
                     device_id: str | None = Depends(get_optional_device)):
-    if character_id not in BY_ID or filename not in PHOTO_FILES:
+    if not re.fullmatch(r"[A-Z]{2}\d{2}", character_id):
+        raise ApiError(404, "photo_not_found", "photo not found")
+    if filename not in PHOTO_FILES:
+        raise ApiError(404, "photo_not_found", "photo not found")
+    char = database.get_character(character_id)
+    if char is not None and char.get("listing_status") == "draft":
+        # Unpublished pen pals are invisible, avatar included —
+        # a guessed /static/photos/US07/avatar.jpg must not leak
+        # a draft import before the editor sets it ready.
         raise ApiError(404, "photo_not_found", "photo not found")
     path = PHOTOS_DIR / character_id / filename
+    if not path.is_file():
+        # Zip-imported pen pals keep photos in the data volume.
+        from .config import settings as _settings
+        path = _settings.DATA_DIR / "photos" / character_id / filename
+    if character_id not in BY_ID and not path.is_file():
+        raise ApiError(404, "photo_not_found", "photo not found")
     if not path.is_file():
         raise ApiError(404, "photo_not_found", "photo not found")
     if filename == "avatar.jpg":
@@ -597,6 +621,9 @@ def _unlock_context(device_id: str) -> dict:
             database.member_choice_remaining(device_id),
         "reply_counts": database.reply_counts_by_character(device_id),
         "sent_photos": database.sent_photos_by_character(device_id),
+        # Monthly issue: per-character current/grace/archive state
+        # from the server clock (unified Asia/Shanghai).
+        "issue_status": database.issue_status_by_character(),
     }
 
 
@@ -623,8 +650,31 @@ def _character_unlock_fields(char: dict, ctx: dict) -> dict:
     # member quota (in practice premium has everyone open already,
     # so `unlocked` is what turns this off there).
     remaining = ctx.get("member_choice_remaining")
+    issue = ctx.get("issue_status", {}).get(cid) or {}
+    issue_status = issue.get("issue_status", "unpublished")
+    communicated = cid in ctx["communicated"]
+    # Writing is allowed by any of: an existing unlock ticket, an
+    # established contact (communicated, permanent), or being listed
+    # in the current issue / its 7-day grace window. Retired pen pals
+    # keep contacts/tickets but a listing no longer opens them.
+    # Premium access opens the archive, not the future: a pen pal
+    # who has never been published stays shut for premium too (an
+    # explicit ticket/contact/default still counts).
+    premium_only_unpublished = bool(
+        issue_status == "unpublished" and unlocked
+        and source == "premium" and not communicated)
+    can_write = bool(
+        communicated or (
+            unlocked and not premium_only_unpublished) or (
+            issue_status in ("current", "grace")
+            and char.get("listing_status") not in ("draft", "retired")))
+    # Choice tickets only redeem archive pen pals: current/grace
+    # listing already grants write access, so offering a choice
+    # there would burn member quota for nothing (review P2).
     member_choice_available = bool(
         not unlocked
+        and issue_status == "archive"
+        and char.get("listing_status") not in ("draft", "retired")
         and ctx["tier"]["can_choose_open"]
         and (ctx["plan"] == "premium"
              or (remaining is not None and remaining > 0)))
@@ -642,6 +692,13 @@ def _character_unlock_fields(char: dict, ctx: dict) -> dict:
         "unlocked": unlocked,
         "unlock_state": "open" if unlocked else "locked",
         "unlock_source": source if unlocked else None,
+        # Monthly issue fields (additive; old clients ignore them).
+        "issue_status": issue_status,
+        "issue_key": issue.get("issue_key"),
+        "is_new_in_issue": bool(issue.get("is_new")),
+        "is_resident": bool(issue.get("is_resident")),
+        "communicated": communicated,
+        "can_write": can_write,
         "can_open_now": member_choice_available,
         "open_paths": {
             "points_threshold": points_threshold,
@@ -652,6 +709,11 @@ def _character_unlock_fields(char: dict, ctx: dict) -> dict:
             "member_choice": member_choice_available,
             "member_choice_remaining": remaining,
             "premium_all_open": bool(ctx["tier"]["all_characters_open"]),
+            # Archive redeem paths are the existing unlock paths:
+            # points/referral tickets (permanent), member choice
+            # (re-locks uncommunicated after expiry), premium access.
+            "archive_redeem": bool(
+                issue_status == "archive" and not can_write),
         },
     }
 
@@ -659,7 +721,7 @@ def _character_unlock_fields(char: dict, ctx: dict) -> dict:
 def _public_character_for(char: dict, ctx: dict,
                           lang: str | None = None) -> dict:
     cid = char["id"]
-    return {
+    out = {
         **public_character(
             char, lang=lang,
             opened_photo_ids=ctx["sent_photos"].get(cid, []),
@@ -668,6 +730,37 @@ def _public_character_for(char: dict, ctx: dict,
         ),
         **_character_unlock_fields(char, ctx),
     }
+    # Archive/unpublished detail lock: free/member browsing a past
+    # issue (or a not-yet-published pen pal) gets the 名录卡 fields
+    # only — the character list/detail must not leak what the
+    # archive endpoint withholds. Premium, communicated and
+    # redeemed (unlocked) pen pals keep full detail; current/grace
+    # listings are full for everyone.
+    # Premium opens the archive, not the future: an unpublished
+    # pen pal's detail stays locked for premium-only access too
+    # (review P1). An explicit right — default seat, a stored
+    # ticket (points/referral/choice) or an established contact —
+    # keeps full detail on every tier.
+    explicit_right = bool(
+        out["communicated"]
+        or out["unlock_source"] not in (None, "premium"))
+    if out["issue_status"] == "unpublished":
+        detail_locked = not explicit_right
+    elif out["issue_status"] == "archive":
+        detail_locked = bool(
+            ctx["plan"] != "premium"
+            and not out["communicated"] and not out["unlocked"])
+    else:
+        detail_locked = False
+    out["detail_locked"] = detail_locked
+    if detail_locked:
+        for field in ("personality", "personality_en", "writing_style",
+                      "writing_style_en", "appearance", "work_content"):
+            out[field] = None
+        out["hobbies"] = []
+        out["hobbies_en"] = []
+        out["topics"] = []
+    return out
 
 
 def _public_letter(letter: dict, plan: str = "free") -> dict:
@@ -1495,10 +1588,138 @@ def list_characters(region: str | None = None, lang: str | None = None,
 def get_character(character_id: str, lang: str | None = None,
                   device_id: str = Depends(get_current_device)):
     char = database.get_character(character_id)
-    if not char:
+    if not char or char.get("listing_status") == "draft":
         raise ApiError(404, "character_not_found", "character not found")
     return _public_character_for(char, _unlock_context(device_id), lang=lang)
 
+
+
+# ---------- monthly issues (月度征友启事) ----------
+
+def _issue_public(issue: dict | None, phase: str | None = None):
+    if issue is None:
+        return None
+    return {
+        "id": issue["id"],
+        "issue_key": issue["issue_key"],
+        "title": issue["title"],
+        "phase": phase or database.issue_phase(issue),
+        "starts_at": issue["starts_at"],
+        "ends_at": issue["ends_at"],
+        "grace_until": issue["grace_until"],
+        "grace_days": issue["grace_days"],
+        "is_inaugural": issue["is_inaugural"],
+        "character_count": issue["character_count"],
+        "character_ids": issue["character_ids"],
+    }
+
+
+def _archive_card(char: dict, ctx: dict, lang: str | None = None) -> dict:
+    """Archive 名录卡 for free/member: small avatar + name + city +
+    occupation + motto, detail locked. Full detail is premium access
+    (or an already-redeemed / communicated pen pal)."""
+    full = _public_character_for(char, ctx, lang=lang)
+    return {
+        "id": full["id"],
+        "name": full["name"],
+        "name_en": full.get("name_en"),
+        "age": full["age"],
+        "gender": full["gender"],
+        "occupation": full["occupation"],
+        "occupation_en": full.get("occupation_en"),
+        "city": full["city"],
+        "city_en": full.get("city_en"),
+        "motto": full["motto"],
+        "motto_en": full.get("motto_en"),
+        "photo_url": full["photo_url"],
+        "photo_status": full["photo_status"],
+        "is_ai": full["is_ai"],
+        "is_ai_persona": full["is_ai_persona"],
+        "ai_label": full["ai_label"],
+        "relationship": full["relationship"],
+        "unlocked": full["unlocked"],
+        "unlock_state": full["unlock_state"],
+        "unlock_source": full["unlock_source"],
+        "issue_status": full["issue_status"],
+        "issue_key": full["issue_key"],
+        "is_new_in_issue": full["is_new_in_issue"],
+        "is_resident": full["is_resident"],
+        "communicated": full["communicated"],
+        "can_write": full["can_write"],
+        "can_open_now": full["can_open_now"],
+        "open_paths": full["open_paths"],
+        "detail_locked": True,
+    }
+
+
+@app.get("/api/v1/issues/current")
+def current_issue(lang: str | None = None,
+                  device_id: str = Depends(get_current_device)):
+    """The unified current issue (same roster for everyone) plus the
+    previous issue while it is inside its 7-day grace window
+    (补寄期). Full character detail: anyone may write a first letter
+    to a listed pen pal, subject to the usual slot/daily caps."""
+    ctx = _unlock_context(device_id)
+    current, grace = database.current_and_grace_issues()
+    chars = {c["id"]: c for c in database.list_characters(
+        include_draft=True)}
+
+    def roster(issue, exclude=()):
+        if issue is None:
+            return []
+        return [_public_character_for(chars[cid], ctx, lang=lang)
+                for cid in issue["character_ids"]
+                if cid in chars and cid not in exclude
+                and chars[cid].get("listing_status")
+                not in ("draft", "retired")]
+
+    current_ids = set(current["character_ids"]) if current else set()
+    return {
+        "server_time": database.issue_now().isoformat(),
+        "timezone": "Asia/Shanghai",
+        "plan": ctx["plan"],
+        "issue": _issue_public(current, "current"),
+        "characters": roster(current),
+        "grace_issue": _issue_public(grace, "grace"),
+        "grace_characters": roster(grace, exclude=current_ids),
+    }
+
+
+@app.get("/api/v1/issues/archive")
+def archive_issues(lang: str | None = None,
+                   device_id: str = Depends(get_current_device)):
+    """Past issues, newest first. Free/member see 名录卡 (avatar,
+    name, city, occupation, motto) with detail locked; premium reads
+    the full archive and may write to anyone in it. A pen pal the
+    user already redeemed (points/invite/member) or communicated
+    with is shown in full on every tier."""
+    ctx = _unlock_context(device_id)
+    chars = {c["id"]: c for c in database.list_characters(
+        include_draft=True)}
+    issues = []
+    for issue in database.archive_issues():
+        entries = []
+        for cid in issue["character_ids"]:
+            char = chars.get(cid)
+            if char is None or char.get("listing_status") == "draft":
+                continue
+            full = _public_character_for(char, ctx, lang=lang)
+            if (ctx["plan"] == "premium" or full["communicated"]
+                    or full["unlocked"]):
+                entries.append({**full, "detail_locked": False})
+            else:
+                entries.append(_archive_card(char, ctx, lang=lang))
+        issues.append({
+            **_issue_public(issue, issue["phase"]),
+            "characters": entries,
+        })
+    return {
+        "server_time": database.issue_now().isoformat(),
+        "timezone": "Asia/Shanghai",
+        "plan": ctx["plan"],
+        "access": "full" if ctx["plan"] == "premium" else "cards",
+        "issues": issues,
+    }
 
 # ---------- letters ----------
 
@@ -1544,12 +1765,42 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
         raise ApiError(400, code, detail, extra=crisis_extra)
     character_id = body.character_id.strip()
     char = database.get_character(character_id)
-    if not char:
+    if not char or char.get("listing_status") == "draft":
         raise ApiError(404, "character_not_found", "character not found", extra=crisis_extra)
     device, tier = _device_plan(device_id)
-    if character_id not in database.unlocked_character_ids(
-            device_id, device["plan"]):
-        raise ApiError(403, "character_locked", "character is locked; unlock it first", extra=crisis_extra)
+    # Server-enforced monthly-issue write gate (never client-only):
+    # a first letter needs the pen pal in the current issue or its
+    # 7-day grace window, an established contact (communicated,
+    # permanent), or an existing unlock ticket / premium access
+    # (points & invite permanent; member/premium choice re-locks
+    # uncommunicated after expiry — unlocked_character_ids owns
+    # that rule). Materialise points/invite entitlement first so an
+    # archive redeem earned but not yet read still counts.
+    database.evaluate_unlocks(device_id, grant=True)
+    issue = database.issue_status_by_character().get(character_id) or {}
+    issue_status = issue.get("issue_status", "unpublished")
+    communicated = character_id in database.communicated_character_ids(
+        device_id)
+    unlocked = character_id in database.unlocked_character_ids(
+        device_id, device["plan"])
+    listed_open = (
+        issue_status in ("current", "grace")
+        and char.get("listing_status") not in ("draft", "retired"))
+    if issue_status == "unpublished" and not communicated:
+        # Premium/member access redeems past issues; it does not
+        # open a pen pal who has never been published. An explicit
+        # ticket or the default set still counts.
+        sources = database.unlock_sources(device_id)
+        unlocked = bool(
+            character_id in sources
+            or char.get("unlocked_by_default"))
+    if not (communicated or unlocked or listed_open):
+        raise ApiError(
+            403, "character_not_in_current_issue",
+            "this pen pal is not in the current issue; redeem a past "
+            "issue pen pal with points, an invitation milestone, "
+            "member choice, or premium before writing",
+            extra=crisis_extra)
 
     # Fast-path business-rule checks (turn-taking first, so a
     # double-send to the same character gets the specific 409, not
@@ -2058,7 +2309,7 @@ def open_character(character_id: str,
     is still max_active_characters."""
     _require_registered(device_id)
     char = database.get_character(character_id)
-    if not char:
+    if not char or char.get("listing_status") == "draft":
         raise ApiError(404, "character_not_found", "character not found")
     plan = billing.current_tier(device_id)
     # Materialise points/referral entitlement first (same grant-on-
@@ -2070,8 +2321,33 @@ def open_character(character_id: str,
     # a default or communicated pen pal would burn member quota
     # and could re-lock them after expiry.
     database.evaluate_unlocks(device_id, grant=True)
+    # Unpublished gate before the already-open early return:
+    # premium all-open must not turn /open into a 200 for a pen
+    # pal who has never been published (review P1). An explicit
+    # right (default seat / stored ticket / established contact)
+    # is already open and returns as-is below.
+    issue = database.issue_status_by_character().get(character_id) or {}
+    if issue.get("issue_status", "unpublished") == "unpublished" and not (
+            char.get("unlocked_by_default")
+            or character_id in database.unlock_sources(device_id)
+            or character_id in database.communicated_character_ids(
+                device_id)):
+        raise ApiError(
+            403, "character_not_in_current_issue",
+            "this pen pal has not been published in an issue yet")
     if character_id in database.unlocked_character_ids(device_id, plan):
         return _public_character_for(char, _unlock_context(device_id))
+    if (issue.get("issue_status") in ("current", "grace")
+            and char.get("listing_status") not in ("draft", "retired")):
+        # Already writable via this issue's listing: return as-is,
+        # no member/premium choice ticket, no quota consumed (P2).
+        return _public_character_for(char, _unlock_context(device_id))
+    if char.get("listing_status") == "retired":
+        # Retired: existing contact/ticket returned above; no NEW
+        # member/premium choice ticket may reopen them (P1).
+        raise ApiError(
+            403, "character_retired",
+            "this pen pal has retired and cannot be newly opened")
     if plan not in ("member", "premium"):
         raise ApiError(
             403, "member_required_for_early_open",

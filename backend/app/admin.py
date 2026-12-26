@@ -1152,9 +1152,14 @@ def admin_characters(request: Request):
     Character definitions only — no user data."""
     require_admin(request)
     return [
-        {"id": c["id"], "name": c["name"], "occupation": c.get("occupation"),
+        {"id": c["id"], "name": c["name"], "name_en": c.get("name_en"),
+         "occupation": c.get("occupation"),
+         "occupation_en": c.get("occupation_en"),
+         "city": c.get("city"), "motto": c.get("motto"),
+         "listing_status": c.get("listing_status") or "ready",
+         "photo_status": c.get("photo_status"),
          "interaction_personality": c.get("interaction_personality") or ""}
-        for c in database.list_characters()
+        for c in database.list_characters(include_draft=True)
     ]
 
 
@@ -1172,6 +1177,246 @@ def admin_update_interaction_personality(
             "interaction_personality":
                 updated.get("interaction_personality") or ""}
 
+
+
+class CharacterIn(BaseModel):
+    id: str = Field(..., max_length=8)
+    name: str = Field(..., max_length=80)
+    name_en: str | None = Field(default=None, max_length=80)
+    age: int | None = Field(default=None, ge=18, le=120)
+    gender: str = Field(..., max_length=20)
+    occupation: str = Field(..., max_length=200)
+    occupation_en: str | None = Field(default=None, max_length=200)
+    city: str | None = Field(default=None, max_length=200)
+    city_en: str | None = Field(default=None, max_length=200)
+    motto: str | None = Field(default=None, max_length=500)
+    motto_en: str | None = Field(default=None, max_length=500)
+    personality: str = Field(..., max_length=4000)
+    personality_en: str | None = Field(default=None, max_length=4000)
+    writing_style: str = Field(..., max_length=4000)
+    writing_style_en: str | None = Field(default=None, max_length=4000)
+    interaction_personality: str | None = Field(default=None, max_length=500)
+    boundaries: str = Field(..., max_length=4000)
+    boundaries_en: str | None = Field(default=None, max_length=4000)
+    life_history: str = Field(..., max_length=20000)
+    life_history_en: str | None = Field(default=None, max_length=20000)
+    hobbies: list[str] = Field(default_factory=list, max_length=20)
+    topics: list[str] = Field(default_factory=list, max_length=20)
+    photo_url: str | None = Field(default=None, max_length=500)
+    photo_status: str = Field(default="pending", max_length=20)
+    listing_status: str = Field(default="draft", max_length=20)
+
+
+class CharacterUpdateIn(BaseModel):
+    name: str | None = Field(default=None, max_length=80)
+    name_en: str | None = Field(default=None, max_length=80)
+    age: int | None = Field(default=None, ge=18, le=120)
+    gender: str | None = Field(default=None, max_length=20)
+    occupation: str | None = Field(default=None, max_length=200)
+    occupation_en: str | None = Field(default=None, max_length=200)
+    city: str | None = Field(default=None, max_length=200)
+    city_en: str | None = Field(default=None, max_length=200)
+    motto: str | None = Field(default=None, max_length=500)
+    motto_en: str | None = Field(default=None, max_length=500)
+    personality: str | None = Field(default=None, max_length=4000)
+    personality_en: str | None = Field(default=None, max_length=4000)
+    writing_style: str | None = Field(default=None, max_length=4000)
+    writing_style_en: str | None = Field(default=None, max_length=4000)
+    interaction_personality: str | None = Field(default=None, max_length=500)
+    boundaries: str | None = Field(default=None, max_length=4000)
+    boundaries_en: str | None = Field(default=None, max_length=4000)
+    life_history: str | None = Field(default=None, max_length=20000)
+    life_history_en: str | None = Field(default=None, max_length=20000)
+    photo_url: str | None = Field(default=None, max_length=500)
+    photo_status: str | None = Field(default=None, max_length=20)
+    listing_status: str | None = Field(default=None, max_length=20)
+
+
+def _admin_character(c: dict) -> dict:
+    return {
+        "id": c["id"], "name": c["name"], "name_en": c.get("name_en"),
+        "age": c.get("age"), "gender": c.get("gender"),
+        "occupation": c.get("occupation"),
+        "occupation_en": c.get("occupation_en"),
+        "city": c.get("city"), "city_en": c.get("city_en"),
+        "motto": c.get("motto"), "motto_en": c.get("motto_en"),
+        "listing_status": c.get("listing_status") or "ready",
+        "photo_status": c.get("photo_status"),
+        "photo_url": c.get("photo_url"),
+        "interaction_personality": c.get("interaction_personality") or "",
+    }
+
+
+@router.post("/characters", status_code=201)
+def admin_create_character(body: CharacterIn, request: Request):
+    """人物库 entry: create a pen pal (draft by default). It stays
+    invisible to users until listing_status=ready, and an issue can
+    only publish with ready characters whose bilingual fields and
+    photo_status pass validation."""
+    require_admin(request)
+    try:
+        created = database.create_character(body.model_dump())
+    except database.IssueValidationError as e:
+        raise ApiError(400, "issue_invalid", "; ".join(e.problems))
+    return _admin_character(created)
+
+
+@router.get("/characters/import-format")
+def admin_character_import_format(request: Request):
+    """Zip import format spec for monthly pen pals."""
+    require_admin(request)
+    from .character_import import FORMAT_SPEC
+    return FORMAT_SPEC
+
+
+@router.post("/characters/import-zip", status_code=201)
+async def admin_import_character_zip(request: Request):
+    """Upload one character zip (raw body, application/zip):
+    profile.json + avatar.jpg (+ life1/life2/work.jpg). Creates a
+    draft; photos land in DATA_DIR/photos/<id>/."""
+    require_admin(request)
+    from .character_import import (
+        MAX_ZIP_BYTES, CharacterImportError, import_character_zip)
+    # Streaming cap (middleware exempts this route from the 64KB
+    # body limit): stop reading as soon as 20MB is exceeded rather
+    # than buffering an unbounded upload.
+    chunks = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > MAX_ZIP_BYTES:
+            raise ApiError(413, "request_too_large",
+                           "character zip exceeds 20MB")
+        chunks.append(chunk)
+    data = b"".join(chunks)
+    try:
+        result = import_character_zip(data)
+    except CharacterImportError as e:
+        raise ApiError(400, "character_import_invalid",
+                       "; ".join(e.problems))
+    except database.IssueValidationError as e:
+        raise ApiError(400, "character_import_invalid",
+                       "; ".join(e.problems))
+    return {"character": _admin_character(result["character"]),
+            "photos": result["photos"], "warnings": result["warnings"]}
+
+
+@router.put("/characters/{character_id}")
+def admin_update_character(character_id: str, body: CharacterUpdateIn,
+                           request: Request):
+    require_admin(request)
+    try:
+        updated = database.update_character_fields(
+            character_id, body.model_dump(exclude_none=True))
+    except database.IssueValidationError as e:
+        raise ApiError(400, "issue_invalid", "; ".join(e.problems))
+    if updated is None:
+        raise ApiError(404, "not_found", "character not found")
+    return _admin_character(updated)
+
+
+class IssueIn(BaseModel):
+    issue_key: str = Field(..., max_length=7)
+    title: str = Field(..., max_length=120)
+    starts_at: str = Field(..., max_length=40)
+    ends_at: str = Field(..., max_length=40)
+    character_ids: list[str] = Field(default_factory=list, max_length=40)
+    new_character_ids: list[str] = Field(default_factory=list, max_length=40)
+    carryover_character_ids: list[str] = Field(default_factory=list, max_length=40)
+
+
+class IssueUpdateIn(BaseModel):
+    title: str | None = Field(default=None, max_length=120)
+    character_ids: list[str] | None = Field(default=None, max_length=40)
+    new_character_ids: list[str] | None = Field(default=None, max_length=40)
+    carryover_character_ids: list[str] | None = Field(default=None, max_length=40)
+
+
+def _admin_issue(issue: dict) -> dict:
+    return {**issue, "phase": database.issue_phase(issue)}
+
+
+@router.get("/issues")
+def admin_list_issues(request: Request):
+    require_admin(request)
+    return [_admin_issue(i) for i in database.list_issues()]
+
+
+@router.get("/issues/eligibility")
+def admin_issue_eligibility(request: Request, issue_key: str = ""):
+    """Roster picker: carry-over / re-feature / new / blocked with
+    republish-gap and year-cap reasons for the target month."""
+    require_admin(request)
+    return database.issue_eligibility(issue_key)
+
+
+@router.post("/issues", status_code=201)
+def admin_create_issue(body: IssueIn, request: Request):
+    """Create a draft monthly issue. Shape is checked now (month
+    window in Asia/Shanghai, known characters); the full publish
+    checklist (10-12 pen pals, Ari resident, republish gap/year cap,
+    ready bilingual characters) runs at publish."""
+    require_admin(request)
+    try:
+        issue = database.create_issue(
+            body.issue_key, body.title, body.starts_at, body.ends_at,
+            body.character_ids, body.new_character_ids,
+            body.carryover_character_ids)
+    except database.IssueValidationError as e:
+        raise ApiError(400, "issue_invalid", "; ".join(e.problems))
+    return _admin_issue(issue)
+
+
+@router.put("/issues/{issue_id}")
+def admin_update_issue(issue_id: int, body: IssueUpdateIn,
+                       request: Request):
+    require_admin(request)
+    try:
+        issue = database.update_issue(
+            issue_id, title=body.title,
+            character_ids=body.character_ids,
+            new_character_ids=body.new_character_ids,
+            carryover_character_ids=body.carryover_character_ids)
+    except database.IssueValidationError as e:
+        raise ApiError(400, "issue_invalid", "; ".join(e.problems))
+    if issue is None:
+        raise ApiError(404, "issue_not_found", "issue not found")
+    return _admin_issue(issue)
+
+
+@router.delete("/issues/{issue_id}")
+def admin_delete_issue(issue_id: int, request: Request):
+    require_admin(request)
+    try:
+        deleted = database.delete_issue(issue_id)
+    except database.IssueValidationError as e:
+        raise ApiError(400, "issue_invalid", "; ".join(e.problems))
+    if not deleted:
+        raise ApiError(404, "issue_not_found", "issue not found")
+    return {"deleted": True, "id": issue_id}
+
+
+@router.post("/issues/{issue_id}/validate")
+def admin_validate_issue(issue_id: int, request: Request):
+    require_admin(request)
+    issue = database.get_issue(issue_id)
+    if issue is None:
+        raise ApiError(404, "issue_not_found", "issue not found")
+    problems, warnings = database.validate_issue_publish(issue)
+    return {"id": issue_id, "valid": not problems,
+            "problems": problems, "warnings": warnings}
+
+
+@router.post("/issues/{issue_id}/publish")
+def admin_publish_issue(issue_id: int, request: Request):
+    require_admin(request)
+    try:
+        issue = database.publish_issue(issue_id)
+    except database.IssueValidationError as e:
+        raise ApiError(400, "issue_invalid", "; ".join(e.problems))
+    if issue is None:
+        raise ApiError(404, "issue_not_found", "issue not found")
+    return _admin_issue(issue)
 
 # ---------- character journal review flow (Batch 6, 定稿 §8) ----------
 # Operator-only. The private truth is write-only through this API:

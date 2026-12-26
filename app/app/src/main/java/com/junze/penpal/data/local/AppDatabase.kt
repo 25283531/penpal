@@ -10,6 +10,8 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 // ---------- Entities (offline cache) ----------
@@ -45,7 +47,14 @@ data class CharacterEntity(
     val unlockState: String? = null,
     val unlockSource: String? = null,
     val canOpenNow: Boolean? = null,
-    val openPathsJson: String? = null
+    val openPathsJson: String? = null,
+    // Monthly issue state, cached exactly as served.
+    val issueStatus: String? = null,
+    val issueKey: String? = null,
+    val isNewInIssue: Boolean? = null,
+    val isResident: Boolean? = null,
+    val communicated: Boolean? = null,
+    val canWrite: Boolean? = null
 )
 
 @Entity(tableName = "letters")
@@ -120,6 +129,10 @@ interface LetterDao {
 
 // ---------- Database ----------
 
+// v6 adds monthly-issue state (issueStatus / canWrite / communicated)
+// to the character cache via the explicit MIGRATION_5_6 below, so an
+// upgrade keeps the letter cache; destructive fallback remains only
+// for pre-v5 installs.
 // v5 adds P2 photo layers / enclosed photo / unlock state / postmark
 // places to the cache (destructive migration as before: rebuilt from
 // the server on next refresh).
@@ -134,12 +147,31 @@ interface LetterDao {
 // user_read_at / character_read_at / expected_reply_at /
 // delivery_stage(_text). Pre-release app: destructive migration is fine
 // (the cache is rebuilt from the server on next refresh).
-@Database(entities = [CharacterEntity::class, LetterEntity::class], version = 5, exportSchema = false)
+@Database(entities = [CharacterEntity::class, LetterEntity::class], version = 6, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun characterDao(): CharacterDao
     abstract fun letterDao(): LetterDao
 
     companion object {
+        // v5 -> v6: monthly-issue cache columns (all nullable,
+        // matching CharacterEntity defaults). Letters untouched.
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE characters ADD COLUMN issueStatus TEXT")
+                db.execSQL(
+                    "ALTER TABLE characters ADD COLUMN issueKey TEXT")
+                db.execSQL(
+                    "ALTER TABLE characters ADD COLUMN isNewInIssue INTEGER")
+                db.execSQL(
+                    "ALTER TABLE characters ADD COLUMN isResident INTEGER")
+                db.execSQL(
+                    "ALTER TABLE characters ADD COLUMN communicated INTEGER")
+                db.execSQL(
+                    "ALTER TABLE characters ADD COLUMN canWrite INTEGER")
+            }
+        }
+
         @Volatile
         private var instance: AppDatabase? = null
 
@@ -149,7 +181,9 @@ abstract class AppDatabase : RoomDatabase() {
                     context.applicationContext,
                     AppDatabase::class.java,
                     "penpal.db"
-                ).fallbackToDestructiveMigration().build().also { instance = it }
+                ).addMigrations(MIGRATION_5_6)
+                    .fallbackToDestructiveMigration()
+                    .build().also { instance = it }
             }
     }
 }
