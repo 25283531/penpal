@@ -117,7 +117,7 @@ def _month(offset):
 
 
 def _insert_issue(offset, roster, title=None, inaugural=False,
-                  starts=None, ends=None):
+                  starts=None, ends=None, carryover=()):
     key, m_starts, m_ends = _month(offset)
     starts = starts or m_starts
     ends = ends or m_ends
@@ -135,8 +135,9 @@ def _insert_issue(offset, roster, title=None, inaugural=False,
         for i, cid in enumerate(roster):
             conn.execute(
                 "INSERT INTO issue_characters"
-                " (issue_id, character_id, sort_order, is_new)"
-                " VALUES (?, ?, ?, 0)", (cur.lastrowid, cid, i))
+                " (issue_id, character_id, sort_order, is_new,"
+                " is_carryover) VALUES (?, ?, ?, 0, ?)",
+                (cur.lastrowid, cid, i, 1 if cid in carryover else 0))
     return cur.lastrowid
 
 
@@ -790,8 +791,11 @@ _PROFILE = {
 
 
 def test_character_zip_import(admin_client):
+    # Avatar padded past the 64KB global body cap: the import-zip
+    # route is exempt (own 20MB streaming cap), so this must pass.
     data = _zip_bytes({"US07/profile.json": _PROFILE,
-                       "US07/avatar.jpg": _JPEG, "US07/life1.jpg": _JPEG,
+                       "US07/avatar.jpg": _JPEG + b"\x00" * 100_000,
+                       "US07/life1.jpg": _JPEG,
                        "US07/life2.jpg": _JPEG, "US07/work.jpg": _JPEG})
     r = admin_client.post("/api/v1/admin/characters/import-zip",
                           content=data,
@@ -804,8 +808,18 @@ def test_character_zip_import(admin_client):
     assert body["photos"] == ["avatar.jpg", "life1.jpg", "life2.jpg",
                               "life3.jpg"]
     assert body["warnings"] == []
-    # Avatar served from the data volume; format spec available.
+    # Draft pen pals are invisible: avatar 404 until set ready,
+    # then served from the data volume. Format spec available.
+    assert client.get("/static/photos/US07/avatar.jpg").status_code == 404
+    with database.connect() as conn:
+        conn.execute("UPDATE characters SET listing_status = 'ready'"
+                     " WHERE id = 'US07'")
     assert client.get("/static/photos/US07/avatar.jpg").status_code == 200
+    # Malformed character ids never reach the filesystem.
+    assert client.get(
+        "/static/photos/us07/avatar.jpg").status_code == 404
+    assert client.get(
+        "/static/photos/US7/avatar.jpg").status_code == 404
     spec = admin_client.get("/api/v1/admin/characters/import-format")
     assert spec.status_code == 200
     assert spec.json()["format"] == "slowfriend-character-zip-v1"
@@ -838,6 +852,30 @@ def test_character_zip_import_validation(admin_client):
                           content=b"nope",
                           headers={"Content-Type": "application/zip"})
     assert r.status_code == 400
+    # Wrong field types are a 400 listing, never a 500.
+    bad_types = _zip_bytes({
+        "profile.json": {**_PROFILE, "id": "US09", "name": ["x"],
+                         "age": "35", "hobbies": "园艺",
+                         "personality": 42},
+        "avatar.jpg": _JPEG})
+    r = admin_client.post("/api/v1/admin/characters/import-zip",
+                          content=bad_types,
+                          headers={"Content-Type": "application/zip"})
+    assert r.status_code == 400, r.text
+    msg = r.json().get("detail") or ""
+    assert "profile.name must be a string" in msg
+    assert "profile.age must be 18-120" in msg
+    assert "profile.hobbies must be a string list" in msg
+    # Malformed id rejected before any photos dir is created.
+    bad_id = _zip_bytes({
+        "profile.json": {**_PROFILE, "id": "../US"},
+        "avatar.jpg": _JPEG})
+    r = admin_client.post("/api/v1/admin/characters/import-zip",
+                          content=bad_id,
+                          headers={"Content-Type": "application/zip"})
+    assert r.status_code == 400, r.text
+    from app.config import settings as _settings
+    assert not (_settings.DATA_DIR / "photos" / ".." / "US").exists()
     # Missing life photos: imports as pending with warnings.
     data = _zip_bytes({"profile.json": {**_PROFILE, "id": "US08"},
                        "avatar.jpg": _JPEG})
@@ -891,3 +929,59 @@ def test_carryover_and_refeature_eligibility(admin_client):
         carryover_character_ids=["US02"])
     problems, _w = database.validate_issue_publish(draft3)
     assert any("US02" in p and "carry-over" in p for p in problems)
+
+
+def test_character_zip_streaming_cap(admin_client, monkeypatch):
+    from app import character_import
+    assert character_import.MAX_ZIP_BYTES == 20 * 1024 * 1024
+    monkeypatch.setattr(character_import, "MAX_ZIP_BYTES", 1024)
+    data = _zip_bytes({"profile.json": {**_PROFILE, "id": "US09"},
+                       "avatar.jpg": _JPEG + b"\x00" * 4096})
+    r = admin_client.post("/api/v1/admin/characters/import-zip",
+                          content=data,
+                          headers={"Content-Type": "application/zip"})
+    assert r.status_code == 413, r.text
+    assert r.json()["code"] == "request_too_large"
+    # Other routes keep the 64KB cap.
+    r = client.post("/api/v1/auth/register",
+                    content=b"x" * 70_000,
+                    headers={"Content-Type": "application/json"})
+    assert r.status_code == 413
+
+
+def test_carryover_chain_third_month_ok_fourth_year_capped():
+    _clear_issues()
+    # Explicit 2027 months: same calendar year regardless of run date.
+    def ins(month, roster, carryover=()):
+        starts, ends = database._month_window(2027, month)
+        offset = (2027 * 12 + month - 1) - (
+            database.issue_now().year * 12
+            + database.issue_now().month - 1)
+        return _insert_issue(offset, roster, starts=starts, ends=ends,
+                             carryover=carryover)
+    ins(1, ROSTER_A)                                # US02 origin
+    ins(2, ROSTER_A, carryover=["US02"])            # carried once
+    # 3rd consecutive month: eligibility + validation must pass
+    # (origin issue is part of the chain, not a gap clash).
+    elig = database.issue_eligibility("2027-03")
+    by_id = {c["id"]: c for c in elig["characters"]}
+    assert by_id["US02"]["category"] == "carryover"
+    assert by_id["US02"]["carryover_eligible"] is True, by_id["US02"]
+    starts, ends = database._month_window(2027, 3)
+    draft = database.create_issue(
+        "2027-03", "2027-03号", starts.isoformat(), ends.isoformat(),
+        ROSTER_A, carryover_character_ids=["US02"])
+    problems, _w = database.validate_issue_publish(draft)
+    assert not [p for p in problems if p.startswith("US02:")], problems
+    # 4th consecutive month in the same year hits the year cap.
+    database.delete_issue(draft["id"])
+    ins(3, ROSTER_A, carryover=["US02"])
+    starts, ends = database._month_window(2027, 4)
+    draft = database.create_issue(
+        "2027-04", "2027-04号", starts.isoformat(), ends.isoformat(),
+        ROSTER_A, carryover_character_ids=["US02"])
+    problems, _w = database.validate_issue_publish(draft)
+    assert any(p.startswith("US02:") and "max 3" in p
+               for p in problems), problems
+    assert not any(p.startswith("US02:") and "gap" in p
+                   for p in problems), problems

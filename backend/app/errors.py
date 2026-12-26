@@ -41,6 +41,8 @@ ERROR_CODES: dict[str, str] = {
     "character_not_found": "no such character",
     "character_locked": "character is locked; unlock it first",
     "character_not_in_current_issue": "pen pal is not in the current issue; redeem a past-issue pen pal first",
+    "character_retired": "pen pal is retired and cannot be newly opened",
+    "character_import_invalid": "character zip import failed validation",
     "issue_invalid": "monthly issue validation failed",
     "issue_not_found": "no such monthly issue",
     "member_required_for_early_open": "early opening a pen pal by choice needs a membership",

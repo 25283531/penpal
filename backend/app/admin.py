@@ -1276,8 +1276,19 @@ async def admin_import_character_zip(request: Request):
     draft; photos land in DATA_DIR/photos/<id>/."""
     require_admin(request)
     from .character_import import (
-        CharacterImportError, import_character_zip)
-    data = await request.body()
+        MAX_ZIP_BYTES, CharacterImportError, import_character_zip)
+    # Streaming cap (middleware exempts this route from the 64KB
+    # body limit): stop reading as soon as 20MB is exceeded rather
+    # than buffering an unbounded upload.
+    chunks = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > MAX_ZIP_BYTES:
+            raise ApiError(413, "request_too_large",
+                           "character zip exceeds 20MB")
+        chunks.append(chunk)
+    data = b"".join(chunks)
     try:
         result = import_character_zip(data)
     except CharacterImportError as e:

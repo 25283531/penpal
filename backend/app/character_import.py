@@ -21,6 +21,7 @@ they survive image upgrades (seed photos stay in the image).
 """
 import io
 import json
+import re
 import shutil
 import zipfile
 from pathlib import Path
@@ -83,6 +84,14 @@ class CharacterImportError(ValueError):
         super().__init__("; ".join(self.problems))
 
 
+def _read_capped(zf, info, limit: int) -> bytes | None:
+    """Decompress at most limit+1 bytes; None when over. A forged
+    header claiming a small file_size cannot expand unbounded."""
+    with zf.open(info) as fh:
+        blob = fh.read(limit + 1)
+    return None if len(blob) > limit else blob
+
+
 def parse_character_zip(data: bytes) -> tuple[dict, dict[str, bytes], list[str]]:
     """Return (profile, {stored_filename: bytes}, warnings)."""
     problems: list[str] = []
@@ -127,8 +136,12 @@ def parse_character_zip(data: bytes) -> tuple[dict, dict[str, bytes], list[str]]
     elif info.file_size > MAX_PROFILE_BYTES:
         problems.append("profile.json too large")
     else:
+        blob = _read_capped(zf, info, MAX_PROFILE_BYTES)
+        if blob is None:
+            problems.append("profile.json too large")
+            blob = b"{}"
         try:
-            profile = json.loads(zf.read(info).decode("utf-8"))
+            profile = json.loads(blob.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as e:
             problems.append(f"profile.json invalid: {e}")
         if profile is not None and not isinstance(profile, dict):
@@ -145,7 +158,10 @@ def parse_character_zip(data: bytes) -> tuple[dict, dict[str, bytes], list[str]]
         if info.file_size > MAX_PHOTO_BYTES:
             problems.append(f"{src} exceeds 5MB")
             continue
-        blob = zf.read(info)
+        blob = _read_capped(zf, info, MAX_PHOTO_BYTES)
+        if blob is None:
+            problems.append(f"{src} exceeds 5MB")
+            continue
         if not blob.startswith(b"\xff\xd8\xff"):
             problems.append(f"{src} is not a JPEG")
             continue
@@ -160,11 +176,29 @@ def parse_character_zip(data: bytes) -> tuple[dict, dict[str, bytes], list[str]]
     for name in sorted(unknown):
         warnings.append(f"ignored unknown file: {name}")
     if profile is not None:
+        string_fields = (
+            "id", "name", "name_en", "gender", "occupation",
+            "occupation_en", "city", "city_en", "motto", "motto_en",
+            "personality", "personality_en", "writing_style",
+            "writing_style_en", "boundaries", "boundaries_en",
+            "life_history", "life_history_en",
+            "interaction_personality")
+        for field in string_fields:
+            v = profile.get(field)
+            if v is not None and not isinstance(v, str):
+                problems.append(f"profile.{field} must be a string")
         for field in REQUIRED_FIELDS:
-            if not str(profile.get(field) or "").strip():
+            v = profile.get(field)
+            if not (isinstance(v, str) and v.strip()):
                 problems.append(f"profile.{field} is required")
+        cid = profile.get("id")
+        if isinstance(cid, str) and cid.strip() and not re.fullmatch(
+                r"[A-Z]{2}\d{2}", cid.strip().upper()):
+            problems.append(
+                "profile.id must look like US07 (2 letters + 2 digits)")
         age = profile.get("age")
         if age is not None and not (isinstance(age, int)
+                                    and not isinstance(age, bool)
                                     and 18 <= age <= 120):
             problems.append("profile.age must be 18-120")
         for field in ("hobbies", "topics"):
@@ -181,6 +215,9 @@ def parse_character_zip(data: bytes) -> tuple[dict, dict[str, bytes], list[str]]
 def import_character_zip(data: bytes) -> dict:
     profile, photos, warnings = parse_character_zip(data)
     cid = str(profile["id"]).strip().upper()
+    if not re.fullmatch(r"[A-Z]{2}\d{2}", cid):
+        raise CharacterImportError(
+            ["profile.id must look like US07 (2 letters + 2 digits)"])
     fields = {k: v for k, v in profile.items()
               if k in FORMAT_SPEC["required_fields"]
               or k in FORMAT_SPEC["optional_fields"]}

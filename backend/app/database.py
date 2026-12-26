@@ -3599,21 +3599,39 @@ def validate_issue_publish(issue: dict) -> tuple[list[str], list[str]]:
                     f"{year} (max {ISSUE_MAX_PER_YEAR} per year)")
             carryover = {r["character_id"] for r in roster
                          if r.get("is_carryover")}
-            prev_key = before[-1]["issue_key"] if before else None
+            # Carry-over chain: the contiguous run of listings
+            # ending at the immediately previous issue. The editor
+            # explicitly carrying this pen pal over again makes the
+            # whole run (origin included) intentional consecutive
+            # listings, not a republish-gap violation — otherwise
+            # the origin issue would block the 3rd consecutive
+            # month. A run in following issues is exempt only when
+            # its first entry is itself marked carry-over (it was
+            # carried from this issue). Year cap still applies, so
+            # a same-year chain stops at 3.
+            before_chain = set()
+            for i in reversed(before):
+                if cid not in i["character_ids"]:
+                    break
+                before_chain.add(i["issue_key"])
+            after_chain = set()
+            for i in after:
+                if cid not in i["character_ids"]:
+                    break
+                after_chain.add(i["issue_key"])
+            after_carry = bool(after and after[0]["issue_key"]
+                               in after_chain and any(
+                                   r.get("is_carryover")
+                                   for r in after[0]["characters"]
+                                   if r["character_id"] == cid))
             clash = []
             for i in neighbours:
                 if cid not in i["character_ids"]:
                     continue
-                # Carry-over chain: editor explicitly carried this
-                # pen pal from the immediately previous issue (and
-                # that appearance may itself be a carry-over), so
-                # consecutive listings are intentional, not a
-                # republish-gap violation. Year cap still applies.
-                entry = next((r for r in i["characters"]
-                              if r["character_id"] == cid), {})
-                if cid in carryover and (
-                        i["issue_key"] == prev_key
-                        or entry.get("is_carryover")):
+                if cid in carryover and \
+                        i["issue_key"] in before_chain:
+                    continue
+                if after_carry and i["issue_key"] in after_chain:
                     continue
                 clash.append(i["issue_key"])
             if clash:
@@ -3678,17 +3696,18 @@ def issue_eligibility(issue_key: str) -> dict:
                 reasons.append(
                     f"already {year_count} issues in {year} "
                     f"(max {ISSUE_MAX_PER_YEAR})")
+            # Whole contiguous carry-over chain ending at prev is
+            # exempt (origin included), mirroring validate: the
+            # 3rd consecutive month must stay carry-eligible.
+            chain = set()
+            if carryover:
+                for i in reversed(history):
+                    if cid not in i["character_ids"]:
+                        break
+                    chain.add(i["issue_key"])
             clash = [i["issue_key"] for i in neighbours
                      if cid in i["character_ids"]
-                     and not (carryover and prev
-                              and i["issue_key"] == prev["issue_key"])]
-            # A carry-over chain appearance in the neighbour before
-            # prev does not block re-carrying (see validate).
-            clash = [k for k in clash if not (
-                carryover and any(
-                    r.get("is_carryover") for i in neighbours
-                    if i["issue_key"] == k for r in i["characters"]
-                    if r["character_id"] == cid))]
+                     and i["issue_key"] not in chain]
             if clash:
                 reasons.append(
                     f"listed in {', '.join(clash)}; needs "

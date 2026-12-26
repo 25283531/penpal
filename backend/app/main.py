@@ -114,8 +114,10 @@ app.add_middleware(
 app.include_router(admin.router)
 app.include_router(billing.router)
 
-# Request-body size cap (prelaunch A2): no endpoint accepts uploads
-# and the largest legitimate payload is a max-length letter
+# Request-body size cap (prelaunch A2): the only upload endpoint is
+# the admin character-zip import (own 20MB streaming cap in the
+# handler, exempted below); otherwise the largest legitimate
+# payload is a max-length letter
 # (8000 raw chars; even fully \uXXXX-escaped JSON that is ~48KB),
 # so 64KB leaves headroom for every real request while refusing
 # whitespace-padded or otherwise bloated bodies before JSON parsing,
@@ -135,6 +137,14 @@ class RequestBodySizeLimitMiddleware:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http" or scope.get("method") in (
                 "GET", "HEAD", "OPTIONS"):
+            await self.app(scope, receive, send)
+            return
+        if (scope.get("method") == "POST" and scope.get("path")
+                == "/api/v1/admin/characters/import-zip"):
+            # Sole upload route: pass the stream through untouched;
+            # the handler enforces its own 20MB cap while streaming
+            # (after admin auth), so no 20MB buffer sits here and
+            # every other route keeps the 64KB cap.
             await self.app(scope, receive, send)
             return
         headers = dict(scope.get("headers") or [])
@@ -379,7 +389,15 @@ def _photo_open_for(device_id: str, character_id: str,
 def character_photo(character_id: str, filename: str,
                     exp: int | None = None, sig: str | None = None,
                     device_id: str | None = Depends(get_optional_device)):
+    if not re.fullmatch(r"[A-Z]{2}\d{2}", character_id):
+        raise ApiError(404, "photo_not_found", "photo not found")
     if filename not in PHOTO_FILES:
+        raise ApiError(404, "photo_not_found", "photo not found")
+    char = database.get_character(character_id)
+    if char is not None and char.get("listing_status") == "draft":
+        # Unpublished pen pals are invisible, avatar included —
+        # a guessed /static/photos/US07/avatar.jpg must not leak
+        # a draft import before the editor sets it ready.
         raise ApiError(404, "photo_not_found", "photo not found")
     path = PHOTOS_DIR / character_id / filename
     if not path.is_file():
