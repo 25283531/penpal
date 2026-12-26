@@ -1261,6 +1261,35 @@ def admin_create_character(body: CharacterIn, request: Request):
     return _admin_character(created)
 
 
+@router.get("/characters/import-format")
+def admin_character_import_format(request: Request):
+    """Zip import format spec for monthly pen pals."""
+    require_admin(request)
+    from .character_import import FORMAT_SPEC
+    return FORMAT_SPEC
+
+
+@router.post("/characters/import-zip", status_code=201)
+async def admin_import_character_zip(request: Request):
+    """Upload one character zip (raw body, application/zip):
+    profile.json + avatar.jpg (+ life1/life2/work.jpg). Creates a
+    draft; photos land in DATA_DIR/photos/<id>/."""
+    require_admin(request)
+    from .character_import import (
+        CharacterImportError, import_character_zip)
+    data = await request.body()
+    try:
+        result = import_character_zip(data)
+    except CharacterImportError as e:
+        raise ApiError(400, "character_import_invalid",
+                       "; ".join(e.problems))
+    except database.IssueValidationError as e:
+        raise ApiError(400, "character_import_invalid",
+                       "; ".join(e.problems))
+    return {"character": _admin_character(result["character"]),
+            "photos": result["photos"], "warnings": result["warnings"]}
+
+
 @router.put("/characters/{character_id}")
 def admin_update_character(character_id: str, body: CharacterUpdateIn,
                            request: Request):
@@ -1282,12 +1311,14 @@ class IssueIn(BaseModel):
     ends_at: str = Field(..., max_length=40)
     character_ids: list[str] = Field(default_factory=list, max_length=40)
     new_character_ids: list[str] = Field(default_factory=list, max_length=40)
+    carryover_character_ids: list[str] = Field(default_factory=list, max_length=40)
 
 
 class IssueUpdateIn(BaseModel):
     title: str | None = Field(default=None, max_length=120)
     character_ids: list[str] | None = Field(default=None, max_length=40)
     new_character_ids: list[str] | None = Field(default=None, max_length=40)
+    carryover_character_ids: list[str] | None = Field(default=None, max_length=40)
 
 
 def _admin_issue(issue: dict) -> dict:
@@ -1300,6 +1331,14 @@ def admin_list_issues(request: Request):
     return [_admin_issue(i) for i in database.list_issues()]
 
 
+@router.get("/issues/eligibility")
+def admin_issue_eligibility(request: Request, issue_key: str = ""):
+    """Roster picker: carry-over / re-feature / new / blocked with
+    republish-gap and year-cap reasons for the target month."""
+    require_admin(request)
+    return database.issue_eligibility(issue_key)
+
+
 @router.post("/issues", status_code=201)
 def admin_create_issue(body: IssueIn, request: Request):
     """Create a draft monthly issue. Shape is checked now (month
@@ -1310,7 +1349,8 @@ def admin_create_issue(body: IssueIn, request: Request):
     try:
         issue = database.create_issue(
             body.issue_key, body.title, body.starts_at, body.ends_at,
-            body.character_ids, body.new_character_ids)
+            body.character_ids, body.new_character_ids,
+            body.carryover_character_ids)
     except database.IssueValidationError as e:
         raise ApiError(400, "issue_invalid", "; ".join(e.problems))
     return _admin_issue(issue)
@@ -1324,7 +1364,8 @@ def admin_update_issue(issue_id: int, body: IssueUpdateIn,
         issue = database.update_issue(
             issue_id, title=body.title,
             character_ids=body.character_ids,
-            new_character_ids=body.new_character_ids)
+            new_character_ids=body.new_character_ids,
+            carryover_character_ids=body.carryover_character_ids)
     except database.IssueValidationError as e:
         raise ApiError(400, "issue_invalid", "; ".join(e.problems))
     if issue is None:

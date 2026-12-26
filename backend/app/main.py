@@ -364,7 +364,7 @@ def _photo_open_for(device_id: str, character_id: str,
                     filename: str) -> bool:
     """Per-user layer check (review2 P1): enclosed to THIS user, or
     grandfathered by their (non-crisis) reply count."""
-    char = BY_ID.get(character_id) or {}
+    char = BY_ID.get(character_id) or {"id": character_id}
     entry = next((e for e in enclosed_photo_catalog(char)
                   if e["filename"] == filename), None)
     if entry is None:
@@ -379,9 +379,15 @@ def _photo_open_for(device_id: str, character_id: str,
 def character_photo(character_id: str, filename: str,
                     exp: int | None = None, sig: str | None = None,
                     device_id: str | None = Depends(get_optional_device)):
-    if character_id not in BY_ID or filename not in PHOTO_FILES:
+    if filename not in PHOTO_FILES:
         raise ApiError(404, "photo_not_found", "photo not found")
     path = PHOTOS_DIR / character_id / filename
+    if not path.is_file():
+        # Zip-imported pen pals keep photos in the data volume.
+        from .config import settings as _settings
+        path = _settings.DATA_DIR / "photos" / character_id / filename
+    if character_id not in BY_ID and not path.is_file():
+        raise ApiError(404, "photo_not_found", "photo not found")
     if not path.is_file():
         raise ApiError(404, "photo_not_found", "photo not found")
     if filename == "avatar.jpg":

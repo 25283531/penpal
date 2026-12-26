@@ -440,9 +440,14 @@
         <label>刊名</label><input type="text" id="new-issue-title" placeholder="2027年2月号">
         <label>生效（当月 1 日 00:00，Asia/Shanghai）</label><input type="text" id="new-issue-starts" placeholder="2027-02-01T00:00:00+08:00">
         <label>结束（次月 1 日 00:00）</label><input type="text" id="new-issue-ends" placeholder="2027-03-01T00:00:00+08:00">
-        <label>阵容（人物 ID，逗号/空格分隔，含 AI01）</label><textarea id="new-issue-chars" rows="2" placeholder="US01, UK02, CA03, AU02, SG02, TW01, HK01, US04, UK03, AI01"></textarea>
+        <label>阵容选择（填刊号后自动加载；沿用=上期人物连续刊登，复刊须隔 2 期且每年 ≤3 期）</label>
+        <div id="issue-picker"><p class="muted">先填刊号（YYYY-MM）加载可选人物。</p></div>
+        <p class="muted" id="issue-picker-count"></p>
+        <label>阵容（人物 ID，可手改，含 AI01）</label><textarea id="new-issue-chars" rows="2" placeholder="US01, UK02, CA03, AU02, SG02, TW01, HK01, US04, UK03, AI01"></textarea>
+        <label>其中沿用上期（自动填，可手改）</label><input type="text" id="new-issue-carryover" placeholder="US01">
         <label>其中新刊登（可选）</label><input type="text" id="new-issue-new" placeholder="US04">
         <br><button class="btn" id="new-issue-btn">创建草稿</button>
+        <button class="btn secondary" id="edit-issue-btn" style="display:none">保存草稿阵容</button>
 
         <h3><span class="no">四</span>新增人物（人物库）</h3>
         <p class="muted">新建默认草稿（draft），用户看不到；双语档案定稿、照片就绪后在上方人物列表改为 ready，才能排进刊期。照片文件仍随镜像/数据卷发布，这里只管状态门。</p>
@@ -457,6 +462,11 @@
         <label>边界（知己，非恋人）</label><textarea id="new-char-boundaries" rows="2"></textarea>
         <label>人生经历（定稿）</label><textarea id="new-char-life" rows="3"></textarea>
         <br><button class="btn" id="new-char-btn">创建人物（草稿）</button>
+        <h4>或上传人物 zip 包导入</h4>
+        <p class="muted">一个 zip 一位人物（可套一层文件夹）：<code>profile.json</code>（必填字段 id/name/gender/occupation/personality/writing_style/boundaries/life_history，双语 *_en 发布前必填）+ <code>avatar.jpg</code>（必填）+ <code>life1.jpg</code>/<code>life2.jpg</code>/<code>work.jpg</code>（可选，四张齐 photo_status=ready）。照片须 JPEG、单张 ≤5MB、zip ≤20MB。导入为草稿，照片存数据卷。完整格式见 <code>GET /api/v1/admin/characters/import-format</code>。</p>
+        <input type="file" id="char-zip-file" accept=".zip,application/zip">
+        <br><button class="btn" id="char-zip-btn">上传 zip 导入（草稿）</button>
+        <p class="muted" id="char-zip-result"></p>
 
         <h3><span class="no">五</span>活动管理</h3>
         <div id="activities-list"></div>
@@ -817,6 +827,7 @@ async function loadIssues() {
     (i.status === "draft"
       ? `<button class="btn secondary small" data-issue-validate="${i.id}">校验</button> ` +
         `<button class="btn small" data-issue-publish="${i.id}">发布</button> ` +
+        `<button class="btn secondary small" data-issue-edit="${i.id}">编辑阵容</button> ` +
         `<button class="btn secondary small" data-issue-delete="${i.id}">删除草稿</button>`
       : `<button class="btn secondary small" data-issue-validate="${i.id}">校验</button>`) +
     `</div>`
@@ -834,6 +845,19 @@ async function loadIssues() {
       toast("已发布 " + r.issue_key + ((r.warnings || []).length ? "（提醒：" + r.warnings.join("；") + "）" : ""));
       await loadIssues();
     } catch (e) { toast("发布失败：" + e.message); }
+  }));
+  document.querySelectorAll("[data-issue-edit]").forEach(b => b.addEventListener("click", async () => {
+    const issue = issues.find(i => String(i.id) === b.getAttribute("data-issue-edit"));
+    if (!issue) return;
+    editingIssueId = issue.id;
+    $("new-issue-key").value = issue.issue_key;
+    $("new-issue-title").value = issue.title;
+    $("new-issue-starts").value = issue.starts_at;
+    $("new-issue-ends").value = issue.ends_at;
+    $("edit-issue-btn").style.display = "";
+    await loadIssuePicker(issue.character_ids,
+      (issue.characters || []).filter(c => c.is_carryover).map(c => c.character_id));
+    toast("已载入草稿 " + issue.issue_key + "，改完点保存草稿阵容");
   }));
   document.querySelectorAll("[data-issue-delete]").forEach(b => b.addEventListener("click", async () => {
     try {
@@ -1020,13 +1044,66 @@ $("new-msg-btn").addEventListener("click", async () => {
   try { await api("/api/v1/admin/messages", { method: "POST", body: JSON.stringify({ title: $("new-msg-title").value, body: $("new-msg-body").value }) }); toast("已创建"); await loadAll(); } catch (e) { toast("创建失败：" + e.message); }
 });
 const splitIds = v => v.split(/[\s,，]+/).map(x => x.trim().toUpperCase()).filter(Boolean);
+
+let editingIssueId = null;
+const pickerGroups = [["resident","常驻"],["carryover","上期沿用（勾选即连续刊登）"],
+  ["refeature","往期复刊（已满足间隔）"],["new","新人物（未刊登）"]];
+async function loadIssuePicker(selected, carryover) {
+  const key = $("new-issue-key").value.trim();
+  if (!/^\d{4}-\d{2}$/.test(key)) return;
+  const data = await api(`/api/v1/admin/issues/eligibility?issue_key=${key}`);
+  const sel = new Set(selected || splitIds($("new-issue-chars").value));
+  const carry = new Set(carryover || splitIds($("new-issue-carryover").value));
+  $("issue-picker").innerHTML =
+    `<p class="muted">上一期：${esc(data.previous_issue_key || "无")}</p>` +
+    pickerGroups.map(([cat, label]) => {
+      const chars = data.characters.filter(c => c.category === cat);
+      if (!chars.length) return "";
+      return `<div><b>${label}</b><br>` + chars.map(c => {
+        const dis = !c.eligible && !sel.has(c.id);
+        return `<label style="display:inline-block;margin:2px 10px 2px 0">` +
+          `<input type="checkbox" data-picker="${esc(c.id)}" data-cat="${cat}" ` +
+          `${sel.has(c.id) || c.category === "resident" ? "checked" : ""} ${dis ? "disabled" : ""}> ` +
+          `${esc(c.id)} ${esc(c.name)}` +
+          (c.last_issue_key ? ` <span class="muted">上次 ${esc(c.last_issue_key)}·今年${c.appearances_this_year}期</span>` : "") +
+          (dis ? ` <span class="muted">(${esc(c.reasons.join("；"))})</span>` : "") +
+          `</label>`;
+      }).join("") + `</div>`;
+    }).join("");
+  document.querySelectorAll("[data-picker]").forEach(cb =>
+    cb.addEventListener("change", syncPicker));
+  syncPicker(carry);
+}
+function syncPicker(carry) {
+  const boxes = [...document.querySelectorAll("[data-picker]:checked")];
+  $("new-issue-chars").value = boxes.map(b => b.getAttribute("data-picker")).join(", ");
+  const carryIds = boxes.filter(b => b.getAttribute("data-cat") === "carryover")
+    .map(b => b.getAttribute("data-picker"));
+  $("new-issue-carryover").value = carryIds.join(", ");
+  $("issue-picker-count").textContent =
+    `已选 ${boxes.length} 人（须 10–12，含 AI01），其中沿用 ${carryIds.length} 人`;
+}
+$("new-issue-key").addEventListener("change", () => loadIssuePicker().catch(e => toast(e.message)));
+$("edit-issue-btn").addEventListener("click", async () => {
+  if (!editingIssueId) return;
+  try {
+    await api(`/api/v1/admin/issues/${editingIssueId}`, { method: "PUT", body: JSON.stringify({
+      title: $("new-issue-title").value.trim(),
+      character_ids: splitIds($("new-issue-chars").value),
+      new_character_ids: splitIds($("new-issue-new").value),
+      carryover_character_ids: splitIds($("new-issue-carryover").value) }) });
+    toast("草稿阵容已保存，先校验再发布"); editingIssueId = null;
+    $("edit-issue-btn").style.display = "none"; await loadIssues();
+  } catch (e) { toast("保存失败：" + e.message); }
+});
 $("new-issue-btn").addEventListener("click", async () => {
   try {
     await api("/api/v1/admin/issues", { method: "POST", body: JSON.stringify({
       issue_key: $("new-issue-key").value.trim(), title: $("new-issue-title").value.trim(),
       starts_at: $("new-issue-starts").value.trim(), ends_at: $("new-issue-ends").value.trim(),
       character_ids: splitIds($("new-issue-chars").value),
-      new_character_ids: splitIds($("new-issue-new").value) }) });
+      new_character_ids: splitIds($("new-issue-new").value),
+      carryover_character_ids: splitIds($("new-issue-carryover").value) }) });
     toast("草稿已创建，先校验再发布"); await loadIssues();
   } catch (e) { toast("创建失败：" + e.message); }
 });
@@ -1044,6 +1121,21 @@ $("new-char-btn").addEventListener("click", async () => {
       listing_status: "draft", photo_status: "pending" }) });
     toast("人物草稿已创建"); await loadCharacters();
   } catch (e) { toast("创建失败：" + e.message); }
+});
+$("char-zip-btn").addEventListener("click", async () => {
+  const f = $("char-zip-file").files[0];
+  if (!f) { toast("先选 zip 文件"); return; }
+  try {
+    const r = await fetch("/api/v1/admin/characters/import-zip", {
+      method: "POST", headers: { "Content-Type": "application/zip" },
+      body: await f.arrayBuffer() });
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(body.detail || body.message || r.status);
+    $("char-zip-result").textContent =
+      `已导入 ${body.character.id}（草稿），照片 ${body.photos.join(", ")}` +
+      (body.warnings.length ? "；警告：" + body.warnings.join("；") : "");
+    toast("zip 导入成功"); await loadCharacters();
+  } catch (e) { toast("导入失败：" + e.message); }
 });
 $("new-act-btn").addEventListener("click", async () => {
   try { await api("/api/v1/admin/activities", { method: "POST", body: JSON.stringify({ title: $("new-act-title").value, body: $("new-act-body").value }) }); toast("已创建"); await loadAll(); } catch (e) { toast("创建失败：" + e.message); }

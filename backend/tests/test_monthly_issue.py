@@ -762,3 +762,132 @@ def test_current_grace_no_choice_ticket_or_quota():
     assert r.status_code == 200, r.text
     assert database.unlock_sources(device_id)["US02"] == "member_choice"
     assert database.member_choice_remaining(device_id) == before - 1
+
+
+def _zip_bytes(files):
+    import io
+    import json as _json
+    import zipfile as _zf
+    buf = io.BytesIO()
+    with _zf.ZipFile(buf, "w") as z:
+        for name, blob in files.items():
+            z.writestr(name, _json.dumps(blob) if isinstance(blob, dict)
+                       else blob)
+    return buf.getvalue()
+
+
+_JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 64
+_PROFILE = {
+    "id": "US07", "name": "测试", "name_en": "Test", "age": 35,
+    "gender": "女", "occupation": "教师", "occupation_en": "Teacher",
+    "city": "丹佛", "city_en": "Denver", "motto": "慢慢来",
+    "motto_en": "Slowly", "personality": "温和",
+    "personality_en": "Gentle", "writing_style": "长信",
+    "writing_style_en": "Long", "boundaries": "知己",
+    "boundaries_en": "Confidant", "life_history": "经历",
+    "life_history_en": "Story", "hobbies": ["园艺"], "topics": ["日常"],
+}
+
+
+def test_character_zip_import(admin_client):
+    data = _zip_bytes({"US07/profile.json": _PROFILE,
+                       "US07/avatar.jpg": _JPEG, "US07/life1.jpg": _JPEG,
+                       "US07/life2.jpg": _JPEG, "US07/work.jpg": _JPEG})
+    r = admin_client.post("/api/v1/admin/characters/import-zip",
+                          content=data,
+                          headers={"Content-Type": "application/zip"})
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert body["character"]["id"] == "US07"
+    assert body["character"]["listing_status"] == "draft"
+    assert body["character"]["photo_status"] == "ready"
+    assert body["photos"] == ["avatar.jpg", "life1.jpg", "life2.jpg",
+                              "life3.jpg"]
+    assert body["warnings"] == []
+    # Avatar served from the data volume; format spec available.
+    assert client.get("/static/photos/US07/avatar.jpg").status_code == 200
+    spec = admin_client.get("/api/v1/admin/characters/import-format")
+    assert spec.status_code == 200
+    assert spec.json()["format"] == "slowfriend-character-zip-v1"
+    # Duplicate import refused, no overwrite.
+    r = admin_client.post("/api/v1/admin/characters/import-zip",
+                          content=data,
+                          headers={"Content-Type": "application/zip"})
+    assert r.status_code == 400
+    # Cleanup so other suites see the seed cast only.
+    import shutil
+    from app.config import settings
+    shutil.rmtree(settings.DATA_DIR / "photos" / "US07",
+                  ignore_errors=True)
+    with database.connect() as conn:
+        conn.execute("DELETE FROM characters WHERE id = 'US07'")
+
+
+def test_character_zip_import_validation(admin_client):
+    bad = _zip_bytes({"profile.json": {"id": "US08"},
+                      "avatar.jpg": b"not-jpeg",
+                      "../evil.jpg": _JPEG})
+    r = admin_client.post("/api/v1/admin/characters/import-zip",
+                          content=bad,
+                          headers={"Content-Type": "application/zip"})
+    assert r.status_code == 400
+    msg = r.json().get("detail") or r.json().get("message") or ""
+    assert "not a JPEG" in msg and "unsafe" in msg
+    assert "profile.name is required" in msg
+    r = admin_client.post("/api/v1/admin/characters/import-zip",
+                          content=b"nope",
+                          headers={"Content-Type": "application/zip"})
+    assert r.status_code == 400
+    # Missing life photos: imports as pending with warnings.
+    data = _zip_bytes({"profile.json": {**_PROFILE, "id": "US08"},
+                       "avatar.jpg": _JPEG})
+    r = admin_client.post("/api/v1/admin/characters/import-zip",
+                          content=data,
+                          headers={"Content-Type": "application/zip"})
+    assert r.status_code == 201, r.text
+    assert r.json()["character"]["photo_status"] == "pending"
+    assert len(r.json()["warnings"]) == 3
+    import shutil
+    from app.config import settings
+    shutil.rmtree(settings.DATA_DIR / "photos" / "US08",
+                  ignore_errors=True)
+    with database.connect() as conn:
+        conn.execute("DELETE FROM characters WHERE id = 'US08'")
+
+
+def test_carryover_and_refeature_eligibility(admin_client):
+    _clear_issues()
+    _insert_issue(-4, ROSTER_A)   # US02 long ago
+    _insert_issue(-3, ["AI01"])
+    _insert_issue(-2, ["AI01"])
+    _insert_issue(-1, ROSTER_B)   # previous issue
+    key, starts, ends = _month(0)
+    elig = database.issue_eligibility(key)
+    by_id = {c["id"]: c for c in elig["characters"]}
+    assert elig["previous_issue_key"] == _month(-1)[0]
+    assert by_id["US01"]["category"] == "carryover"
+    assert by_id["US01"]["carryover_eligible"] is True
+    assert by_id["US02"]["category"] == "refeature"
+    assert by_id["US02"]["eligible"] is True
+    assert by_id["AI01"]["category"] == "resident"
+    # Draft carrying US01 over + re-featuring US02 validates clean
+    # of republish problems (other roster members rotate in).
+    roster = ["US01", "US02", "UK02", "CA02", "AU02", "SG02",
+              "TW01", "HK01", "US04", "AI01"]
+    draft = database.create_issue(
+        key, f"{key}号", starts.isoformat(), ends.isoformat(), roster,
+        carryover_character_ids=["US01"])
+    problems, _w = database.validate_issue_publish(draft)
+    assert not [p for p in problems if "republish" in p
+                or "carry-over" in p], problems
+    # Without the carry-over mark the same roster breaks the gap.
+    draft2 = database.update_issue(draft["id"], character_ids=roster,
+                                   carryover_character_ids=[])
+    problems, _w = database.validate_issue_publish(draft2)
+    assert any("US01" in p and "gap" in p for p in problems), problems
+    # Carry-over mark for someone not in previous issue is invalid.
+    draft3 = database.update_issue(
+        draft["id"], character_ids=roster,
+        carryover_character_ids=["US02"])
+    problems, _w = database.validate_issue_publish(draft3)
+    assert any("US02" in p and "carry-over" in p for p in problems)

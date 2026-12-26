@@ -581,6 +581,7 @@ CREATE TABLE IF NOT EXISTS issue_characters (
     -- survive character-row surgery, like letters/unlocks
     sort_order INTEGER NOT NULL DEFAULT 0,
     is_new INTEGER NOT NULL DEFAULT 0,
+    is_carryover INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (issue_id, character_id)
 );
 CREATE INDEX IF NOT EXISTS idx_issue_characters_character
@@ -1203,6 +1204,9 @@ def _migrate_columns() -> None:
         ],
         "token_usage_ledger": [
             ("provider_total_tokens", "INTEGER"),
+        ],
+        "issue_characters": [
+            ("is_carryover", "INTEGER NOT NULL DEFAULT 0"),
         ],
         "subscriptions": [
             ("last_notification_uuid", "TEXT"),
@@ -3256,6 +3260,7 @@ def _issue_dict(row: dict, roster: list[dict]) -> dict:
             {"character_id": r["character_id"],
              "sort_order": r["sort_order"],
              "is_new": bool(r["is_new"]),
+             "is_carryover": bool(r.get("is_carryover")),
              "is_resident": r["character_id"] == ISSUE_RESIDENT_ID}
             for r in roster
         ],
@@ -3265,7 +3270,8 @@ def _issue_dict(row: dict, roster: list[dict]) -> dict:
 
 def _issue_roster(conn, issue_id: int) -> list[dict]:
     return [dict(r) for r in conn.execute(
-        "SELECT character_id, sort_order, is_new FROM issue_characters"
+        "SELECT character_id, sort_order, is_new, is_carryover"
+        " FROM issue_characters"
         " WHERE issue_id = ? ORDER BY sort_order, character_id",
         (issue_id,)).fetchall()]
 
@@ -3306,8 +3312,10 @@ def issue_phase(issue: dict, now: datetime | None = None) -> str:
     return "archive"
 
 
-def _normalise_roster(character_ids, new_ids=None) -> list[dict]:
+def _normalise_roster(character_ids, new_ids=None,
+                      carryover_ids=None) -> list[dict]:
     new_set = set(new_ids or [])
+    carry_set = set(carryover_ids or [])
     roster, seen = [], set()
     for i, cid in enumerate(character_ids or []):
         cid = str(cid).strip()
@@ -3315,7 +3323,8 @@ def _normalise_roster(character_ids, new_ids=None) -> list[dict]:
             continue
         seen.add(cid)
         roster.append({"character_id": cid, "sort_order": i,
-                       "is_new": cid in new_set})
+                       "is_new": cid in new_set,
+                       "is_carryover": cid in carry_set})
     return roster
 
 
@@ -3348,9 +3357,11 @@ def _validate_issue_shape(issue_key: str, starts, ends,
 
 
 def create_issue(issue_key: str, title: str, starts_at, ends_at,
-                 character_ids, new_character_ids=None) -> dict:
+                 character_ids, new_character_ids=None,
+                 carryover_character_ids=None) -> dict:
     starts, ends = _parse_issue_dt(starts_at), _parse_issue_dt(ends_at)
-    roster = _normalise_roster(character_ids, new_character_ids)
+    roster = _normalise_roster(character_ids, new_character_ids,
+                               carryover_character_ids)
     problems = _validate_issue_shape(issue_key, starts, ends, roster)
     if not (title or "").strip():
         problems.append("title is required")
@@ -3384,10 +3395,11 @@ def create_issue(issue_key: str, title: str, starts_at, ends_at,
         for r in roster:
             conn.execute(
                 "INSERT INTO issue_characters"
-                " (issue_id, character_id, sort_order, is_new)"
-                " VALUES (?, ?, ?, ?)",
+                " (issue_id, character_id, sort_order, is_new,"
+                " is_carryover) VALUES (?, ?, ?, ?, ?)",
                 (issue_id, r["character_id"], r["sort_order"],
-                 1 if r["is_new"] else 0))
+                 1 if r["is_new"] else 0,
+                 1 if r.get("is_carryover") else 0))
     return get_issue(issue_id)
 
 
@@ -3411,7 +3423,8 @@ def _get_issue_conn(conn, issue_id: int) -> dict | None:
 
 
 def update_issue(issue_id: int, title=None, character_ids=None,
-                 new_character_ids=None) -> dict | None:
+                 new_character_ids=None,
+                 carryover_character_ids=None) -> dict | None:
     """Drafts are freely editable. A published issue's roster and
     window are history — only its title may change. Status is
     re-read inside the write transaction (TOCTOU-safe)."""
@@ -3432,7 +3445,9 @@ def update_issue(issue_id: int, title=None, character_ids=None,
                 "UPDATE issues SET title = ?, updated_at = ? WHERE id = ?",
                 (title.strip(), _now_iso(), issue_id))
         if character_ids is not None:
-            roster = _normalise_roster(character_ids, new_character_ids)
+            roster = _normalise_roster(
+                character_ids, new_character_ids,
+                carryover_character_ids)
             known = {r[0] for r in conn.execute("SELECT id FROM characters")}
             unknown = [r["character_id"] for r in roster
                        if r["character_id"] not in known]
@@ -3444,10 +3459,11 @@ def update_issue(issue_id: int, title=None, character_ids=None,
             for r in roster:
                 conn.execute(
                     "INSERT INTO issue_characters"
-                    " (issue_id, character_id, sort_order, is_new)"
-                    " VALUES (?, ?, ?, ?)",
+                    " (issue_id, character_id, sort_order, is_new,"
+                    " is_carryover) VALUES (?, ?, ?, ?, ?)",
                     (issue_id, r["character_id"], r["sort_order"],
-                     1 if r["is_new"] else 0))
+                     1 if r["is_new"] else 0,
+                     1 if r.get("is_carryover") else 0))
             conn.execute(
                 "UPDATE issues SET updated_at = ? WHERE id = ?",
                 (_now_iso(), issue_id))
@@ -3552,6 +3568,15 @@ def validate_issue_publish(issue: dict) -> tuple[list[str], list[str]]:
             problems.append(
                 f"window overlaps published issue {other['issue_key']}")
     if not issue["is_inaugural"]:
+        prev = [i for i in others
+                if i["starts_at"] < issue["starts_at"]]
+        prev_ids = set(prev[-1]["character_ids"]) if prev else set()
+        for r in roster:
+            if r.get("is_carryover") and \
+                    r["character_id"] not in prev_ids:
+                problems.append(
+                    f"{r['character_id']}: marked carry-over but was "
+                    "not in the previous published issue")
         # Republish rules (复刊): at most 3 issues per calendar year
         # and at least 2 issues between appearances, Ari exempt.
         history = sorted(
@@ -3572,8 +3597,25 @@ def validate_issue_publish(issue: dict) -> tuple[list[str], list[str]]:
                 problems.append(
                     f"{cid}: already listed {len(same_year)} times in "
                     f"{year} (max {ISSUE_MAX_PER_YEAR} per year)")
-            clash = [i["issue_key"] for i in neighbours
-                     if cid in i["character_ids"]]
+            carryover = {r["character_id"] for r in roster
+                         if r.get("is_carryover")}
+            prev_key = before[-1]["issue_key"] if before else None
+            clash = []
+            for i in neighbours:
+                if cid not in i["character_ids"]:
+                    continue
+                # Carry-over chain: editor explicitly carried this
+                # pen pal from the immediately previous issue (and
+                # that appearance may itself be a carry-over), so
+                # consecutive listings are intentional, not a
+                # republish-gap violation. Year cap still applies.
+                entry = next((r for r in i["characters"]
+                              if r["character_id"] == cid), {})
+                if cid in carryover and (
+                        i["issue_key"] == prev_key
+                        or entry.get("is_carryover")):
+                    continue
+                clash.append(i["issue_key"])
             if clash:
                 problems.append(
                     f"{cid}: listed in {', '.join(clash)}; republish "
@@ -3598,6 +3640,79 @@ def validate_issue_publish(issue: dict) -> tuple[list[str], list[str]]:
         if counts[-1] - counts[0] > 4:
             warnings.append(f"gender balance is uneven: {genders}")
     return problems, warnings
+
+
+def issue_eligibility(issue_key: str) -> dict:
+    """Editor picker data for a target month: every character with
+    category carryover (in previous published issue) / refeature
+    (past, gap+year rules pass) / new (never published) / blocked
+    with reasons. Mirrors validate_issue_publish republish rules."""
+    year = (issue_key or "")[:4]
+    starts = None
+    if re.fullmatch(r"\d{4}-\d{2}", issue_key or ""):
+        starts, _ = _month_window(int(year), int(issue_key[5:7]))
+    published = [i for i in list_issues() if i["status"] == "published"
+                 and (starts is None
+                      or i["starts_at"] < starts.isoformat())]
+    prev = published[-1] if published else None
+    prev_ids = set(prev["character_ids"]) if prev else set()
+    history = [i for i in published if not i["is_inaugural"]]
+    neighbours = history[-ISSUE_MIN_GAP_ISSUES:]
+    out = []
+    for char in list_characters(include_draft=True):
+        cid = char["id"]
+        appearances = [i for i in published
+                       if cid in i["character_ids"]]
+        last = appearances[-1]["issue_key"] if appearances else None
+        year_count = len([i for i in history
+                          if i["issue_key"][:4] == year
+                          and cid in i["character_ids"]])
+        reasons = []
+        if (char.get("listing_status") or "ready") != "ready":
+            reasons.append(f"listing_status={char.get('listing_status')}")
+        if char.get("photo_status") != "ready":
+            reasons.append("photo not ready")
+        carryover = cid in prev_ids and cid != ISSUE_RESIDENT_ID
+        if cid != ISSUE_RESIDENT_ID:
+            if year_count >= ISSUE_MAX_PER_YEAR:
+                reasons.append(
+                    f"already {year_count} issues in {year} "
+                    f"(max {ISSUE_MAX_PER_YEAR})")
+            clash = [i["issue_key"] for i in neighbours
+                     if cid in i["character_ids"]
+                     and not (carryover and prev
+                              and i["issue_key"] == prev["issue_key"])]
+            # A carry-over chain appearance in the neighbour before
+            # prev does not block re-carrying (see validate).
+            clash = [k for k in clash if not (
+                carryover and any(
+                    r.get("is_carryover") for i in neighbours
+                    if i["issue_key"] == k for r in i["characters"]
+                    if r["character_id"] == cid))]
+            if clash:
+                reasons.append(
+                    f"listed in {', '.join(clash)}; needs "
+                    f"{ISSUE_MIN_GAP_ISSUES}-issue gap")
+        if cid == ISSUE_RESIDENT_ID:
+            category = "resident"
+        elif carryover:
+            category = "carryover"
+        elif not appearances:
+            category = "new"
+        else:
+            category = "refeature"
+        out.append({
+            "id": cid, "name": char["name"],
+            "listing_status": char.get("listing_status") or "ready",
+            "photo_status": char.get("photo_status"),
+            "category": category, "eligible": not reasons,
+            "reasons": reasons, "last_issue_key": last,
+            "appearances_this_year": year_count,
+            "carryover_eligible": bool(carryover and not reasons),
+        })
+    return {"issue_key": issue_key,
+            "previous_issue_key": prev["issue_key"] if prev else None,
+            "characters": out}
 
 
 def publish_issue(issue_id: int) -> dict | None:
