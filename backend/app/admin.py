@@ -36,6 +36,8 @@ import hashlib
 import hmac
 import json
 import logging
+import math
+import re
 import os
 import secrets
 import sqlite3
@@ -296,6 +298,17 @@ def admin_dashboard(request: Request):
     return database.dashboard_stats()
 
 
+@router.get("/wallet")
+def admin_wallet(request: Request):
+    """Wallet Batch 3 + 1C three-zone read-only report: site
+    token alert lines (alert only, never a fuse), provider cost
+    + balance runway, counting health with hashed top
+    principals. Aggregates only — no device, email, or content."""
+    require_admin(request)
+    from . import usage_ledger
+    return usage_ledger.wallet_report()
+
+
 @router.get("/scheduler-runs")
 def admin_scheduler_runs(request: Request, limit: int = 20):
     """Recent automatic reply-scheduler passes (counts only — no
@@ -513,6 +526,58 @@ def _masked_settings() -> dict[str, str]:
     return out
 
 
+def _validate_provider_balances(raw) -> str:
+    """Normalize admin-maintained provider balances (Batch 3):
+    {"provider": {"balance": n, "currency": "CNY", "low": n}}.
+    Accepts the dict or its JSON string; anything malformed is a
+    400, never silently stored (a bad balance would corrupt the
+    runway estimate the alerting depends on)."""
+    if raw is None or raw == "":
+        return ""
+    data = raw
+    if isinstance(raw, str):
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            raise ApiError(400, "invalid_provider_balances",
+                           "provider balances must be JSON")
+    if not isinstance(data, dict):
+        raise ApiError(400, "invalid_provider_balances",
+                       "provider balances must be an object")
+    out = {}
+    for provider, entry in data.items():
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}",
+                            str(provider)):
+            raise ApiError(400, "invalid_provider_balances",
+                           f"bad provider name: {provider!r}")
+        if not isinstance(entry, dict):
+            raise ApiError(400, "invalid_provider_balances",
+                           f"balance entry for {provider} must be "
+                           "an object")
+        try:
+            balance = float(entry["balance"])
+            low = float(entry.get("low") or 0)
+        except (KeyError, TypeError, ValueError):
+            raise ApiError(400, "invalid_provider_balances",
+                           f"balance for {provider} must be a "
+                           "number")
+        if isinstance(entry.get("balance"), bool) or \
+                isinstance(entry.get("low"), bool) or \
+                not math.isfinite(balance) or balance < 0 or \
+                not math.isfinite(low) or low < 0:
+            raise ApiError(400, "invalid_provider_balances",
+                           f"balance/low for {provider} must be "
+                           "finite and >= 0")
+        currency = str(entry.get("currency") or "").strip().upper()
+        if not re.fullmatch(r"[A-Z]{3}", currency):
+            raise ApiError(400, "invalid_provider_balances",
+                           f"currency for {provider} must be a "
+                           "3-letter code")
+        out[str(provider)] = {"balance": balance, "low": low,
+                              "currency": currency}
+    return json.dumps(out, ensure_ascii=False) if out else ""
+
+
 def _validate_settings(values: dict) -> dict[str, str]:
     cleaned: dict[str, str] = {}
     for key, raw in values.items():
@@ -647,6 +712,23 @@ def _validate_settings(values: dict) -> dict[str, str]:
                 raise ApiError(400, "invalid_wallet_cap",
                                "wallet cap must be 1000-100000000")
             cleaned[key] = str(n)
+        elif key in ("wallet.site_warn_tokens",
+                     "wallet.site_emergency_tokens"):
+            # Batch 3 alert lines only — crossing them gates
+            # nothing; still validate so a typo cannot silence
+            # or invert the alerting.
+            try:
+                n = int(raw)
+            except (TypeError, ValueError):
+                raise ApiError(400, "invalid_wallet_site_line",
+                               "wallet site line must be an integer")
+            if not 1000 <= n <= 1_000_000_000_000:
+                raise ApiError(400, "invalid_wallet_site_line",
+                               "wallet site line must be "
+                               "1000-1000000000000")
+            cleaned[key] = str(n)
+        elif key == "wallet.provider_balances_json":
+            cleaned[key] = _validate_provider_balances(raw)
         elif key == "smtp.port":
             try:
                 n = int(raw)
@@ -665,6 +747,20 @@ def _validate_settings(values: dict) -> dict[str, str]:
             cleaned[key] = "1" if raw in (True, 1, "1", "true", "on") else "0"
         else:
             cleaned[key] = str(raw).strip() if raw is not None else ""
+    if ("wallet.site_warn_tokens" in cleaned
+            or "wallet.site_emergency_tokens" in cleaned):
+        warn = int(cleaned.get(
+            "wallet.site_warn_tokens",
+            database.get_setting("wallet.site_warn_tokens",
+                                 "2000000")))
+        emergency = int(cleaned.get(
+            "wallet.site_emergency_tokens",
+            database.get_setting("wallet.site_emergency_tokens",
+                                 "5000000")))
+        if warn >= emergency:
+            raise ApiError(
+                400, "invalid_wallet_site_line",
+                "wallet site warn line must be below emergency line")
     # Cross-validate role -> entry references against the
     # EFFECTIVE registry after this save (payload models_json if
     # present, else stored; legacy synthesised entries when the

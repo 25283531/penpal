@@ -934,6 +934,14 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "wallet.tier_embedding": "50000",
     "wallet.tier_failover": "60000",
     "wallet.daily_cap": "250000",
+    # Wallet Batch 3 site-wide alert lines (alert ONLY, never a
+    # fuse: required/crisis/optional gating is unchanged when
+    # crossed) + manually maintained provider balances (JSON:
+    # {"provider": {"balance": n, "currency": "CNY",
+    # "low": n}}; providers expose no balance API we can poll).
+    "wallet.site_warn_tokens": "2000000",
+    "wallet.site_emergency_tokens": "5000000",
+    "wallet.provider_balances_json": "",
 }
 
 SECRET_SETTINGS = {

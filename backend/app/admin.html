@@ -196,6 +196,7 @@
         <div class="group">总 览</div>
         <button data-tab="overview" class="active"><span class="dot"></span>概览</button>
         <button data-tab="subscriptions"><span class="dot"></span>订阅</button>
+        <button data-tab="wallet"><span class="dot"></span>钱包用量</button>
         <div class="group">设 置</div>
         <button data-tab="config"><span class="dot"></span>配置</button>
         <div class="group">运 营</div>
@@ -271,6 +272,26 @@
         </div>
         <h3><span class="no">五</span>收费说明</h3>
         <p class="muted">收费走 Google Play / App Store 内购，价格在商店后台配置，本页不设价格、不开付费墙。商品：penpal_member_monthly / penpal_premium_monthly（年付预留）。</p>
+      </section>
+
+
+      <!-- ================= 钱包用量（批3+1C 只读三区） ================= -->
+      <section id="tab-wallet">
+        <div class="page-head">
+          <p class="kicker">钱 包 · WALLET</p>
+          <h2>模型用量与余额告警</h2>
+          <p>只读聚合：全站 token 量（2M 提醒 / 5M 紧急，只告警不熔断）、供应商成本与余额可用天数（近 7 日均耗估算，&lt;7 天提醒、&lt;3 天紧急）、计数系统健康。Top 账号只显示哈希，不显示设备、邮箱或内容。余额在配置里以 wallet.provider_balances_json 手工维护。</p>
+        </div>
+        <div id="wallet-alerts"></div>
+        <div class="cards" id="wallet-cards"></div>
+        <h3><span class="no">一</span>供应商成本与余额（近 7 日）</h3>
+        <div id="wallet-providers"><p class="muted">加载中…</p></div>
+        <h3><span class="no">二</span>供应商余额录入</h3>
+        <p class="muted">JSON 格式：{"deepinfra": {"balance": 5, "low": 1, "currency": "USD"}}。保存后按近 7 日均耗估算可用天数。</p>
+        <textarea id="wallet-balances" rows="3" style="width:100%"></textarea>
+        <p><button class="btn" id="wallet-balances-save" type="button">保存余额</button> <span class="muted" id="wallet-balances-msg"></span></p>
+        <h3><span class="no">三</span>计数健康与今日 Top（哈希）</h3>
+        <div id="wallet-health"><p class="muted">加载中…</p></div>
       </section>
 
       <!-- ================= 配置 ================= -->
@@ -580,6 +601,45 @@ async function loadSubscriptions() {
   distTable($("sub-by-product"), sub.by_product, "暂无订阅");
 }
 
+
+async function loadWallet() {
+  let w;
+  try { w = await api("/api/v1/admin/wallet"); }
+  catch (e) { $("wallet-providers").innerHTML = `<p class="muted">钱包数据暂不可用</p>`; return; }
+  const lvl = {ok:"正常", warn:"提醒", emergency:"紧急"};
+  try { const st = await api("/api/v1/admin/settings");
+        $("wallet-balances").value = st["wallet.provider_balances_json"] || ""; } catch (e) {}
+  $("wallet-alerts").innerHTML = (w.alerts || []).length
+    ? `<p class="privacy">${w.alerts.map(a => `${esc(lvl[a.level] || a.level)}：${esc(a.code)}${a.provider ? "（" + esc(a.provider) + "）" : ""}`).join("；")}</p>` : "";
+  cards($("wallet-cards"), [
+    ["今日全站 token", w.site.today.total_tokens, w.site.level !== "ok" ? "alert" : ""],
+    ["近 7 日全站 token", w.site.last7.total_tokens],
+    ["今日危机链 token", w.site.today.crisis_exempt_tokens],
+    ["今日请求数", w.site.today.requests],
+    ["今日降级次数", w.health.degraded_count_today],
+    ["今日估算占比", w.health.estimated_share_today ?? "–"],
+  ]);
+  $("wallet-providers").innerHTML = (w.providers || []).length
+    ? `<table><thead><tr><th>供应商</th><th class="num">7日token</th><th class="num">7日成本</th><th class="num">余额</th><th class="num">可用天数</th><th>状态</th></tr></thead><tbody>` +
+      w.providers.map(p => `<tr><td>${esc(p.provider)}${p.cost_incomplete ? "（含未定价）" : ""}</td><td class="num">${esc(p.total_tokens_7d)}</td><td class="num">${esc((p.cost_verified_7d + p.cost_estimated_7d).toFixed(4))} ${esc(p.cost_currency || "")}</td><td class="num">${p.balance ?? "未录入"} ${esc(p.balance_currency || "")}</td><td class="num">${p.estimated_days_remaining ?? "–"}</td><td>${esc(p.status)}</td></tr>`).join("") + `</tbody></table>`
+    : `<p class="muted">暂无用量</p>`;
+  const viol = Object.entries(w.health.violations || {}).map(([k, v]) => `${k} 今日${v.today}/7日${v.last7}`).join("；") || "无";
+  $("wallet-health").innerHTML =
+    `<p class="muted">暂停/写失败计数：${esc(viol)}；过期未回收预留 ${esc(w.health.expired_reservations_unreclaimed)}；unresolved 今日 ${esc(w.health.unresolved_tokens_today)} token；system 今日 ${esc(w.health.system_tokens_today)} token</p>` +
+    ((w.health.top_principals_today || []).length
+      ? `<table><thead><tr><th>账号哈希</th><th>类型</th><th class="num">今日token</th><th class="num">信件</th><th class="num">降级</th></tr></thead><tbody>` +
+        w.health.top_principals_today.map(t => `<tr><td><code>${esc(t.principal_hash)}</code></td><td>${esc(t.kind)}</td><td class="num">${esc(t.total_tokens)}</td><td class="num">${esc(t.letters)}</td><td class="num">${esc(t.degraded_count)}</td></tr>`).join("") + `</tbody></table>` : "");
+}
+
+document.addEventListener("click", async (e) => {
+  if (e.target.id !== "wallet-balances-save") return;
+  try {
+    await api("/api/v1/admin/settings", {method: "POST", body: JSON.stringify(
+      {settings: {"wallet.provider_balances_json": $("wallet-balances").value.trim()}})});
+    $("wallet-balances-msg").textContent = "已保存";
+    await loadWallet();
+  } catch (err) { $("wallet-balances-msg").textContent = "保存失败：" + err.message; }
+});
 async function loadStoreConfig() {
   const names = { google: "Google Play", apple: "Apple App Store" };
   try {
@@ -726,6 +786,7 @@ async function loadAll() {
   await loadSettings();
   await loadOverview();
   await loadSubscriptions();
+  await loadWallet();
   await loadStoreConfig();
   await loadOps();
   await loadCharacters();
