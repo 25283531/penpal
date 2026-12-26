@@ -707,10 +707,22 @@ def _public_character_for(char: dict, ctx: dict,
     # archive endpoint withholds. Premium, communicated and
     # redeemed (unlocked) pen pals keep full detail; current/grace
     # listings are full for everyone.
-    detail_locked = bool(
-        out["issue_status"] in ("archive", "unpublished")
-        and ctx["plan"] != "premium"
-        and not out["communicated"] and not out["unlocked"])
+    # Premium opens the archive, not the future: an unpublished
+    # pen pal's detail stays locked for premium-only access too
+    # (review P1). An explicit right — default seat, a stored
+    # ticket (points/referral/choice) or an established contact —
+    # keeps full detail on every tier.
+    explicit_right = bool(
+        out["communicated"]
+        or out["unlock_source"] not in (None, "premium"))
+    if out["issue_status"] == "unpublished":
+        detail_locked = not explicit_right
+    elif out["issue_status"] == "archive":
+        detail_locked = bool(
+            ctx["plan"] != "premium"
+            and not out["communicated"] and not out["unlocked"])
+    else:
+        detail_locked = False
     out["detail_locked"] = detail_locked
     if detail_locked:
         for field in ("personality", "personality_en", "writing_style",
@@ -2279,13 +2291,22 @@ def open_character(character_id: str,
     # a default or communicated pen pal would burn member quota
     # and could re-lock them after expiry.
     database.evaluate_unlocks(device_id, grant=True)
-    if character_id in database.unlocked_character_ids(device_id, plan):
-        return _public_character_for(char, _unlock_context(device_id))
+    # Unpublished gate before the already-open early return:
+    # premium all-open must not turn /open into a 200 for a pen
+    # pal who has never been published (review P1). An explicit
+    # right (default seat / stored ticket / established contact)
+    # is already open and returns as-is below.
     issue = database.issue_status_by_character().get(character_id) or {}
-    if issue.get("issue_status", "unpublished") == "unpublished":
+    if issue.get("issue_status", "unpublished") == "unpublished" and not (
+            char.get("unlocked_by_default")
+            or character_id in database.unlock_sources(device_id)
+            or character_id in database.communicated_character_ids(
+                device_id)):
         raise ApiError(
             403, "character_not_in_current_issue",
             "this pen pal has not been published in an issue yet")
+    if character_id in database.unlocked_character_ids(device_id, plan):
+        return _public_character_for(char, _unlock_context(device_id))
     if plan not in ("member", "premium"):
         raise ApiError(
             403, "member_required_for_early_open",

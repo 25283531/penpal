@@ -10,6 +10,8 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 // ---------- Entities (offline cache) ----------
@@ -128,7 +130,9 @@ interface LetterDao {
 // ---------- Database ----------
 
 // v6 adds monthly-issue state (issueStatus / canWrite / communicated)
-// to the character cache (destructive migration as before).
+// to the character cache via the explicit MIGRATION_5_6 below, so an
+// upgrade keeps the letter cache; destructive fallback remains only
+// for pre-v5 installs.
 // v5 adds P2 photo layers / enclosed photo / unlock state / postmark
 // places to the cache (destructive migration as before: rebuilt from
 // the server on next refresh).
@@ -149,6 +153,25 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun letterDao(): LetterDao
 
     companion object {
+        // v5 -> v6: monthly-issue cache columns (all nullable,
+        // matching CharacterEntity defaults). Letters untouched.
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE characters ADD COLUMN issueStatus TEXT")
+                db.execSQL(
+                    "ALTER TABLE characters ADD COLUMN issueKey TEXT")
+                db.execSQL(
+                    "ALTER TABLE characters ADD COLUMN isNewInIssue INTEGER")
+                db.execSQL(
+                    "ALTER TABLE characters ADD COLUMN isResident INTEGER")
+                db.execSQL(
+                    "ALTER TABLE characters ADD COLUMN communicated INTEGER")
+                db.execSQL(
+                    "ALTER TABLE characters ADD COLUMN canWrite INTEGER")
+            }
+        }
+
         @Volatile
         private var instance: AppDatabase? = null
 
@@ -158,7 +181,9 @@ abstract class AppDatabase : RoomDatabase() {
                     context.applicationContext,
                     AppDatabase::class.java,
                     "penpal.db"
-                ).fallbackToDestructiveMigration().build().also { instance = it }
+                ).addMigrations(MIGRATION_5_6)
+                    .fallbackToDestructiveMigration()
+                    .build().also { instance = it }
             }
     }
 }

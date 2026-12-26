@@ -3374,6 +3374,12 @@ def create_issue(issue_key: str, title: str, starts_at, ends_at,
              ends.isoformat(),
              (ends + timedelta(days=ISSUE_GRACE_DAYS)).isoformat(),
              now, now))
+        if cur.rowcount == 0:
+            # Concurrent create of the same month won the race;
+            # lastrowid is meaningless here and must not seed
+            # issue_characters rows (review P2).
+            raise IssueValidationError(
+                [f"issue {issue_key} already exists"])
         issue_id = cur.lastrowid
         for r in roster:
             conn.execute(
@@ -7110,16 +7116,6 @@ def unlocked_character_ids(device_id: str, plan: str = "free") -> list[str]:
         roster = [{"id": c["id"],
                    "unlocked_by_default": c.get("unlocked_by_default"),
                    "listing_status": "ready"} for c in CHARACTERS]
-    if plan == "premium":
-        ids = [r["id"] for r in roster
-               if r["listing_status"] == "ready"]
-        for cid in communicated_character_ids(device_id):
-            if cid not in ids:
-                ids.append(cid)
-        return ids
-    ids = [r["id"] for r in roster
-           if r["unlocked_by_default"]
-           and r["listing_status"] != "draft"]
     communicated = communicated_character_ids(device_id)
     with connect() as conn:
         rows = conn.execute(
@@ -7127,6 +7123,29 @@ def unlocked_character_ids(device_id: str, plan: str = "free") -> list[str]:
             " WHERE device_id = ? ORDER BY character_id",
             (device_id,),
         ).fetchall()
+    if plan == "premium":
+        ids = [r["id"] for r in roster
+               if r["listing_status"] == "ready"]
+        # Upgrading must never drop an existing right: a retired
+        # pen pal is not resurrected by premium alone, but a
+        # default seat or an explicit ticket (points/referral
+        # permanent, member/premium choice while subscribed)
+        # earned before retirement stays open (review P1).
+        for r in roster:
+            if (r["unlocked_by_default"]
+                    and r["listing_status"] != "draft"
+                    and r["id"] not in ids):
+                ids.append(r["id"])
+        for r in rows:
+            if r["character_id"] not in ids:
+                ids.append(r["character_id"])
+        for cid in communicated:
+            if cid not in ids:
+                ids.append(cid)
+        return ids
+    ids = [r["id"] for r in roster
+           if r["unlocked_by_default"]
+           and r["listing_status"] != "draft"]
     for r in rows:
         # Choice grants are subscription-scoped: after expiry they
         # re-lock unless actually written to (communicated arm

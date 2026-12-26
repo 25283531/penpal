@@ -283,10 +283,23 @@ def test_unpublished_cannot_be_redeemed_early():
     assert r.status_code == 403, r.text
     assert r.json()["code"] == "character_not_in_current_issue"
     assert database.member_choice_remaining(device_id) == 3
-    # Premium access is archive access, not early access either.
+    # Premium access is archive access, not early access either:
+    # /open is 403 (not the premium all-open 200) and the detail
+    # stays locked in detail + list (review P1 x2).
     _subscribe(device_id, "premium")
+    r = client.post("/api/v1/unlocks/US02/open", headers=_auth(tok))
+    assert r.status_code == 403, r.text
+    assert r.json()["code"] == "character_not_in_current_issue"
     fields = _char(tok, "US02")
     assert fields["can_write"] is False
+    assert fields["detail_locked"] is True
+    assert fields["personality"] is None
+    assert fields["hobbies"] == []
+    listed = [c for c in client.get(
+        "/api/v1/characters", headers=_auth(tok)).json()
+        if c["id"] == "US02"][0]
+    assert listed["detail_locked"] is True
+    assert listed["personality"] is None
     assert _send(tok, "US02").status_code == 403
 
 
@@ -375,6 +388,72 @@ def test_unpublished_character_not_writable():
     assert fields["issue_status"] == "unpublished"
     assert fields["can_write"] is False
     assert _send(tok, "US02").status_code == 403
+
+
+def test_retired_rights_survive_premium_upgrade():
+    """Retired + default seat / member-choice / points ticket:
+    upgrading to premium must not drop rights held on a lower
+    tier (review P1: premium branch skipped unlocks/default)."""
+    _archive_setup()
+    tok, device_id = _registered()
+    _subscribe(device_id, "member")
+    database.grant_unlock(device_id, "US02", "member_choice")
+    database.grant_unlock(device_id, "US03", "points_or_referral")
+    retired = ("US01", "US02", "US03")  # default / choice / points
+    try:
+        with database.connect() as conn:
+            conn.execute(
+                "UPDATE characters SET listing_status = 'retired'"
+                " WHERE id IN (?, ?, ?)", retired)
+        for cid in retired:
+            assert cid in database.unlocked_character_ids(
+                device_id, "member")
+        _subscribe(device_id, "premium")
+        unlocked = database.unlocked_character_ids(device_id, "premium")
+        for cid in retired:
+            assert cid in unlocked
+            fields = _char(tok, cid)
+            assert fields["unlocked"] is True
+            assert fields["can_write"] is True
+    finally:
+        with database.connect() as conn:
+            conn.execute(
+                "UPDATE characters SET listing_status = 'ready'"
+                " WHERE id IN (?, ?, ?)", retired)
+
+
+def test_create_issue_concurrent_same_month_one_wins():
+    """Concurrent create of one issue_key: exactly one issue with
+    its full roster, the losers get IssueValidationError and no
+    orphan issue_characters rows (review P2 rowcount)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    _clear_issues()
+    key, starts, ends = _month(3)
+
+    def create(_):
+        try:
+            return ("ok", database.create_issue(
+                key, f"{key}号", starts, ends, ROSTER_A))
+        except database.IssueValidationError as e:
+            return ("err", e.problems)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(create, range(4)))
+    assert [r[0] for r in results].count("ok") == 1
+    for kind, payload in results:
+        if kind == "err":
+            assert any("already exists" in p for p in payload)
+    issues = [i for i in database.list_issues()
+              if i["issue_key"] == key]
+    assert len(issues) == 1
+    assert issues[0]["character_ids"] == ROSTER_A
+    with database.connect() as conn:
+        orphans = conn.execute(
+            "SELECT COUNT(*) FROM issue_characters"
+            " WHERE issue_id NOT IN (SELECT id FROM issues)"
+        ).fetchone()[0]
+    assert orphans == 0
 
 
 # ---------- admin CRUD / publish validation ----------
