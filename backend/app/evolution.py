@@ -28,7 +28,10 @@ No open-source memory project, no embeddings, no vector DB: plain
 SQLite + rule-based decay + at most one LLM call per pair per day.
 """
 import hashlib
+import logging
 from datetime import date, datetime, timedelta, timezone
+
+logger = logging.getLogger(__name__)
 
 from . import consolidation_schema, crisis, database, eligibility
 from . import usage_ledger
@@ -2127,6 +2130,22 @@ def process_interaction_events(limit: int = 50, call_budget=None) -> dict:
                     persona, ev["device_id"], ev["character_id"],
                     event="letter", now=_event_arrival(ev)))
         except Exception:
+            # Observability (review P2): a poison event must not
+            # fail silently pass after pass. Log identifiers only —
+            # never letter content — and count the failed attempt
+            # on the pending row so operators can see it ageing.
+            logger.exception(
+                "interaction event failed letter_id=%s device_id=%s"
+                " character_id=%s",
+                event["letter_id"], event["device_id"],
+                event["character_id"])
+            try:
+                database.record_interaction_event_failure(
+                    event["letter_id"])
+            except Exception:
+                logger.exception(
+                    "could not record interaction event failure"
+                    " letter_id=%s", event["letter_id"])
             result["failed"] += 1
             continue
         if not applied:

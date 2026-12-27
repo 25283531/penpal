@@ -4672,6 +4672,20 @@ def apply_interaction_event(letter_id: int, compute) -> bool:
         conn.close()
 
 
+def record_interaction_event_failure(letter_id: int) -> bool:
+    """Count one failed processing attempt on a pending outbox
+    event (review P2 observability). Only pending rows count:
+    a done event's attempts already include its successful try,
+    and a deleted event has nothing to age. Returns True when a
+    pending row was bumped."""
+    with connect() as conn:
+        cur = conn.execute(
+            "UPDATE interaction_events SET attempts = attempts + 1"
+            " WHERE letter_id = ? AND status = 'pending'",
+            (letter_id,))
+        return cur.rowcount > 0
+
+
 def sent_photo_ids(device_id: str, character_id: str) -> list[str]:
     """Photo ids already enclosed to this user by this character."""
     with connect() as conn:

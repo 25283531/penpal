@@ -500,6 +500,53 @@ def test_interaction_outbox_crash_retry_exactly_once():
         device_id, "US01")["interaction_count"] == 1
 
 
+def test_interaction_outbox_failure_logged_and_counted(monkeypatch,
+                                                         caplog):
+    """Review P2: a failing outbox event must not fail silently.
+    Each failed drain logs the identifiers (never letter content)
+    and bumps attempts on the pending row; the eventual success
+    still advances exactly once."""
+    import logging
+
+    from app import evolution
+    tok, device_id = _registered("switch-outbox-log@example.com")
+    r = _send(tok, "US01")
+    assert r.status_code == 201, r.text
+    letter_id = r.json()["id"]
+    reply = database.claim_and_create_reply(
+        device_id, letter_id, "US01", "回信正文不应进日志。")
+    assert reply is not None
+
+    def boom(letter_id_, compute):
+        raise RuntimeError("poison event")
+
+    monkeypatch.setattr(database, "apply_interaction_event", boom)
+    with caplog.at_level(logging.ERROR, logger="app.evolution"):
+        out = evolution.process_interaction_events()
+        evolution.process_interaction_events()
+    assert out["failed"] >= 1
+    assert f"letter_id={letter_id}" in caplog.text
+    assert "poison event" in caplog.text
+    assert "回信正文不应进日志" not in caplog.text
+    pending = [e for e in database.list_pending_interaction_events()
+               if e["letter_id"] == letter_id]
+    assert len(pending) == 1
+    assert pending[0]["attempts"] == 2
+    assert database.get_persona(
+        device_id, "US01")["interaction_count"] == 0
+    # Recovery: success counts its own attempt and advances once.
+    monkeypatch.undo()
+    evolution.process_interaction_events()
+    assert database.get_persona(
+        device_id, "US01")["interaction_count"] == 1
+    with database.connect() as conn:
+        row = conn.execute(
+            "SELECT status, attempts FROM interaction_events"
+            " WHERE letter_id = ?", (letter_id,)).fetchone()
+    assert row["status"] == "done"
+    assert row["attempts"] == 3
+
+
 def test_grandfather_fallback_never_stacks_on_claimed_carrier():
     """ChatGPT P2: when every reply already carries a photo, the
     grandfather fallback records album visibility with NO carrier
