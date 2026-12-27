@@ -398,7 +398,7 @@ data class LetterDto(
     val direction: String,
     val text: String,
     val status: String? = null,
-    /** "YYYY-MM-DD" — when the reply is due (first letter: same day). */
+    /** "YYYY-MM-DD" — when the reply is due (account first letter: about a minute). */
     val replyDueAt: String? = null,
     val isFirst: Boolean? = null,
     val aiGenerated: Boolean? = null,

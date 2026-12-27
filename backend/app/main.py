@@ -2,7 +2,7 @@
 
 Slow letters with virtual pen pals (知己 confidants, never lovers):
 a user writes a text-only letter (max 2000 chars) to a character;
-the character replies once, on a schedule — first letter same day,
+the character replies once, on a schedule — account first letter in about a minute,
 then free every 3 days / member+premium daily (account-level:
 switching pen pals resets neither). One outstanding letter
 per character (turn-taking); daily send cap per user per day (free/
@@ -591,6 +591,63 @@ def _device_plan(device_id: str) -> tuple[dict, dict]:
     if device is not None:
         device = {**device, "plan": plan}
     return device, tier_for(plan)
+
+
+def _write_eligibility(device_id: str, char: dict, plan: str) -> dict:
+    """The ONE server-side write gate, shared by sending a letter
+    and switching the active pen pal (review P1): a switch target
+    must be exactly as writable as a send target, or switching
+    could pause the current pen pal for someone the user cannot
+    actually write to.
+
+    Writable means any of: an established contact (communicated,
+    permanent), an existing unlock ticket / premium access
+    (points & invite permanent; member/premium choice re-locks
+    uncommunicated after expiry — unlocked_character_ids owns
+    that rule), or listing in the current issue / its 7-day grace
+    window (retired listings do not open). Premium redeems past
+    issues; it does not open a pen pal who has never been
+    published — an explicit ticket or the default set still
+    counts there. Materialises points/invite entitlement first
+    so an archive redeem earned but not yet read still counts.
+    """
+    character_id = char["id"]
+    database.evaluate_unlocks(device_id, grant=True)
+    issue = database.issue_status_by_character().get(character_id) or {}
+    issue_status = issue.get("issue_status", "unpublished")
+    communicated = character_id in database.communicated_character_ids(
+        device_id)
+    unlocked = character_id in database.unlocked_character_ids(
+        device_id, plan)
+    listed_open = (
+        issue_status in ("current", "grace")
+        and char.get("listing_status") not in ("draft", "retired"))
+    if issue_status == "unpublished" and not communicated:
+        unlocked = bool(
+            character_id in database.unlock_sources(device_id)
+            or char.get("unlocked_by_default"))
+    return {
+        "allowed": bool(communicated or unlocked or listed_open),
+        "issue_status": issue_status,
+        "communicated": communicated,
+        "unlocked": unlocked,
+        "listed_open": listed_open,
+    }
+
+
+def _require_write_eligible(device_id: str, char: dict, plan: str,
+                            extra: dict | None = None) -> dict:
+    """Raise the send path's exact 403 when `char` is not writable
+    by this account (see _write_eligibility)."""
+    eligibility = _write_eligibility(device_id, char, plan)
+    if not eligibility["allowed"]:
+        raise ApiError(
+            403, "character_not_in_current_issue",
+            "this pen pal is not in the current issue; redeem a past "
+            "issue pen pal with points, an invitation milestone, "
+            "member choice, or premium before writing",
+            extra=extra)
+    return eligibility
 
 
 def _unlock_context(device_id: str) -> dict:
@@ -1779,39 +1836,10 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
     if not char or char.get("listing_status") == "draft":
         raise ApiError(404, "character_not_found", "character not found", extra=crisis_extra)
     device, tier = _device_plan(device_id)
-    # Server-enforced monthly-issue write gate (never client-only):
-    # a first letter needs the pen pal in the current issue or its
-    # 7-day grace window, an established contact (communicated,
-    # permanent), or an existing unlock ticket / premium access
-    # (points & invite permanent; member/premium choice re-locks
-    # uncommunicated after expiry — unlocked_character_ids owns
-    # that rule). Materialise points/invite entitlement first so an
-    # archive redeem earned but not yet read still counts.
-    database.evaluate_unlocks(device_id, grant=True)
-    issue = database.issue_status_by_character().get(character_id) or {}
-    issue_status = issue.get("issue_status", "unpublished")
-    communicated = character_id in database.communicated_character_ids(
-        device_id)
-    unlocked = character_id in database.unlocked_character_ids(
-        device_id, device["plan"])
-    listed_open = (
-        issue_status in ("current", "grace")
-        and char.get("listing_status") not in ("draft", "retired"))
-    if issue_status == "unpublished" and not communicated:
-        # Premium/member access redeems past issues; it does not
-        # open a pen pal who has never been published. An explicit
-        # ticket or the default set still counts.
-        sources = database.unlock_sources(device_id)
-        unlocked = bool(
-            character_id in sources
-            or char.get("unlocked_by_default"))
-    if not (communicated or unlocked or listed_open):
-        raise ApiError(
-            403, "character_not_in_current_issue",
-            "this pen pal is not in the current issue; redeem a past "
-            "issue pen pal with points, an invitation milestone, "
-            "member choice, or premium before writing",
-            extra=crisis_extra)
+    # Server-enforced monthly-issue write gate (never client-only),
+    # shared verbatim with the switch endpoint.
+    _require_write_eligible(
+        device_id, char, device["plan"], extra=crisis_extra)
 
     # Fast-path business-rule checks (turn-taking first, so a
     # double-send to the same character gets the specific 409, not
@@ -2288,13 +2316,20 @@ def switch_relationship(character_id: str,
     receives its reply, and switching back is always allowed.
     Switching does not reset the daily send cap (per account, all
     recipients) or the reply cadence (only the account's first-ever
-    letter replies within ~1 minute; later letters to anyone reply free
-    +3 days / member+premium +1 day)."""
+    letter replies in about a minute; later letters to anyone reply
+    free +3 days / member+premium +1 day).
+
+    The target must pass the SAME write-eligibility gate as sending
+    a letter (review P1): archive-locked, never-published (premium
+    included), and retired-without-a-right targets are refused with
+    the send path's 403 BEFORE anyone is paused, so a refused
+    switch never disturbs the current active pen pal."""
     _require_registered(device_id)
     char = database.get_character(character_id)
     if not char or char.get("listing_status") == "draft":
         raise ApiError(404, "character_not_found", "character not found")
-    _device, tier = _device_plan(device_id)
+    device, tier = _device_plan(device_id)
+    _require_write_eligible(device_id, char, device["plan"])
     try:
         result = database.switch_relationship(
             device_id, character_id, tier["max_active_characters"])

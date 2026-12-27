@@ -4576,60 +4576,133 @@ def sent_photos_by_character(device_id: str) -> dict[str, list[str]]:
     return out
 
 
+LEGACY_PHOTO_GRANDFATHER_MIGRATION = (
+    "migration.legacy_photo_grandfather_v1")
+
+
 def _migrate_enclosed_photos() -> None:
-    """Backfill enclosed photos for correspondence predating P2:
-    the 2nd / 5th / 9th historical reply of each (device, character)
-    gains its layer photo + no-repeat record, so the album and the
-    letter itself agree. Idempotent — a photo already recorded (or a
-    letter already carrying one) is never reassigned. Crisis template
-    replies are skipped as carriers (the layer lands on the next
-    ordinary reply via the normal catch-up), detected by the fixed
-    template's hotline wording after decryption."""
-    with connect() as conn:
-        rows = conn.execute(
-            "SELECT id, device_id, character_id, text, enclosed_photo"
-            " FROM letters WHERE direction = 'ai' ORDER BY device_id,"
-            " character_id, id"
-        ).fetchall()
-        sent = {
-            (r["device_id"], r["character_id"], r["photo_id"])
-            for r in conn.execute(
-                "SELECT device_id, character_id, photo_id FROM enclosed_photos"
+    """ONE-TIME grandfathering of pre-judged-timing photo access.
+
+    Before this change a life photo was visible once the ordinary
+    (non-crisis) reply count reached its legacy threshold
+    (2nd / 5th / 9th, candid 13th+), whether or not it had actually
+    travelled with a letter; visibility is now received-only
+    (enclosed_photos). On the first startup of the new code, every
+    photo a user could already see under the old rule gains its
+    enclosed record — attached to the threshold reply when that
+    letter carries no photo yet, else to the next ordinary reply
+    without one, else recorded without a carrier letter (the album
+    keeps it; no other photo is overwritten). Crisis template
+    replies never count toward the threshold and never carry, the
+    same rule reply_counts_by_character used for the old arm — so
+    a crisis reply sitting on the threshold no longer loses the
+    photo the old count had already opened.
+
+    Guarded by a settings marker written in the SAME transaction:
+    this runs exactly once, over correspondence that predates the
+    judged timing. Re-running it on later startups would backfill
+    fixed-count photos into new correspondence and defeat the
+    judged timing, so after the marker exists it is a no-op.
+    """
+    from . import crisis as _crisis
+
+    conn = connect()
+    conn.isolation_level = None
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            marker = conn.execute(
+                "SELECT value FROM settings WHERE key = ?",
+                (LEGACY_PHOTO_GRANDFATHER_MIGRATION,)).fetchone()
+            if marker is not None and marker["value"] == "1":
+                conn.execute("COMMIT")
+                return
+            rows = conn.execute(
+                "SELECT id, device_id, character_id, text, enclosed_photo"
+                " FROM letters WHERE direction = 'ai' ORDER BY device_id,"
+                " character_id, id"
             ).fetchall()
-        }
-        counters: dict[tuple[str, str], int] = {}
-        catalogs: dict[str, list[dict]] = {}
-        for r in rows:
-            key = (r["device_id"], r["character_id"])
-            counters[key] = counters.get(key, 0) + 1
-            if r["enclosed_photo"]:
-                continue
-            cid = r["character_id"]
-            if cid not in catalogs:
-                catalogs[cid] = _catalog_for(conn, cid)
-            due = next(
-                (e for e in catalogs[cid]
-                 if e["required_replies"] == counters[key]
-                 and (r["device_id"], cid, e["photo_id"]) not in sent),
-                None,
-            )
-            if due is None:
-                continue
-            text = decrypt_or_keep(r["text"] or "")
-            if "不是心理咨询师" in text or "not a therapist" in text:
-                continue  # crisis carrier: catch up on a later reply
-            enclosed = {**due, "reply_number": counters[key]}
+            sent = {
+                (r["device_id"], r["character_id"], r["photo_id"])
+                for r in conn.execute(
+                    "SELECT device_id, character_id, photo_id"
+                    " FROM enclosed_photos"
+                ).fetchall()
+            }
+            # A letter already carrying a photo whose no-repeat
+            # record is missing (legacy partial writes) keeps it:
+            # record it, never reassign.
+            for r in rows:
+                if not r["enclosed_photo"]:
+                    continue
+                try:
+                    carried = json.loads(r["enclosed_photo"])
+                except (TypeError, ValueError):
+                    continue
+                photo_id = (carried.get("photo_id")
+                            if isinstance(carried, dict) else None)
+                key = (r["device_id"], r["character_id"], photo_id)
+                if photo_id and key not in sent:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO enclosed_photos"
+                        " (device_id, character_id, photo_id, letter_id,"
+                        " created_at) VALUES (?, ?, ?, ?, ?)",
+                        (r["device_id"], r["character_id"], photo_id,
+                         r["id"], _now_iso()),
+                    )
+                    sent.add(key)
+            # Ordinary (non-crisis) replies per pair, in order; the
+            # old visibility arm counted exactly these.
+            ordinary: dict[tuple[str, str], list] = {}
+            for r in rows:
+                if _crisis.is_crisis_template(
+                        decrypt_or_keep(r["text"] or "")):
+                    continue
+                ordinary.setdefault(
+                    (r["device_id"], r["character_id"]), []).append(r)
+            catalogs: dict[str, list[dict]] = {}
+            for (device_id, cid), replies in ordinary.items():
+                if cid not in catalogs:
+                    catalogs[cid] = _catalog_for(conn, cid)
+                for entry in catalogs[cid]:
+                    required = entry["required_replies"]
+                    if len(replies) < required:
+                        continue
+                    key = (device_id, cid, entry["photo_id"])
+                    if key in sent:
+                        continue
+                    carrier = next(
+                        (r for r in replies[required - 1:]
+                         if not r["enclosed_photo"]), None)
+                    letter_id = (carrier["id"] if carrier is not None
+                                 else replies[required - 1]["id"])
+                    if carrier is not None:
+                        enclosed = {**entry, "reply_number": required}
+                        conn.execute(
+                            "UPDATE letters SET enclosed_photo = ?"
+                            " WHERE id = ? AND enclosed_photo IS NULL",
+                            (json.dumps(enclosed, ensure_ascii=False),
+                             carrier["id"]),
+                        )
+                    conn.execute(
+                        "INSERT OR IGNORE INTO enclosed_photos"
+                        " (device_id, character_id, photo_id, letter_id,"
+                        " created_at) VALUES (?, ?, ?, ?, ?)",
+                        (device_id, cid, entry["photo_id"], letter_id,
+                         _now_iso()),
+                    )
+                    sent.add(key)
             conn.execute(
-                "UPDATE letters SET enclosed_photo = ? WHERE id = ?",
-                (json.dumps(enclosed, ensure_ascii=False), r["id"]),
+                "INSERT INTO settings (key, value) VALUES (?, '1')"
+                " ON CONFLICT(key) DO UPDATE SET value = '1'",
+                (LEGACY_PHOTO_GRANDFATHER_MIGRATION,),
             )
-            conn.execute(
-                "INSERT OR IGNORE INTO enclosed_photos"
-                " (device_id, character_id, photo_id, letter_id, created_at)"
-                " VALUES (?, ?, ?, ?, ?)",
-                (r["device_id"], cid, due["photo_id"], r["id"], _now_iso()),
-            )
-            sent.add((r["device_id"], cid, due["photo_id"]))
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        conn.execute("COMMIT")
+    finally:
+        conn.close()
 
 
 def get_letter(device_id: str, letter_id: int) -> dict | None:

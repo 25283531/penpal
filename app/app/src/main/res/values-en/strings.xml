@@ -163,7 +163,7 @@
     <string name="me_membership_free">Free</string>
     <string name="me_plan_member">Member</string>
     <string name="me_plan_premium">Premium</string>
-    <string name="me_membership_plan">Free: 1 pen pal · 1 letter a day · first reply same day, then every 3 days</string>
+    <string name="me_membership_plan">Free: 1 pen pal · 1 letter a day · account first reply in about a minute, then every 3 days</string>
     <string name="me_points">Points</string>
     <string name="me_points_current">Current points: %1$d</string>
     <string name="me_points_loading">Loading points…</string>
@@ -411,7 +411,7 @@
     <string name="character_switch">Switch pen pal</string>
     <string name="character_switch_back">Switch back to this pen pal</string>
     <string name="character_switch_title">Switch to %1$s?</string>
-    <string name="character_switch_body">Your current pen pal pauses — never ends: every letter is kept, you can switch back anytime, and a letter already on its way still gets its reply. The daily send limit counts per account, whoever you write to (free/member: 1 a day), and the reply rhythm does not change — only your account\'s first-ever letter replies within a minute; after that, free every 3 days, members daily. Switching resets neither.</string>
+    <string name="character_switch_body">Your current pen pal pauses — never ends: every letter is kept, you can switch back anytime, and a letter already on its way still gets its reply. The daily send limit counts per account, whoever you write to (free/member: 1 a day), and the reply rhythm does not change — only your account\'s first-ever letter replies in about a minute; after that, free every 3 days, members daily. Switching resets neither.</string>
     <string name="character_switch_confirm">Switch to them</string>
     <string name="character_switch_cancel">Not yet</string>
     <string name="character_switch_done">Switched — your earlier letters are all kept</string>

@@ -205,15 +205,68 @@ def test_backfill_historical_replies_idempotent():
             (device_id,))
         conn.execute(
             "DELETE FROM enclosed_photos WHERE device_id = ?", (device_id,))
+        # Simulate a pre-upgrade DB: the one-time grandfather
+        # marker does not exist yet.
+        conn.execute(
+            "DELETE FROM settings WHERE key = ?",
+            (database.LEGACY_PHOTO_GRANDFATHER_MIGRATION,))
     database._migrate_enclosed_photos()
     thread = database.list_thread(device_id, "CA01")
     got = {i + 1: l["enclosed_photo"]["photo_id"]
            for i, l in enumerate(thread) if l["enclosed_photo"]}
     assert got == {2: "CA01:life1", 5: "CA01:life2", 9: "CA01:life3"}
-    # Second run changes nothing.
+    # One-time only: a second run changes nothing, and NEW plain
+    # correspondence reaching the old count is NOT backfilled —
+    # judged timing governs from here on.
     database._migrate_enclosed_photos()
     assert database.sent_photo_ids(device_id, "CA01") == [
         "CA01:life1", "CA01:life2", "CA01:life3"]
+    _tok2, dev2 = _registered("p2-grandfather-new@example.com")
+    for _ in range(2):
+        database.create_reply_letter(dev2, "UK01", "回信。")
+    database._migrate_enclosed_photos()
+    database.init_db()  # startup path is likewise a no-op now
+    assert database.sent_photo_ids(dev2, "UK01") == []
+
+
+def test_grandfather_crisis_on_threshold_keeps_photo():
+    # Legacy correspondence: ordinary reply, crisis template sitting
+    # on the old 2nd-reply threshold, then another ordinary reply.
+    # The old visibility arm counted ordinary replies (2), so life1
+    # was already open; grandfathering must not lose it to the
+    # crisis carrier, and must not put it on the crisis letter.
+    tok, device_id = _registered("p2-grandfather-crisis@example.com")
+    database.create_reply_letter(device_id, "US01", "第一封回信。")
+    user = database.create_user_letter(
+        device_id, "US01", "我很难受。", "2026-12-21T00:00:00+00:00",
+        False, status="in_transit")
+    crisis = database.claim_and_create_reply(
+        device_id, user["id"], "US01",
+        "我是 AI 生成的虚拟人物，不是心理咨询师。全国统一心理援助热线 12356。",
+        violation_type="危机转介")
+    database.create_reply_letter(device_id, "US01", "慢慢来。")
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE letters SET enclosed_photo = NULL WHERE device_id = ?",
+            (device_id,))
+        conn.execute(
+            "DELETE FROM enclosed_photos WHERE device_id = ?", (device_id,))
+        conn.execute(
+            "DELETE FROM settings WHERE key = ?",
+            (database.LEGACY_PHOTO_GRANDFATHER_MIGRATION,))
+    database._migrate_enclosed_photos()
+    assert database.sent_photo_ids(device_id, "US01") == ["US01:life1"]
+    thread = database.list_thread(device_id, "US01")
+    carriers = [l for l in thread if l["enclosed_photo"]]
+    assert len(carriers) == 1
+    assert carriers[0]["id"] != crisis["id"]
+    assert carriers[0]["enclosed_photo"]["photo_id"] == "US01:life1"
+    # Album + direct link agree the photo is received.
+    r = client.get("/api/v1/characters/US01", headers=_auth(tok))
+    layers = r.json()["photo_layers"]
+    assert layers[0]["opened"] is True and layers[0]["photo_url"]
+    assert client.get(
+        layers[0]["photo_url"], headers=_auth(tok)).status_code == 200
 
 
 # ---------- unlock paths ----------

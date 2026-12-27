@@ -24,7 +24,7 @@ max_active_characters slot limit (how many relationships run at
 once); the API carries both so the subscription page can say so.
 
 Reply schedule (slow letters — a reply is never instant): the
-ACCOUNT's first-ever letter replies within 1 minute;
+ACCOUNT's first-ever letter replies in about 1 minute;
 every later letter — including a first letter to a different pen
 pal after switching — replies free every 3 days, member/premium
 daily. Switching pen pals therefore cannot reset the fast first

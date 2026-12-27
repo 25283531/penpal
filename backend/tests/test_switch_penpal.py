@@ -8,20 +8,105 @@
 - Public About never carries photo-production text.
 - Photo timing follows intimacy/content, not a fixed reply count.
 """
+import hashlib
 import os
 import tempfile
+import uuid
 from datetime import datetime, timedelta, timezone
 
 os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="penpal-switch-test-")
 os.environ["JWT_SECRET"] = "test-secret"
 
+import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-from app import database  # noqa: E402
+from app import billing, database  # noqa: E402
 from app.main import app  # noqa: E402
 
 database.init_db()
 client = TestClient(app)
+
+
+# Issue rows / listing status are global: snapshot and restore so
+# eligibility tests never leak into the other cases in this file.
+@pytest.fixture(autouse=True)
+def _restore_issues_and_listing():
+    with database.connect() as conn:
+        issues = [dict(r) for r in conn.execute("SELECT * FROM issues")]
+        roster = [dict(r) for r in conn.execute(
+            "SELECT * FROM issue_characters")]
+        listing = {r[0]: r[1] for r in conn.execute(
+            "SELECT id, listing_status FROM characters")}
+    yield
+    with database.connect() as conn:
+        conn.execute("DELETE FROM issue_characters")
+        conn.execute("DELETE FROM issues")
+        for row in issues:
+            cols = ", ".join(row)
+            conn.execute(
+                f"INSERT INTO issues ({cols})"
+                f" VALUES ({', '.join('?' * len(row))})",
+                tuple(row.values()))
+        for row in roster:
+            cols = ", ".join(row)
+            conn.execute(
+                f"INSERT INTO issue_characters ({cols})"
+                f" VALUES ({', '.join('?' * len(row))})",
+                tuple(row.values()))
+        for cid, status in listing.items():
+            conn.execute(
+                "UPDATE characters SET listing_status = ? WHERE id = ?",
+                (status, cid))
+
+
+def _insert_issue(offset, roster):
+    now = database.issue_now()
+    total = now.year * 12 + (now.month - 1) + offset
+    year, month = total // 12, total % 12 + 1
+    starts, ends = database._month_window(year, month)
+    key = f"{year:04d}-{month:02d}"
+    with database.connect() as conn:
+        cur = conn.execute(
+            "INSERT INTO issues (issue_key, title, status, starts_at,"
+            " ends_at, grace_until, is_inaugural, published_at,"
+            " created_at, updated_at) VALUES (?, ?, 'published', ?, ?,"
+            " ?, 0, ?, ?, ?)",
+            (key, f"{key}号", starts.isoformat(), ends.isoformat(),
+             (ends + timedelta(days=7)).isoformat(),
+             database._now_iso(), database._now_iso(),
+             database._now_iso()))
+        for i, cid in enumerate(roster):
+            conn.execute(
+                "INSERT INTO issue_characters"
+                " (issue_id, character_id, sort_order, is_new,"
+                " is_carryover) VALUES (?, ?, ?, 0, 0)",
+                (cur.lastrowid, cid, i))
+
+
+def _set_issues(*issue_rosters):
+    with database.connect() as conn:
+        conn.execute("DELETE FROM issue_characters")
+        conn.execute("DELETE FROM issues")
+    for offset, roster in issue_rosters:
+        _insert_issue(offset, roster)
+
+
+def _subscribe_premium(device_id):
+    database.upsert_subscription(
+        device_id=device_id, platform="google",
+        product_id="penpal_premium_monthly", tier="premium",
+        purchase_token_hash=hashlib.sha256(
+            f"switch-{device_id}".encode()).hexdigest(),
+        original_transaction_id=None, status="active",
+        expires_at=(datetime.now(timezone.utc)
+                    + timedelta(days=30)).isoformat(),
+        auto_renew=True)
+    assert billing.current_tier(device_id) == "premium"
+
+
+def _switch(tok, cid):
+    return client.post(f"/api/v1/relationships/{cid}/switch",
+                       headers=_auth(tok))
 
 
 def _auth(token):
@@ -185,3 +270,100 @@ def test_prompt_carries_isolation_rule():
         assert "记忆严格隔离" in template
     for template in (llm.REPLY_SYSTEM_PROMPT_EN, llm.ARI_SYSTEM_PROMPT_EN):
         assert "strictly isolated" in template
+
+
+# ---------- switch eligibility == send eligibility (review P1) ----------
+
+_CURRENT = ["US01", "UK01", "CA01", "AU01", "SG01",
+            "US05", "UK03", "CA03", "AU03", "AI01"]
+_PAST = ["US02", "US03", "UK02", "CA02", "AU02",
+         "SG02", "TW01", "HK01", "US04", "AI01"]
+
+
+def test_switch_refused_for_archive_locked_like_send():
+    tok, device_id = _registered(
+        f"switch-archive-{uuid.uuid4().hex[:8]}@example.com")
+    _set_issues((-2, _PAST), (0, _CURRENT))  # US02 archive only
+    database.start_relationship(device_id, "US01", 1)
+    r_send = _send(tok, "US02")
+    assert r_send.status_code == 403, r_send.text
+    assert r_send.json()["code"] == "character_not_in_current_issue"
+    r = _switch(tok, "US02")
+    assert r.status_code == 403, r.text
+    assert r.json()["code"] == "character_not_in_current_issue"
+    # A refused switch disturbs nobody: US01 stays active, no US02
+    # relationship was created or paused into existence.
+    assert database.get_relationship(device_id, "US01")["status"] == "active"
+    assert database.get_relationship(device_id, "US02") is None
+
+
+def test_switch_refused_for_unpublished_even_premium():
+    tok, device_id = _registered(
+        f"switch-unpub-{uuid.uuid4().hex[:8]}@example.com")
+    _subscribe_premium(device_id)
+    _set_issues((0, _CURRENT))  # US02 never published
+    r_send = _send(tok, "US02")
+    assert r_send.status_code == 403, r_send.text
+    r = _switch(tok, "US02")
+    assert r.status_code == 403, r.text
+    assert r.json()["code"] == "character_not_in_current_issue"
+    assert database.get_relationship(device_id, "US02") is None
+    # ...but a default-seat pen pal stays switchable unpublished,
+    # exactly as sending to them stays allowed.
+    _set_issues((0, [c for c in _CURRENT if c != "US01"]))
+    r = _switch(tok, "US01")
+    assert r.status_code == 200, r.text
+
+
+def test_switch_refused_for_retired_without_right():
+    tok, device_id = _registered(
+        f"switch-retired-{uuid.uuid4().hex[:8]}@example.com")
+    _set_issues((0, _CURRENT + ["US02"]))
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE characters SET listing_status = 'retired'"
+            " WHERE id = 'US02'")
+    database.start_relationship(device_id, "US01", 1)
+    r_send = _send(tok, "US02")
+    assert r_send.status_code == 403, r_send.text
+    r = _switch(tok, "US02")
+    assert r.status_code == 403, r.text
+    assert r.json()["code"] == r_send.json()["code"]
+    assert database.get_relationship(device_id, "US01")["status"] == "active"
+
+
+def test_switch_allowed_archive_premium_ticket_and_communicated():
+    # Premium redeems the archive: switch allowed.
+    tok, device_id = _registered(
+        f"switch-prem-{uuid.uuid4().hex[:8]}@example.com")
+    _subscribe_premium(device_id)
+    _set_issues((-2, _PAST), (0, _CURRENT))
+    r = _switch(tok, "US02")
+    assert r.status_code == 200, r.text
+
+    # A stored ticket (points/invite) redeems the archive for free.
+    tok2, dev2 = _registered(
+        f"switch-ticket-{uuid.uuid4().hex[:8]}@example.com")
+    database.grant_unlock(dev2, "US02", "points")
+    r = _switch(tok2, "US02")
+    assert r.status_code == 200, r.text
+
+    # An established contact never re-locks — even archive + retired
+    # + paused, switching back stays allowed like sending.
+    tok3, dev3 = _registered(
+        f"switch-comm-{uuid.uuid4().hex[:8]}@example.com")
+    database.create_user_letter(
+        dev3, "US02", "以前写过信。", "2026-12-27T00:00:00+00:00",
+        True, status="replied")
+    database.start_relationship(dev3, "US01", 1)
+    with database.connect() as conn:
+        conn.execute(
+            "INSERT INTO relationships (device_id, character_id, status,"
+            " created_at, updated_at) VALUES (?, 'US02', 'paused', ?, ?)",
+            (dev3, database._now_iso(), database._now_iso()))
+        conn.execute(
+            "UPDATE characters SET listing_status = 'retired'"
+            " WHERE id = 'US02'")
+    r = _switch(tok3, "US02")
+    assert r.status_code == 200, r.text
+    assert r.json()["paused_character_ids"] == ["US01"]
