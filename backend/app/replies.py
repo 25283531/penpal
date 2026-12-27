@@ -531,19 +531,19 @@ def process_due_replies(device_id: str, day: str | None = None,
                     "letter_id": letter["id"], "status": "already_replied",
                 })
                 continue
-            # The exchange is complete only now: advance relationship
-            # state (count/stage/familiarity/traits) + consolidation.
+            # The exchange is complete only now. Persona advancement
+            # was committed as an outbox event in the same
+            # transaction as the reply (claim_and_create_reply);
+            # drain it (plus any crash leftovers) exactly once.
             # At send time nothing advanced, so the in-transit letter
-            # could not influence its own reply context; `now` is the
-            # letter's arrival time, preserving gap/cadence semantics.
-            # Claim loser (reply is None) never reaches here, so the
-            # count advances exactly once per completed exchange.
+            # could not influence its own reply context. A drain
+            # failure leaves the event pending for the scheduler —
+            # never silently lost, never double-counted.
             try:
-                evolution.after_interaction(
-                    device_id, letter["character_id"], event="letter",
-                    now=_letter_arrival(letter), call_budget=budget)
+                evolution.process_interaction_events(call_budget=budget)
             except Exception:
-                pass
+                logger.exception(
+                    "interaction outbox drain failed; scheduler retries")
             result["replied"] += 1
             result["details"].append({"letter_id": letter["id"], "reply_id": reply["id"], "status": "replied"})
     finally:

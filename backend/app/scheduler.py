@@ -100,6 +100,14 @@ def run_scheduled_pass(day: str | None = None, process_fn=None) -> dict:
             _usage_ledger.reclaim_expired()
     except Exception:
         logger.exception("usage reservation reclaim failed")
+    # Drain the interaction outbox every pass: persona advancement
+    # for exchanges whose reply committed before a crash/restart.
+    try:
+        result["interaction_events"] = \
+            evolution.process_interaction_events(call_budget=budget)
+    except Exception:
+        logger.exception("interaction outbox drain failed")
+        result["interaction_events"] = {"error": "drain_failed"}
     # Drain the consolidation_pending queue every pass: jobs whose
     # structured output failed validation / publish are retried
     # here instead of waiting for a future letter. A failure in

@@ -427,6 +427,20 @@ def record_interaction(
     interaction_familiarity toward its stage floor; each new
     letter recovers familiarity a step toward the stage ceiling."""
     persona = database.get_persona(device_id, character_id)
+    return database.update_persona(
+        device_id, character_id,
+        _interaction_updates(persona, device_id, character_id,
+                             event=event, now=now))
+
+
+def _interaction_updates(persona: dict, device_id: str,
+                         character_id: str,
+                         event: str | None = None,
+                         now: datetime | None = None) -> dict:
+    """Persona field updates for one completed exchange, computed
+    from a persona snapshot. Pure apart from read-only depth_score,
+    so the outbox processor can run it inside the write transaction
+    that also marks the event done."""
     count = persona["interaction_count"] + 1
     traits = dict(persona["traits"])
     if event in _TRAIT_NUDGES:
@@ -452,10 +466,7 @@ def record_interaction(
         FAMILIARITY_CEILING.get(stage, 0.4),
         max(FAMILIARITY_FLOOR.get(stage, 0.2),
             familiarity + FAMILIARITY_RECOVERY_PER_LETTER)), 4)
-    return database.update_persona(
-        device_id,
-        character_id,
-        {
+    return {
             "interaction_count": count,
             "relationship_stage": stage,
             "relationship_depth": depth,
@@ -465,8 +476,7 @@ def record_interaction(
             "cadence_gap_days": gap_days,
             "last_interaction_at": now.isoformat(),
             "traits": traits,
-        },
-    )
+        }
 
 
 def register_recall(device_id: str, character_id: str, memory_ids: list[int],
@@ -2088,6 +2098,49 @@ def run_consolidation(device_id: str, character_id: str,
         }
     except Exception:
         return {"status": "error"}
+
+
+def _event_arrival(event: dict) -> datetime | None:
+    raw = str(event.get("arrival_at") or "")
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def process_interaction_events(limit: int = 50, call_budget=None) -> dict:
+    """Drain the interaction outbox: advance persona exactly once
+    per completed exchange (database.apply_interaction_event is
+    atomic + idempotent by letter_id), then lazy consolidation
+    when due. A failure on one event leaves it pending for the
+    next pass and never blocks the rest. Called right after a
+    reply commits and on every scheduler pass, so a crash between
+    reply commit and advancement self-heals on restart."""
+    result = {"processed": 0, "advanced": 0, "failed": 0}
+    for event in database.list_pending_interaction_events(limit=limit):
+        result["processed"] += 1
+        try:
+            applied = database.apply_interaction_event(
+                event["letter_id"],
+                lambda persona, ev: _interaction_updates(
+                    persona, ev["device_id"], ev["character_id"],
+                    event="letter", now=_event_arrival(ev)))
+        except Exception:
+            result["failed"] += 1
+            continue
+        if not applied:
+            continue
+        result["advanced"] += 1
+        try:
+            if consolidation_due(event["device_id"],
+                                 event["character_id"]):
+                run_consolidation(event["device_id"],
+                                  event["character_id"],
+                                  call_budget=call_budget)
+        except Exception:
+            pass
+    return result
 
 
 def after_interaction(

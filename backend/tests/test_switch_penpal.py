@@ -459,3 +459,94 @@ def test_grandfather_two_photos_never_share_carrier():
     assert len(rows) == 3
     assert len({r["letter_id"] for r in rows}) == 3
     assert len(carriers) == 3
+
+
+def test_interaction_outbox_crash_retry_exactly_once():
+    """ChatGPT P1: reply commit + persona advancement are decoupled
+    by a transactional outbox. Simulating a crash after the claim
+    (no drain): persona untouched, event pending; draining advances
+    exactly once, re-draining never double-counts, and a failing
+    compute leaves the event pending for retry."""
+    from app import evolution
+    tok, device_id = _registered("switch-outbox@example.com")
+    r = _send(tok, "US01")
+    assert r.status_code == 201, r.text
+    letter_id = r.json()["id"]
+    # Claim + reply commit WITHOUT draining = crash window.
+    reply = database.claim_and_create_reply(
+        device_id, letter_id, "US01", "收到你的信，很高兴。")
+    assert reply is not None
+    assert database.get_persona(
+        device_id, "US01")["interaction_count"] == 0
+    pending = [e for e in database.list_pending_interaction_events()
+               if e["letter_id"] == letter_id]
+    assert len(pending) == 1
+    # Failing compute: rolls back, stays pending, persona untouched.
+    def boom(persona, event):
+        raise RuntimeError("simulated crash mid-advance")
+    with pytest.raises(RuntimeError):
+        database.apply_interaction_event(letter_id, boom)
+    assert database.get_persona(
+        device_id, "US01")["interaction_count"] == 0
+    assert [e for e in database.list_pending_interaction_events()
+            if e["letter_id"] == letter_id]
+    # Drain (restart/scheduler): advances once; second drain no-op.
+    out = evolution.process_interaction_events()
+    assert out["advanced"] >= 1
+    assert database.get_persona(
+        device_id, "US01")["interaction_count"] == 1
+    evolution.process_interaction_events()
+    assert database.get_persona(
+        device_id, "US01")["interaction_count"] == 1
+
+
+def test_grandfather_fallback_never_stacks_on_claimed_carrier():
+    """ChatGPT P2: when every reply already carries a photo, the
+    grandfather fallback records album visibility with NO carrier
+    instead of stacking onto the threshold letter."""
+    _tok, device_id = _registered("switch-grandfather-fallback@example.com")
+    for _ in range(9):
+        database.create_reply_letter(device_id, "US01", "旧回信。")
+    with database.connect() as conn:
+        conn.execute(
+            "DELETE FROM settings WHERE key = ?",
+            (database.LEGACY_PHOTO_GRANDFATHER_MIGRATION,))
+        conn.execute(
+            "DELETE FROM enclosed_photos WHERE device_id = ?",
+            (device_id,))
+        conn.execute(
+            "UPDATE letters SET enclosed_photo = ? WHERE device_id = ?",
+            ('{"photo_id": "legacy-other"}', device_id))
+    database._migrate_enclosed_photos()
+    with database.connect() as conn:
+        rows = conn.execute(
+            "SELECT photo_id, letter_id FROM enclosed_photos"
+            " WHERE device_id = ? AND photo_id != 'legacy-other'",
+            (device_id,)).fetchall()
+    assert len(rows) == 3
+    assert all(r["letter_id"] is None for r in rows)
+
+
+def test_account_first_backfill_runs_once():
+    """Xiaowei P2: backfill is marker-guarded; deleting the flagged
+    first letter and restarting never promotes the second."""
+    _tok, device_id = _registered("switch-backfill-once@example.com")
+    with database.connect() as conn:
+        conn.execute(
+            "DELETE FROM settings WHERE key = ?",
+            (database.ACCOUNT_FIRST_BACKFILL_MIGRATION,))
+        ids = []
+        for _ in range(2):
+            cur = conn.execute(
+                "INSERT INTO letters (device_id, character_id, direction,"
+                " text, status, created_at) VALUES (?, 'US01', 'user',"
+                " 'x', 'replied', datetime('now'))", (device_id,))
+            ids.append(cur.lastrowid)
+    database._migrate_columns()
+    first = database.get_letter(device_id, ids[0])
+    assert first["is_account_first"] == 1
+    with database.connect() as conn:
+        conn.execute("DELETE FROM letters WHERE id = ?", (ids[0],))
+    database._migrate_columns()
+    second = database.get_letter(device_id, ids[1])
+    assert second["is_account_first"] == 0
