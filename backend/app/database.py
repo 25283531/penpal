@@ -136,6 +136,7 @@ def _letters_table_sql(name: str = "letters") -> str:
     status TEXT NOT NULL,
     reply_due_at TEXT,
     is_first INTEGER NOT NULL DEFAULT 0,
+    is_account_first INTEGER NOT NULL DEFAULT 0,
     ai_generated INTEGER NOT NULL DEFAULT 0,
     read_at TEXT,
     user_read_at TEXT,
@@ -1147,6 +1148,7 @@ def _migrate_columns() -> None:
             ("cadence_state_snapshot", "TEXT"),
             ("cadence_gap_days_snapshot", "INTEGER"),
             ("one_outstanding_guard", "INTEGER NOT NULL DEFAULT 0"),
+            ("is_account_first", "INTEGER NOT NULL DEFAULT 0"),
         ],
         "characters": [
             ("interaction_personality", "TEXT"),
@@ -1231,6 +1233,15 @@ def _migrate_columns() -> None:
                             f"PRAGMA table_info({table})").fetchall()}
                         if name not in now:
                             raise
+        # Backfill is_account_first for pre-existing letters: the
+        # earliest user letter per account (only where none flagged,
+        # so a deleted first letter never promotes the second).
+        conn.execute(
+            "UPDATE letters SET is_account_first = 1 WHERE direction = 'user'"
+            " AND id IN (SELECT MIN(id) FROM letters WHERE direction = 'user'"
+            " GROUP BY device_id)"
+            " AND device_id NOT IN (SELECT device_id FROM letters"
+            " WHERE is_account_first = 1)")
 
 
 def _migrate_persona_summary_versions() -> None:
@@ -4142,7 +4153,8 @@ def switch_relationship(device_id: str, character_id: str,
 
 LETTER_COLUMNS = (
     "id, device_id, character_id, direction, text, status, reply_due_at,"
-    " is_first, ai_generated, read_at, user_read_at, character_read_at,"
+    " is_first, is_account_first, ai_generated, read_at, user_read_at,"
+    " character_read_at,"
     " enclosed_photo, sender_place, sender_country, recipient_place,"
     " recipient_country, cadence_state_snapshot,"
     " cadence_gap_days_snapshot, created_at, replied_at"
@@ -4192,7 +4204,8 @@ def _user_place(conn, device_id: str) -> tuple[str | None, str | None]:
 def _insert_user_letter_conn(conn, device_id: str, character_id: str,
                              text: str, reply_due_at: str,
                              is_first: bool, guarded: bool = False,
-                             status: str = "in_transit") -> int:
+                             status: str = "in_transit",
+                             is_account_first: bool = False) -> int:
     """Insert one in-transit user letter inside the caller's
     transaction; returns the new letter id. `guarded` marks the
     letter as created through the atomic API send path, bringing
@@ -4201,11 +4214,13 @@ def _insert_user_letter_conn(conn, device_id: str, character_id: str,
     recipient_place, recipient_country = _character_place(conn, character_id)
     cur = conn.execute(
         "INSERT INTO letters (device_id, character_id, direction, text, status,"
-        " reply_due_at, is_first, ai_generated, sender_place, sender_country,"
-        " recipient_place, recipient_country, one_outstanding_guard, created_at)"
-        " VALUES (?, ?, 'user', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, datetime('now'))",
+        " reply_due_at, is_first, is_account_first, ai_generated, sender_place,"
+        " sender_country, recipient_place, recipient_country,"
+        " one_outstanding_guard, created_at)"
+        " VALUES (?, ?, 'user', ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, datetime('now'))",
         (device_id, character_id, encrypt_text(text), status, reply_due_at,
-         1 if is_first else 0, sender_place, sender_country,
+         1 if is_first else 0, 1 if is_account_first else 0,
+         sender_place, sender_country,
          recipient_place, recipient_country, 1 if guarded else 0),
     )
     return cur.lastrowid
@@ -4222,9 +4237,12 @@ def create_user_letter(
     in-transit letter must not enter context/memory, so tests that
     need one pass status='in_transit' explicitly."""
     with connect() as conn:
+        account_first = conn.execute(
+            "SELECT COUNT(*) FROM letters WHERE device_id = ?"
+            " AND direction = 'user'", (device_id,)).fetchone()[0] == 0
         letter_id = _insert_user_letter_conn(
             conn, device_id, character_id, text, reply_due_at, is_first,
-            status=status)
+            status=status, is_account_first=account_first)
     return get_letter(device_id, letter_id)
 
 
@@ -4302,7 +4320,8 @@ def create_user_letter_atomically(
                 conn, device_id, character_id, text,
                 reply_due_at_first if is_account_first
                 else reply_due_at_repeat,
-                is_first, guarded=True)
+                is_first, guarded=True,
+                is_account_first=is_account_first)
         except sqlite3.IntegrityError as e:
             # The one-in-transit partial unique index fired despite
             # the checks above (a writer outside this transaction's
@@ -4661,6 +4680,7 @@ def _migrate_enclosed_photos() -> None:
                 ordinary.setdefault(
                     (r["device_id"], r["character_id"]), []).append(r)
             catalogs: dict[str, list[dict]] = {}
+            claimed_ids: set[int] = set()
             for (device_id, cid), replies in ordinary.items():
                 if cid not in catalogs:
                     catalogs[cid] = _catalog_for(conn, cid)
@@ -4673,7 +4693,8 @@ def _migrate_enclosed_photos() -> None:
                         continue
                     carrier = next(
                         (r for r in replies[required - 1:]
-                         if not r["enclosed_photo"]), None)
+                         if not r["enclosed_photo"]
+                         and r["id"] not in claimed_ids), None)
                     letter_id = (carrier["id"] if carrier is not None
                                  else replies[required - 1]["id"])
                     if carrier is not None:
@@ -4684,6 +4705,7 @@ def _migrate_enclosed_photos() -> None:
                             (json.dumps(enclosed, ensure_ascii=False),
                              carrier["id"]),
                         )
+                        claimed_ids.add(carrier["id"])
                     conn.execute(
                         "INSERT OR IGNORE INTO enclosed_photos"
                         " (device_id, character_id, photo_id, letter_id,"

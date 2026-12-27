@@ -863,7 +863,7 @@ def _public_letter(letter: dict, plan: str = "free") -> dict:
                 if sent_dt.tzinfo is None:
                     sent_dt = sent_dt.replace(tzinfo=timezone.utc)
                 exp_reply = expected_reply_at(
-                    sent_dt, plan, bool(letter.get("is_first"))
+                    sent_dt, plan, bool(letter.get("is_account_first"))
                 ).isoformat()
             except (ValueError, TypeError):
                 exp_reply = None
@@ -1945,14 +1945,17 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
     database.award_point(device_id, "write", ref_id=str(letter["id"]))
     database.mark_referral_successful(device_id)
     if not is_crisis:
-        # Crisis letters never advance evolution (review P1): no
-        # interaction count / cadence warm-up consumption / trait
-        # nudge / consolidation from crisis content.
-        persona_after = evolution.after_interaction(
-            device_id, character_id, event="letter")
+        # In-transit letters must not advance relationship state:
+        # interaction count / stage / familiarity / traits advance
+        # only when the reply is committed (replies.py), so this
+        # letter cannot influence its own reply context. Only the
+        # cadence snapshot (tone for THIS reply, from the silence
+        # gap at arrival) is computed now, without writing persona.
+        # Crisis letters never advance evolution either.
+        snap = evolution.preview_cadence(device_id, character_id)
         database.set_letter_cadence_snapshot(
-            letter["id"], persona_after.get("cadence_state") or "active",
-            persona_after.get("cadence_gap_days"))
+            letter["id"], snap.get("cadence_state") or "active",
+            snap.get("cadence_gap_days"))
     if account_first and not is_crisis:
         # First reply is due within ~1 minute: pull the scheduler
         # pass forward to just after the due moment.

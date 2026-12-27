@@ -367,3 +367,95 @@ def test_switch_allowed_archive_premium_ticket_and_communicated():
     r = _switch(tok3, "US02")
     assert r.status_code == 200, r.text
     assert r.json()["paused_character_ids"] == ["US01"]
+
+
+def test_first_letter_urgent_survives_second_send(monkeypatch):
+    """ChatGPT P1: urgent follows the letter (is_account_first),
+    not the account's current letter count. Premium sends a second
+    letter while the first is still in transit; processing the
+    first later is still urgent, the second never is."""
+    from app import replies
+    tok, device_id = _registered("switch-urgent@example.com")
+    _subscribe_premium(device_id)
+    r1 = _send(tok, "US01")
+    assert r1.status_code == 201, r1.text
+    r2 = _send(tok, "UK01")
+    assert r2.status_code == 201, r2.text
+    first = database.get_letter(device_id, r1.json()["id"])
+    second = database.get_letter(device_id, r2.json()["id"])
+    assert first["is_account_first"] == 1
+    assert second["is_account_first"] == 0
+    # In-transit sends advanced nothing.
+    assert database.get_persona(
+        device_id, "US01")["interaction_count"] == 0
+    assert database.get_persona(
+        device_id, "UK01")["interaction_count"] == 0
+
+    seen = []
+
+    def fake_generate(char, text, **kwargs):
+        seen.append(kwargs.get("urgent"))
+        return "收到你的信，很高兴读到。慢慢来，我们一封一封写。"
+
+    monkeypatch.setattr(replies, "generate_reply_text", fake_generate)
+    out = replies.process_due_replies(
+        device_id, day="2999-01-01T00:00:00+00:00")
+    assert out["replied"] == 2, out
+    assert seen == [True, False]
+    # Completed exchanges advance exactly once each.
+    assert database.get_persona(
+        device_id, "US01")["interaction_count"] == 1
+    assert database.get_persona(
+        device_id, "UK01")["interaction_count"] == 1
+
+
+def test_in_transit_send_does_not_advance_persona_but_snapshots():
+    """ChatGPT P2: send only snapshots cadence; count/stage/
+    familiarity/last_interaction move after the reply commits."""
+    tok, device_id = _registered("switch-noadvance@example.com")
+    database.update_persona(device_id, "US01", {
+        "interaction_count": 6, "relationship_stage": "熟悉",
+        "interaction_familiarity": 0.5,
+        "last_interaction_at": "2020-01-01T00:00:00+00:00"})
+    before = database.get_persona(device_id, "US01")
+    r = _send(tok, "US01")
+    assert r.status_code == 201, r.text
+    after = database.get_persona(device_id, "US01")
+    for key in ("interaction_count", "relationship_stage",
+                "interaction_familiarity", "last_interaction_at",
+                "cadence_state"):
+        assert after[key] == before[key], key
+    letter = database.get_letter(device_id, r.json()["id"])
+    assert letter["cadence_state_snapshot"] == "dormant"
+    assert letter["cadence_gap_days_snapshot"] > 365
+
+
+def test_grandfather_two_photos_never_share_carrier():
+    """Gemini P2: two legacy photos falling back in one migration
+    must not both attach to the same carrier letter."""
+    _tok, device_id = _registered("switch-grandfather@example.com")
+    # 9 ordinary replies: life1 (2), life2 (5), life3 (9) all due.
+    for _ in range(9):
+        database.create_reply_letter(device_id, "US01", "旧回信。")
+    with database.connect() as conn:
+        conn.execute(
+            "DELETE FROM settings WHERE key = ?",
+            (database.LEGACY_PHOTO_GRANDFATHER_MIGRATION,))
+        conn.execute(
+            "DELETE FROM enclosed_photos WHERE device_id = ?",
+            (device_id,))
+        conn.execute(
+            "UPDATE letters SET enclosed_photo = NULL"
+            " WHERE device_id = ?", (device_id,))
+    database._migrate_enclosed_photos()
+    with database.connect() as conn:
+        rows = conn.execute(
+            "SELECT photo_id, letter_id FROM enclosed_photos"
+            " WHERE device_id = ? ORDER BY photo_id",
+            (device_id,)).fetchall()
+        carriers = conn.execute(
+            "SELECT id FROM letters WHERE device_id = ?"
+            " AND enclosed_photo IS NOT NULL", (device_id,)).fetchall()
+    assert len(rows) == 3
+    assert len({r["letter_id"] for r in rows}) == 3
+    assert len(carriers) == 3

@@ -34,6 +34,17 @@ from .semantic_review import ReviewRejected, ReviewUnavailable
 
 logger = logging.getLogger(__name__)
 
+def _letter_arrival(letter: dict) -> datetime | None:
+    """User letter arrival as aware UTC (created_at is sqlite
+    datetime('now') naive UTC, or ISO in seeded rows)."""
+    raw = str(letter.get("created_at") or "")
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
 
 def _crisis_text(char_name: str, language: str | None = None,
                  region: str | None = None) -> str:
@@ -346,7 +357,7 @@ def process_due_replies(device_id: str, day: str | None = None,
                     char, letter["text"], context=context,
                     language=language, boundary_note=boundary_note,
                     call_budget=budget,
-                    urgent=database.count_account_user_letters(device_id) <= 1)
+                    urgent=bool(letter.get("is_account_first")))
             except ReviewUnavailable as e:
                 # Fail-closed (定稿 §5.1.4): classifier timeout/failure
                 # pauses sending. The letter stays in_transit and is
@@ -520,14 +531,17 @@ def process_due_replies(device_id: str, day: str | None = None,
                     "letter_id": letter["id"], "status": "already_replied",
                 })
                 continue
-            # Consolidation only — do NOT count the reply as an interaction:
-            # interaction_count counts user letters (it drives the stage
-            # thresholds), so counting replies here would advance stages
-            # twice as fast.
+            # The exchange is complete only now: advance relationship
+            # state (count/stage/familiarity/traits) + consolidation.
+            # At send time nothing advanced, so the in-transit letter
+            # could not influence its own reply context; `now` is the
+            # letter's arrival time, preserving gap/cadence semantics.
+            # Claim loser (reply is None) never reaches here, so the
+            # count advances exactly once per completed exchange.
             try:
-                if evolution.consolidation_due(device_id, letter["character_id"]):
-                    evolution.run_consolidation(device_id, letter["character_id"],
-                                            call_budget=budget)
+                evolution.after_interaction(
+                    device_id, letter["character_id"], event="letter",
+                    now=_letter_arrival(letter), call_budget=budget)
             except Exception:
                 pass
             result["replied"] += 1

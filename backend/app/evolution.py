@@ -390,11 +390,33 @@ def decayed_familiarity(familiarity: float, gap_days: int | None,
     return round(value, 4)
 
 
+def preview_cadence(device_id: str, character_id: str,
+                    now: datetime | None = None) -> dict:
+    """Cadence state/gap for a letter arriving now, WITHOUT
+    advancing persona. The snapshot is stored on the letter at send
+    time; the persona itself advances only when the reply commits,
+    so an in-transit letter never influences its own reply."""
+    persona = database.get_persona(device_id, character_id)
+    now = now or datetime.now(timezone.utc)
+    last_day = _parse_day(persona.get("last_interaction_at"))
+    gap_days = (now.date() - last_day).days if last_day else None
+    if gap_days is not None and gap_days < 0:
+        gap_days = 0
+    return {
+        "cadence_state": cadence_state_for_gap(
+            gap_days, persona.get("cadence_state") or "active"),
+        "cadence_gap_days": gap_days,
+    }
+
+
 def record_interaction(
     device_id: str, character_id: str, event: str | None = None,
     now: datetime | None = None,
 ) -> dict:
-    """Count one user letter (interaction_count = user letters sent),
+    """Count one completed exchange (interaction_count = user
+    letters whose reply has committed; called from replies.py,
+    never at send time, so in-transit letters do not advance
+    stage/familiarity/traits before their reply is generated),
     advance the relationship stage, nudge traits.
 
     Batch 5 (定稿 §6/§7): the stage and relationship_depth are
@@ -2071,17 +2093,21 @@ def run_consolidation(device_id: str, character_id: str,
 def after_interaction(
     device_id: str, character_id: str, event: str | None = None,
     used_memory_ids: list[int] | None = None,
-) -> None:
-    """Wire evolution into a user flow: count the letter, strengthen the
-    memories this call used, and run a lazy consolidation when due.
-    Never fails the request. Returns the persona after recording
-    (caller snapshots cadence onto the letter)."""
-    persona = record_interaction(device_id, character_id, event=event)
+    now: datetime | None = None, call_budget=None,
+) -> dict:
+    """Advance evolution for one COMPLETED exchange: count it,
+    strengthen the memories this call used, and run a lazy
+    consolidation when due. Called after the reply commits (never
+    at send time); `now` is the user letter's arrival time so gap /
+    cadence / familiarity keep send-time semantics."""
+    persona = record_interaction(
+        device_id, character_id, event=event, now=now)
     if used_memory_ids:
         register_recall(device_id, character_id, used_memory_ids)
     try:
         if consolidation_due(device_id, character_id):
-            run_consolidation(device_id, character_id)
+            run_consolidation(device_id, character_id,
+                              call_budget=call_budget)
     except Exception:
         pass
     return persona
