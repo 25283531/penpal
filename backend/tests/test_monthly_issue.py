@@ -893,6 +893,69 @@ def test_character_zip_import_validation(admin_client):
         conn.execute("DELETE FROM characters WHERE id = 'US08'")
 
 
+def test_character_zip_corrupt_entries_are_400(admin_client):
+    # CRC mismatch: stored (uncompressed) avatar with one payload
+    # byte flipped after zipping -> BadZipFile on read, must be a
+    # 400 problem list, not a 500, and nothing imported.
+    import io
+    import zipfile as _zf
+    marker = b"\xff\xd8\xff\xe0" + b"SlowfriendCRC!" * 8
+    buf = io.BytesIO()
+    with _zf.ZipFile(buf, "w", compression=_zf.ZIP_STORED) as z:
+        z.writestr("profile.json",
+                   __import__("json").dumps({**_PROFILE, "id": "US10"}))
+        z.writestr("avatar.jpg", marker)
+    data = bytearray(buf.getvalue())
+    pos = data.index(b"SlowfriendCRC!")
+    data[pos] ^= 0xFF
+    r = admin_client.post("/api/v1/admin/characters/import-zip",
+                          content=bytes(data),
+                          headers={"Content-Type": "application/zip"})
+    assert r.status_code == 400, r.text
+    assert "avatar.jpg unreadable in zip" in (r.json().get("detail") or "")
+    with database.connect() as conn:
+        assert conn.execute("SELECT 1 FROM characters WHERE id='US10'"
+                            ).fetchone() is None
+    from app.config import settings
+    assert not (settings.DATA_DIR / "photos" / "US10").exists()
+
+    # Unsupported compression method on avatar.jpg (local + central
+    # headers patched to method 99) -> NotImplementedError on read,
+    # same 400 contract.
+    data = bytearray(_zip_bytes(
+        {"profile.json": {**_PROFILE, "id": "US10"},
+         "avatar.jpg": _JPEG}))
+    # Local file headers: PK\x03\x04, method at +8, name len +26,
+    # extra len +28, compressed size +18.
+    import struct
+    off = 0
+    while data[off:off + 4] == b"PK\x03\x04":
+        method, = struct.unpack_from("<H", data, off + 8)
+        csize, = struct.unpack_from("<I", data, off + 18)
+        nlen, elen = struct.unpack_from("<HH", data, off + 26)
+        name = bytes(data[off + 30:off + 30 + nlen]).decode()
+        if name == "avatar.jpg":
+            struct.pack_into("<H", data, off + 8, 99)
+        off += 30 + nlen + elen + csize
+    # Central directory: PK\x01\x02, method at +10, name len +28,
+    # extra +30, comment +32.
+    while data[off:off + 4] == b"PK\x01\x02":
+        nlen, elen, clen = struct.unpack_from("<HHH", data, off + 28)
+        name = bytes(data[off + 46:off + 46 + nlen]).decode()
+        if name == "avatar.jpg":
+            struct.pack_into("<H", data, off + 10, 99)
+        off += 46 + nlen + elen + clen
+    r = admin_client.post("/api/v1/admin/characters/import-zip",
+                          content=bytes(data),
+                          headers={"Content-Type": "application/zip"})
+    assert r.status_code == 400, r.text
+    assert "avatar.jpg unreadable in zip" in (r.json().get("detail") or "")
+    with database.connect() as conn:
+        assert conn.execute("SELECT 1 FROM characters WHERE id='US10'"
+                            ).fetchone() is None
+    assert not (settings.DATA_DIR / "photos" / "US10").exists()
+
+
 def test_carryover_and_refeature_eligibility(admin_client):
     _clear_issues()
     _insert_issue(-4, ROSTER_A)   # US02 long ago

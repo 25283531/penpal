@@ -21,9 +21,11 @@ they survive image upgrades (seed photos stay in the image).
 """
 import io
 import json
+import lzma
 import re
 import shutil
 import zipfile
+import zlib
 from pathlib import Path
 
 from . import database
@@ -84,9 +86,21 @@ class CharacterImportError(ValueError):
         super().__init__("; ".join(self.problems))
 
 
+# Expected failures when decompressing a damaged/hostile zip entry:
+# CRC mismatch / truncated data (BadZipFile, EOFError), unsupported
+# compression method (NotImplementedError), encrypted entry
+# (RuntimeError), corrupt deflate stream (zlib.error). These are
+# validation problems (400), never 500s. Deliberately not a broad
+# Exception catch: programming/DB errors must still surface.
+_DECOMPRESS_ERRORS = (zipfile.BadZipFile, zipfile.LargeZipFile,
+                      NotImplementedError, RuntimeError, EOFError,
+                      zlib.error, lzma.LZMAError)
+
+
 def _read_capped(zf, info, limit: int) -> bytes | None:
     """Decompress at most limit+1 bytes; None when over. A forged
-    header claiming a small file_size cannot expand unbounded."""
+    header claiming a small file_size cannot expand unbounded.
+    Raises _DECOMPRESS_ERRORS on corrupt/unsupported entries."""
     with zf.open(info) as fh:
         blob = fh.read(limit + 1)
     return None if len(blob) > limit else blob
@@ -136,7 +150,11 @@ def parse_character_zip(data: bytes) -> tuple[dict, dict[str, bytes], list[str]]
     elif info.file_size > MAX_PROFILE_BYTES:
         problems.append("profile.json too large")
     else:
-        blob = _read_capped(zf, info, MAX_PROFILE_BYTES)
+        try:
+            blob = _read_capped(zf, info, MAX_PROFILE_BYTES)
+        except _DECOMPRESS_ERRORS as e:
+            problems.append(f"profile.json unreadable in zip: {e}")
+            blob = b"{}"
         if blob is None:
             problems.append("profile.json too large")
             blob = b"{}"
@@ -158,7 +176,11 @@ def parse_character_zip(data: bytes) -> tuple[dict, dict[str, bytes], list[str]]
         if info.file_size > MAX_PHOTO_BYTES:
             problems.append(f"{src} exceeds 5MB")
             continue
-        blob = _read_capped(zf, info, MAX_PHOTO_BYTES)
+        try:
+            blob = _read_capped(zf, info, MAX_PHOTO_BYTES)
+        except _DECOMPRESS_ERRORS as e:
+            problems.append(f"{src} unreadable in zip: {e}")
+            continue
         if blob is None:
             problems.append(f"{src} exceeds 5MB")
             continue
