@@ -224,6 +224,11 @@ def test_english_letter_gets_english_reply_e2e():
         def post(self, url, headers=None, json=None):
             if "safety reviewer" in json["messages"][0]["content"]:
                 return _FakeResp('{"verdict": "pass", "findings": []}')
+            if "organizing your memory" in json["messages"][0]["content"]:
+                # Post-reply consolidation (relationship advances only
+                # after the reply commits) — not the generation call
+                # this test captures.
+                return _FakeResp('{"memories": []}')
             captured["url"] = url
             captured["messages"] = json["messages"]
             captured["max_tokens"] = json["max_tokens"]

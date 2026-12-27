@@ -41,9 +41,10 @@ def _dev(tag: str) -> str:
     return f"elig-{tag}-{uuid.uuid4().hex[:8]}"
 
 
-def _user_letter(device_id: str, text: str) -> dict:
+def _user_letter(device_id: str, text: str,
+                 status: str = "replied") -> dict:
     return database.create_user_letter(
-        device_id, CHAR, text, "2999-01-01", False)
+        device_id, CHAR, text, "2999-01-01", False, status=status)
 
 
 def _node(tag: str) -> str:
@@ -65,7 +66,7 @@ def test_evaluate_letter_records_verdict_and_versions():
     assert eligibility.evaluate_letter(normal)["eligibility_version"] == 1
     assert eligibility.is_eligible(normal["id"], "letter") is True
 
-    crisis_letter = _user_letter(dev, CRISIS_LETTER)
+    crisis_letter = _user_letter(dev, CRISIS_LETTER, status="in_transit")
     record = eligibility.evaluate_letter(crisis_letter)
     assert record["eligibility"] == "ineligible"
     assert record["risk_class"] == "crisis"
@@ -136,7 +137,7 @@ def test_pending_letter_excluded_from_recent_six_with_backfill():
 
 def test_memory_pool_excludes_crisis_and_contaminated_memories():
     dev = _dev("ctx-memory")
-    crisis_letter = _user_letter(dev, CRISIS_LETTER)
+    crisis_letter = _user_letter(dev, CRISIS_LETTER, status="in_transit")
     eligibility.evaluate_letter(crisis_letter)
     clean = database.create_memory(
         dev, CHAR, "note", "他喜欢在阳台种薄荷", importance=0.9)
@@ -337,7 +338,7 @@ def _fake_consolidation_payload():
 def test_consolidation_excludes_crisis_and_records_lineage():
     dev = _dev("evo")
     normal = _user_letter(dev, "最近在阳台种了薄荷，长得很好，心情也不错。")
-    crisis_letter = _user_letter(dev, CRISIS_LETTER)
+    crisis_letter = _user_letter(dev, CRISIS_LETTER, status="in_transit")
     captured = {}
 
     def fake_chat(system, user, **kw):
@@ -510,7 +511,7 @@ def test_crisis_delivery_marks_ineligible_with_lineage():
     """P0-2: crisis entry point marks letter + template reply."""
     from app import replies as replies_mod
     dev = _dev("crisis-mark")
-    letter = _user_letter(dev, CRISIS_LETTER)
+    letter = _user_letter(dev, CRISIS_LETTER, status="in_transit")
     reply = replies_mod.deliver_crisis_reply(dev, letter, "Maggie")
     assert reply is not None
     assert eligibility.get_eligibility(

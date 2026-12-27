@@ -77,6 +77,7 @@ _MEMORY_CHILD_TABLES = (
 _DEVICE_TABLES = (
     "memories",
     "letters",
+    "interaction_events",
     "enclosed_photos",
     "persona_summary_versions",
     "persona",

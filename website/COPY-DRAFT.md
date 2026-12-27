@@ -1,7 +1,7 @@
 # Slowfriend 官网文案初稿 / Copy draft
 
 状态：**初稿，待 owner 确认、小江审核**。英文为默认版，中文为切换版。
-口径约束：AI 标注与 18+ 首屏可见；首封约 1 小时、免费 3 天、会员 1 天；
+口径约束：AI 标注与 18+ 首屏可见；账号首封约 1 分钟、免费 3 天、会员 1 天；
 CTA 未就绪只写即将开放；价格只写结构；不编造用户数/评价/报道；
 1998 缘起只用已确认事实，不补细节。人物 motto 中文为本稿翻译，待审核。
 
@@ -24,7 +24,7 @@ CTA 未就绪只写即将开放；价格只写结构；不编造用户数/评价
 - 导语：选一位笔友，写一封真正的信——那种要花一个晚上的信——然后等一封值得等待的回信。这里的每位笔友都是 AI 人物，并且明确标注。没有人在假装真人。
 - 徽标：AI 虚拟笔友，明确标注 · 仅限 18 岁以上
 - CTA：封闭测试 · 即将开放（无链接）/ 认识笔友们 ↓
-- 注：首封回信约 1 小时到达。此后免费每 3 天一封，会员每天一封。
+- 注：账号首封回信约 1 分钟到达。此后免费每 3 天一封，会员每天一封。
 - 信件视觉：「亲爱的朋友：有些话，慢慢说更好。告诉我你这一周过得怎么样——真的怎么样。我有时间，这封信也有。——你的笔友」
 
 ## Why slow letters / 为什么是慢信
@@ -32,12 +32,12 @@ CTA 未就绪只写即将开放；价格只写结构；不编造用户数/评价
 **EN** — H2: Instant messages made us fast. Letters make us honest.
 A chat bubble rewards the quick reply. A letter rewards the true one. When you know the answer will take days, you stop performing and start saying what you actually mean.
 Slowfriend keeps that rhythm on purpose: write, wait, receive. The waiting is not a delay to apologise for — it is the part that makes the reply feel like it travelled to you.
-Rhythm: Write (one long letter, up to 6,000 characters, about 1,200 words; no threads, no typing dots) → Wait (first reply in about an hour) → Receive (then every three days free, daily for members; never instant, by design).
+Rhythm: Write (one long letter, up to 6,000 characters, about 1,200 words; no threads, no typing dots) → Wait (account first reply in about a minute) → Receive (then every three days free, daily for members; never instant, by design).
 
 **中文** — H2：即时消息让我们变快。信，让我们说真话。
 聊天框奖励回复得快的人。信奖励说真话的人。当你知道答案要等几天，你就不再表演，开始说你真正想说的。
 Slowfriend 故意保留这个节奏：写—等—回。等待不是需要道歉的延迟——正是它让回信感觉像专程寄到你手里。
-节奏：写（一封长信，最多 2000 个非空白字符；没有话题串，没有“对方正在输入”）→ 等（首封回信约 1 小时）→ 收（此后免费每 3 天、会员每天；永不即时，这是刻意的设计）。
+节奏：写（一封长信，最多 2000 个非空白字符；没有话题串，没有“对方正在输入”）→ 等（账号首封回信约 1 分钟）→ 收（此后免费每 3 天、会员每天；永不即时，这是刻意的设计）。
 
 ## Pen pals / 笔友们
 
@@ -57,13 +57,13 @@ Note: Portraits are AI-generated images of fictional people, shown on the cards 
 **EN** — H2: Three steps, at letter speed.
 1. Choose a pen pal — pick by the life they write from: a librarian in Ohio, a ferry technician in Hong Kong, a tea master in Tainan.
 2. Write your letter — say the whole thing, in one letter.
-3. Wait for the reply — about an hour for the first, then every three days free or daily as a member.
+3. Wait for the reply — about a minute for the account first reply, then every three days free or daily as a member.
 Illustration caption: Illustration — not a screenshot.
 
 **中文** — H2：三步，按信的速度。
 1. 选一位笔友——按他们写信的生活来选：俄亥俄的图书馆员、香港的渡轮技师、台南的茶艺师。
 2. 写下你的信——把话在一封信里说完。
-3. 等回信——首封约 1 小时，此后免费每 3 天、会员每天。
+3. 等回信——账号首封约 1 分钟，此后免费每 3 天、会员每天。
 示意图注：示意图 — 不是 App 截图。
 
 ## Origin story / 缘起（事实版起草，待确认）
@@ -83,13 +83,13 @@ Slowfriend 是我想给那种感觉重新安一个家：一个人，一封信，
 ## Pricing structure / 价格结构（无数字）
 
 **EN** — H2: The difference is the rhythm.
-Free: first reply in about an hour; then one reply every three days; long letters to your pen pals.
-Member: first reply in about an hour; then one reply every day; everything in Free, at a daily rhythm.
+Free: account first reply in about a minute; then one reply every three days; long letters to your pen pals.
+Member: account first reply in about a minute; then one reply every day; everything in Free, at a daily rhythm.
 Note: Prices, when set, will be shown in the Play store listing. This page lists structure only — no numbers until they are real.
 
 **中文** — H2：区别在于节奏。
-免费：首封回信约 1 小时；此后每 3 天一封；用长信与笔友通信。
-会员：首封回信约 1 小时；此后每天一封；免费的全部内容，按每天的节奏。
+免费：账号首封回信约 1 分钟；此后每 3 天一封；用长信与笔友通信。
+会员：账号首封回信约 1 分钟；此后每天一封；免费的全部内容，按每天的节奏。
 注：价格确定后将以 Play 商店页面为准。本页只写结构——数字成真之前，不写数字。
 
 ## FAQ
@@ -105,7 +105,7 @@ Note: Prices, when set, will be shown in the Play store listing. This page lists
 **中文**
 - 笔友是真人吗？不是。21 位全部是 AI 人物，并有明确标注。20 位是虚构的成年人；Ari 是 AI 知己，从不声称自己是人类。
 - 谁可以使用？仅限 18 岁以上；注册需填出生日期，未满 18 岁无法注册。
-- 回信有多快？首封约 1 小时；此后免费每 3 天、会员每天。永不即时——这正是它的意义。
+- 回信有多快？账号首封约 1 分钟；此后免费每 3 天、会员每天。永不即时——这正是它的意义。
 - 隐私？完整政策见 slowfriend.app/privacy，与 App 内说法一致。
 - 删除账号？见 slowfriend.app/delete-account，或写信给我们。
 - 联系？support@slowfriend.app——由真人阅读，按真人的速度。

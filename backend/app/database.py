@@ -136,6 +136,7 @@ def _letters_table_sql(name: str = "letters") -> str:
     status TEXT NOT NULL,
     reply_due_at TEXT,
     is_first INTEGER NOT NULL DEFAULT 0,
+    is_account_first INTEGER NOT NULL DEFAULT 0,
     ai_generated INTEGER NOT NULL DEFAULT 0,
     read_at TEXT,
     user_read_at TEXT,
@@ -444,6 +445,24 @@ CREATE TABLE IF NOT EXISTS enclosed_photos (
     PRIMARY KEY (device_id, character_id, photo_id)
 );
 __MEMORIES_DDL__;
+-- Transactional outbox for persona advancement (PR35 review P1):
+-- claim_and_create_reply inserts one pending event per completed
+-- non-crisis exchange in the SAME transaction as the reply; the
+-- processor advances persona + marks the event done in ONE
+-- transaction, so a crash anywhere leaves it pending for retry
+-- and can never double-count. letter_id is the idempotency key.
+CREATE TABLE IF NOT EXISTS interaction_events (
+    letter_id INTEGER PRIMARY KEY,
+    device_id TEXT NOT NULL,
+    character_id TEXT NOT NULL,
+    arrival_at TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    completed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_interaction_events_pending
+    ON interaction_events (status, letter_id);
 CREATE TABLE IF NOT EXISTS persona (
     device_id TEXT NOT NULL,
     character_id TEXT NOT NULL,
@@ -1129,6 +1148,9 @@ def _recover_tombstones() -> dict:
         isolate=_isolate_tombstone_target)
 
 
+ACCOUNT_FIRST_BACKFILL_MIGRATION = "migration.account_first_backfill_v1"
+
+
 def _migrate_columns() -> None:
     """Add columns to a pre-existing DB (fresh DBs already get them from
     SCHEMA). Idempotent: only adds what PRAGMA says is missing, so old
@@ -1147,6 +1169,7 @@ def _migrate_columns() -> None:
             ("cadence_state_snapshot", "TEXT"),
             ("cadence_gap_days_snapshot", "INTEGER"),
             ("one_outstanding_guard", "INTEGER NOT NULL DEFAULT 0"),
+            ("is_account_first", "INTEGER NOT NULL DEFAULT 0"),
         ],
         "characters": [
             ("interaction_personality", "TEXT"),
@@ -1231,6 +1254,25 @@ def _migrate_columns() -> None:
                             f"PRAGMA table_info({table})").fetchall()}
                         if name not in now:
                             raise
+        # Backfill is_account_first for pre-existing letters ONCE,
+        # guarded by a settings marker in the same transaction
+        # (review P2): re-running on every startup would promote
+        # the second letter after the flagged first is deleted.
+        marker = conn.execute(
+            "SELECT value FROM settings WHERE key = ?",
+            (ACCOUNT_FIRST_BACKFILL_MIGRATION,)).fetchone()
+        if marker is None or marker["value"] != "1":
+            conn.execute(
+                "UPDATE letters SET is_account_first = 1"
+                " WHERE direction = 'user'"
+                " AND id IN (SELECT MIN(id) FROM letters"
+                " WHERE direction = 'user' GROUP BY device_id)"
+                " AND device_id NOT IN (SELECT device_id FROM letters"
+                " WHERE is_account_first = 1)")
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?, '1')"
+                " ON CONFLICT(key) DO UPDATE SET value = '1'",
+                (ACCOUNT_FIRST_BACKFILL_MIGRATION,))
 
 
 def _migrate_persona_summary_versions() -> None:
@@ -1448,6 +1490,20 @@ def _seed_characters() -> None:
                 " OR interaction_personality = '')",
                 (c.get("interaction_personality"), c["id"]),
             )
+            # Heal rows seeded before photos were final: the public
+            # About text must never say the photo is still pending.
+            conn.execute(
+                "UPDATE characters SET appearance = ? WHERE id = ?"
+                " AND (appearance LIKE '%待生成%'"
+                " OR appearance LIKE '%尚无照片%')",
+                (c["appearance"], c["id"]),
+            )
+            if c["id"] == "AI01":
+                conn.execute(
+                    "UPDATE characters SET city = ? WHERE id = 'AI01'"
+                    " AND city LIKE '%无固定地理位置%'",
+                    (c.get("city"),),
+                )
             conn.execute(
                 "UPDATE characters SET city = ?, motto = ?, photos = ?,"
                 " candid_photos = ?, photo_url = ?, photo_status = ?"
@@ -3911,7 +3967,7 @@ def list_relationships(device_id: str, include_expired_ended: bool = False) -> l
     out = []
     for r in rows:
         d = dict(r)
-        if d["status"] == "active":
+        if d["status"] in ("active", "paused"):
             out.append(d)
         elif include_expired_ended:
             out.append(d)
@@ -3941,7 +3997,7 @@ def _active_relationship_count_conn(conn, device_id: str) -> int:
 def _slot_limit_error(max_active: int) -> ValueError:
     return ValueError(
         f"active character limit reached ({max_active}); "
-        "end a relationship or upgrade first")
+        "switch pen pals (pause the current one) or upgrade first")
 
 
 def _reconnect_relationship_conn(conn, device_id: str, character_id: str,
@@ -3953,6 +4009,18 @@ def _reconnect_relationship_conn(conn, device_id: str, character_id: str,
         raise ValueError("relationship not found")
     if rel["status"] == "active":
         return rel
+    if rel["status"] == "paused":
+        # Paused (switched away) has no reconnect window: switching
+        # back is always allowed, subject only to the slot limit.
+        if _active_relationship_count_conn(conn, device_id) >= max_active:
+            raise _slot_limit_error(max_active)
+        conn.execute(
+            "UPDATE relationships SET status = 'active', updated_at = ?"
+            " WHERE device_id = ? AND character_id = ?"
+            " AND status = 'paused'",
+            (_now_iso(), device_id, character_id),
+        )
+        return _relationship_row(conn, device_id, character_id)
     if not rel.get("reconnect_until") or rel["reconnect_until"] < _today():
         raise ValueError(
             "reconnect window (30 days) has passed; "
@@ -3981,7 +4049,7 @@ def _ensure_relationship_conn(conn, device_id: str, character_id: str,
     rel = _relationship_row(conn, device_id, character_id)
     if rel and rel["status"] == "active":
         return rel
-    if rel and rel["status"] == "ended":
+    if rel and rel["status"] in ("ended", "paused"):
         return _reconnect_relationship_conn(
             conn, device_id, character_id, max_active)
     if _active_relationship_count_conn(conn, device_id) >= max_active:
@@ -4064,11 +4132,60 @@ def reconnect_relationship(device_id: str, character_id: str, max_active: int) -
             conn, device_id, character_id, max_active))
 
 
+def switch_relationship(device_id: str, character_id: str,
+                        max_active: int) -> dict:
+    """Switch the active pen pal to `character_id`, atomically.
+
+    Switching PAUSES the pen pal(s) that must give up a slot — it
+    never ends a relationship: all letters and memories are kept,
+    the paused thread stays readable, an in-transit letter still
+    gets its reply, and switching back later is always allowed (no
+    30-day window). When a slot is free nobody is paused. When the
+    tier is full, the least-recently-updated active relationships
+    are paused until the target fits. An ended target still obeys
+    the 30-day reconnect window. Returns
+    {"active": row, "paused_character_ids": [...]}.
+    """
+    def _switch(conn) -> dict:
+        rel = _relationship_row(conn, device_id, character_id)
+        if rel and rel["status"] == "active":
+            return {"active": rel, "paused_character_ids": []}
+        if rel and rel["status"] == "ended" and (
+                not rel.get("reconnect_until")
+                or rel["reconnect_until"] < _today()):
+            raise ValueError(
+                "reconnect window (30 days) has passed; "
+                "this relationship is closed to the user")
+        actives = conn.execute(
+            "SELECT character_id FROM relationships"
+            " WHERE device_id = ? AND status = 'active'"
+            " ORDER BY updated_at ASC, character_id ASC",
+            (device_id,),
+        ).fetchall()
+        overflow = len(actives) - max(0, max_active - 1)
+        paused = []
+        if overflow > 0:
+            for row in actives[:overflow]:
+                conn.execute(
+                    "UPDATE relationships SET status = 'paused',"
+                    " updated_at = ? WHERE device_id = ?"
+                    " AND character_id = ? AND status = 'active'",
+                    (_now_iso(), device_id, row["character_id"]),
+                )
+                paused.append(row["character_id"])
+        active = _ensure_relationship_conn(
+            conn, device_id, character_id, max_active)
+        return {"active": active, "paused_character_ids": paused}
+
+    return _immediate_txn(_switch)
+
+
 # ---- letters ----
 
 LETTER_COLUMNS = (
     "id, device_id, character_id, direction, text, status, reply_due_at,"
-    " is_first, ai_generated, read_at, user_read_at, character_read_at,"
+    " is_first, is_account_first, ai_generated, read_at, user_read_at,"
+    " character_read_at,"
     " enclosed_photo, sender_place, sender_country, recipient_place,"
     " recipient_country, cadence_state_snapshot,"
     " cadence_gap_days_snapshot, created_at, replied_at"
@@ -4117,7 +4234,9 @@ def _user_place(conn, device_id: str) -> tuple[str | None, str | None]:
 
 def _insert_user_letter_conn(conn, device_id: str, character_id: str,
                              text: str, reply_due_at: str,
-                             is_first: bool, guarded: bool = False) -> int:
+                             is_first: bool, guarded: bool = False,
+                             status: str = "in_transit",
+                             is_account_first: bool = False) -> int:
     """Insert one in-transit user letter inside the caller's
     transaction; returns the new letter id. `guarded` marks the
     letter as created through the atomic API send path, bringing
@@ -4126,25 +4245,35 @@ def _insert_user_letter_conn(conn, device_id: str, character_id: str,
     recipient_place, recipient_country = _character_place(conn, character_id)
     cur = conn.execute(
         "INSERT INTO letters (device_id, character_id, direction, text, status,"
-        " reply_due_at, is_first, ai_generated, sender_place, sender_country,"
-        " recipient_place, recipient_country, one_outstanding_guard, created_at)"
-        " VALUES (?, ?, 'user', ?, 'in_transit', ?, ?, 0, ?, ?, ?, ?, ?, datetime('now'))",
-        (device_id, character_id, encrypt_text(text), reply_due_at,
-         1 if is_first else 0, sender_place, sender_country,
+        " reply_due_at, is_first, is_account_first, ai_generated, sender_place,"
+        " sender_country, recipient_place, recipient_country,"
+        " one_outstanding_guard, created_at)"
+        " VALUES (?, ?, 'user', ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, datetime('now'))",
+        (device_id, character_id, encrypt_text(text), status, reply_due_at,
+         1 if is_first else 0, 1 if is_account_first else 0,
+         sender_place, sender_country,
          recipient_place, recipient_country, 1 if guarded else 0),
     )
     return cur.lastrowid
 
 
 def create_user_letter(
-    device_id: str, character_id: str, text: str, reply_due_at: str, is_first: bool,
+    device_id: str, character_id: str, text: str, reply_due_at: str,
+    is_first: bool, status: str = "replied",
 ) -> dict:
     """Direct insert with NO send-rule checks. The API send path
     must use create_user_letter_atomically instead; this remains for
-    internal seeding/tests that construct letter history directly."""
+    internal seeding/tests that construct letter history directly.
+    Seeded history defaults to 'replied' (delivered exchange): an
+    in-transit letter must not enter context/memory, so tests that
+    need one pass status='in_transit' explicitly."""
     with connect() as conn:
+        account_first = conn.execute(
+            "SELECT COUNT(*) FROM letters WHERE device_id = ?"
+            " AND direction = 'user'", (device_id,)).fetchone()[0] == 0
         letter_id = _insert_user_letter_conn(
-            conn, device_id, character_id, text, reply_due_at, is_first)
+            conn, device_id, character_id, text, reply_due_at, is_first,
+            status=status, is_account_first=account_first)
     return get_letter(device_id, letter_id)
 
 
@@ -4173,8 +4302,13 @@ def create_user_letter_atomically(
     concurrent requests all pass the checks and all insert.
 
     `reply_due_at_first` / `reply_due_at_repeat` are precomputed by
-    the caller (plan/crisis dependent); the one matching the
-    in-transaction is_first is stored. Returns (letter, is_first).
+    the caller (plan/crisis dependent). The fast first-reply due
+    time applies ONLY to the account's first-ever user letter (any
+    recipient): a first letter to a new pen pal after switching
+    uses the repeat cadence (free +3 days / member+premium +1 day),
+    so switching cannot reset the fast reply. The stored is_first
+    flag still means first letter to THIS character. Returns
+    (letter, is_first_to_character).
     Raises LetterSendRejected (unanswered_letter / daily_send_limit
     / active_character_limit / relationship_expired)."""
     def _send(conn) -> tuple[int, bool]:
@@ -4208,11 +4342,17 @@ def create_user_letter_atomically(
             "SELECT COUNT(*) FROM letters WHERE device_id = ?"
             " AND character_id = ? AND direction = 'user'",
             (device_id, character_id)).fetchone()[0] == 0
+        is_account_first = conn.execute(
+            "SELECT COUNT(*) FROM letters WHERE device_id = ?"
+            " AND direction = 'user'",
+            (device_id,)).fetchone()[0] == 0
         try:
             letter_id = _insert_user_letter_conn(
                 conn, device_id, character_id, text,
-                reply_due_at_first if is_first else reply_due_at_repeat,
-                is_first, guarded=True)
+                reply_due_at_first if is_account_first
+                else reply_due_at_repeat,
+                is_first, guarded=True,
+                is_account_first=is_account_first)
         except sqlite3.IntegrityError as e:
             # The one-in-transit partial unique index fired despite
             # the checks above (a writer outside this transaction's
@@ -4259,13 +4399,84 @@ def _catalog_for(conn, character_id: str) -> list[dict]:
     return enclosed_photo_catalog({"id": character_id, "candid_photos": candid})
 
 
+# --- enclosed-photo timing: judged, never counted down ---
+# A photo travels when the relationship and the letter make it feel
+# natural — intimacy (stage/depth) plus content cues in the user's
+# letter (personal sharing, asking about the pen pal's life/looks,
+# warmth). Reply number only sets a minimum acquaintance and a
+# generous backstop so a photo is never withheld forever; it is
+# never announced to the user and there is no fixed letter count.
+_PHOTO_EARLIEST_REPLY = (2, 4, 7)
+_PHOTO_BACKSTOP_REPLY = (6, 12, 18)
+_PHOTO_INTIMACY_THRESHOLD = (3, 6, 9)
+_PHOTO_CUES = (
+    "照片", "相片", "样子", "长什么样", "见面", "想你", "想念",
+    "家人", "妈妈", "爸爸", "孩子", "工作", "难过", "开心", "秘密",
+    "第一次", "告诉你", "心里话", "朋友", "生活", "日常",
+    "photo", "picture", "look like", "meet", "miss you", "family",
+    "mother", "father", "work", "sad", "happy", "secret", "friend",
+    "my life", "everyday",
+)
+_STAGE_INTIMACY = {"初识": 0, "熟悉": 1, "默契": 2, "知己": 3}
+
+
+def _photo_moment(conn, device_id: str, character_id: str,
+                  layer_index: int, reply_number: int,
+                  user_letter_text: str | None) -> bool:
+    """Should the next unsent photo travel with this reply?"""
+    earliest = (_PHOTO_EARLIEST_REPLY[layer_index]
+                if layer_index < len(_PHOTO_EARLIEST_REPLY)
+                else _PHOTO_EARLIEST_REPLY[-1] + 4 * (layer_index - 2))
+    if reply_number < earliest:
+        return False
+    backstop = (_PHOTO_BACKSTOP_REPLY[layer_index]
+                if layer_index < len(_PHOTO_BACKSTOP_REPLY)
+                else _PHOTO_BACKSTOP_REPLY[-1] + 6 * (layer_index - 2))
+    if reply_number >= backstop:
+        return True
+    # Never two photos in quick succession: at least two replies
+    # between enclosures, however warm the letters get.
+    last = conn.execute(
+        "SELECT MAX(id) AS mid FROM letters WHERE device_id = ?"
+        " AND character_id = ? AND direction = 'ai'"
+        " AND enclosed_photo IS NOT NULL",
+        (device_id, character_id),
+    ).fetchone()
+    if last and last["mid"]:
+        since = conn.execute(
+            "SELECT COUNT(*) FROM letters WHERE device_id = ?"
+            " AND character_id = ? AND direction = 'ai' AND id > ?",
+            (device_id, character_id, last["mid"]),
+        ).fetchone()[0]
+        if since < 2:
+            return False
+    row = conn.execute(
+        "SELECT relationship_stage, relationship_depth FROM persona"
+        " WHERE device_id = ? AND character_id = ?",
+        (device_id, character_id),
+    ).fetchone()
+    stage = row["relationship_stage"] if row else "初识"
+    depth = int(row["relationship_depth"] or 0) if row else 0
+    text = (user_letter_text or "").lower()
+    cues = min(3, sum(1 for cue in _PHOTO_CUES if cue in text))
+    # A long, personal letter is itself a closeness signal.
+    if len(text) >= 600:
+        cues += 1
+    intimacy = (depth * 2 + _STAGE_INTIMACY.get(stage, 0)
+                + cues + reply_number // 3)
+    threshold = (_PHOTO_INTIMACY_THRESHOLD[layer_index]
+                 if layer_index < len(_PHOTO_INTIMACY_THRESHOLD)
+                 else _PHOTO_INTIMACY_THRESHOLD[-1]
+                 + 3 * (layer_index - 2))
+    return intimacy >= threshold
+
+
 def _pick_enclosed_photo(conn, device_id: str, character_id: str,
-                         reply_number: int) -> dict | None:
-    """The next photo due to travel with reply #reply_number: the
-    earliest catalog layer whose threshold is reached and which was
-    never sent to this user (enclosed_photos is the no-repeat record).
-    One photo per reply; a user who predates P2 catches up one layer
-    per subsequent reply instead of receiving three at once."""
+                         reply_number: int,
+                         user_letter_text: str | None = None) -> dict | None:
+    """The next photo to travel with this reply, if the moment is
+    right (see _photo_moment): earliest unsent catalog layer, one
+    photo per reply, enclosed_photos is the no-repeat record."""
     sent = {
         r["photo_id"] for r in conn.execute(
             "SELECT photo_id FROM enclosed_photos"
@@ -4273,17 +4484,21 @@ def _pick_enclosed_photo(conn, device_id: str, character_id: str,
             (device_id, character_id),
         ).fetchall()
     }
-    for entry in _catalog_for(conn, character_id):
-        if entry["required_replies"] <= reply_number \
-                and entry["photo_id"] not in sent:
+    for index, entry in enumerate(_catalog_for(conn, character_id)):
+        if entry["photo_id"] in sent:
+            continue
+        if _photo_moment(conn, device_id, character_id, index,
+                         reply_number, user_letter_text):
             return {**entry, "reply_number": reply_number}
+        return None
     return None
 
-
 def _insert_reply_letter(conn, device_id: str, character_id: str, text: str,
-                         enclose_photo: bool = True) -> int:
+                         enclose_photo: bool = True,
+                         user_letter_text: str | None = None) -> int:
     """Insert an AI reply inside the caller's transaction, enclosing
-    the due photo layer (2nd/5th/9th reply) and recording it in
+    a photo when intimacy/content make the moment right (never at a
+    fixed reply count) and recording it in
     enclosed_photos in the SAME transaction — a rollback can never
     leave a photo marked sent without its letter, or vice versa.
     Crisis template replies pass enclose_photo=False: no photo
@@ -4293,8 +4508,9 @@ def _insert_reply_letter(conn, device_id: str, character_id: str, text: str,
         " AND character_id = ? AND direction = 'ai'",
         (device_id, character_id),
     ).fetchone()[0] + 1
-    enclosed = (_pick_enclosed_photo(conn, device_id, character_id, reply_number)
-                if enclose_photo else None)
+    enclosed = (_pick_enclosed_photo(
+        conn, device_id, character_id, reply_number,
+        user_letter_text=user_letter_text) if enclose_photo else None)
     sender_place, sender_country = _character_place(conn, character_id)
     recipient_place, recipient_country = _user_place(conn, device_id)
     cur = conn.execute(
@@ -4360,8 +4576,114 @@ def claim_and_create_reply(
         reply_id = _insert_reply_letter(
             conn, device_id, character_id, text,
             enclose_photo=violation_type is None,
+            user_letter_text=(letter or {}).get("text"),
         )
+        if violation_type is None:
+            # Outbox: persona advancement for this completed
+            # exchange, committed atomically with the reply.
+            # Crisis replies never advance relationship state.
+            conn.execute(
+                "INSERT OR IGNORE INTO interaction_events"
+                " (letter_id, device_id, character_id, arrival_at,"
+                "  status, created_at)"
+                " VALUES (?, ?, ?, ?, 'pending', ?)",
+                (letter_id, device_id, character_id,
+                 (letter or {}).get("created_at"), _now_iso()))
     return get_letter(device_id, reply_id)
+
+
+def list_pending_interaction_events(limit: int = 50) -> list[dict]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM interaction_events WHERE status = 'pending'"
+            " ORDER BY letter_id LIMIT ?", (limit,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def apply_interaction_event(letter_id: int, compute) -> bool:
+    """Advance persona for one outbox event exactly once.
+
+    BEGIN IMMEDIATE serialises processors: the winner reads the
+    persona inside the write transaction, ``compute(persona,
+    event)`` returns the persona field updates, and the persona
+    UPDATE + event completion commit together. A crash rolls
+    both back (event stays pending, retried later); a concurrent
+    or repeat processor sees status='done' and returns False
+    without touching the persona. ``compute`` must not write via
+    other connections (read-only lookups are fine under WAL).
+    """
+    conn = connect()
+    conn.isolation_level = None
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            event = conn.execute(
+                "SELECT * FROM interaction_events WHERE letter_id = ?",
+                (letter_id,)).fetchone()
+            if event is None or event["status"] != "pending":
+                conn.execute("ROLLBACK")
+                return False
+            device_id, character_id = event["device_id"], event["character_id"]
+            _ensure_persona_conn(conn, device_id, character_id)
+            row = conn.execute(
+                f"SELECT {_PERSONA_COLUMNS} FROM persona"
+                " WHERE device_id = ? AND character_id = ?",
+                (device_id, character_id)).fetchone()
+            persona = _decode_persona(dict(row))
+            updates = dict(compute(persona, dict(event)) or {})
+            allowed = {"relationship_stage", "traits",
+                       "interaction_count", "relationship_depth",
+                       "interaction_familiarity", "cadence_state",
+                       "cadence_gap_days", "last_interaction_at"}
+            sets = {k: v for k, v in updates.items() if k in allowed}
+            if "traits" in sets:
+                traits = {k: v for k, v in (sets["traits"] or {}).items()
+                          if k in DEFAULT_TRAITS}
+                merged = dict(DEFAULT_TRAITS)
+                merged.update(traits)
+                sets["traits"] = json.dumps(
+                    {k: max(0.0, min(1.0, float(v)))
+                     for k, v in merged.items()}, ensure_ascii=False)
+            if "interaction_familiarity" in sets:
+                sets["interaction_familiarity"] = max(
+                    0.0, min(1.0, float(sets["interaction_familiarity"])))
+            if "cadence_state" in sets and sets["cadence_state"] not in (
+                    "active", "quiet", "dormant"):
+                raise ValueError(
+                    f"invalid cadence_state: {sets['cadence_state']!r}")
+            if sets:
+                sets["updated_at"] = _now_iso()
+                conn.execute(
+                    "UPDATE persona SET "
+                    + ", ".join(f"{k} = ?" for k in sets)
+                    + " WHERE device_id = ? AND character_id = ?",
+                    (*sets.values(), device_id, character_id))
+            conn.execute(
+                "UPDATE interaction_events SET status = 'done',"
+                " attempts = attempts + 1, completed_at = ?"
+                " WHERE letter_id = ? AND status = 'pending'",
+                (_now_iso(), letter_id))
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        conn.execute("COMMIT")
+        return True
+    finally:
+        conn.close()
+
+
+def record_interaction_event_failure(letter_id: int) -> bool:
+    """Count one failed processing attempt on a pending outbox
+    event (review P2 observability). Only pending rows count:
+    a done event's attempts already include its successful try,
+    and a deleted event has nothing to age. Returns True when a
+    pending row was bumped."""
+    with connect() as conn:
+        cur = conn.execute(
+            "UPDATE interaction_events SET attempts = attempts + 1"
+            " WHERE letter_id = ? AND status = 'pending'",
+            (letter_id,))
+        return cur.rowcount > 0
 
 
 def sent_photo_ids(device_id: str, character_id: str) -> list[str]:
@@ -4409,60 +4731,141 @@ def sent_photos_by_character(device_id: str) -> dict[str, list[str]]:
     return out
 
 
+LEGACY_PHOTO_GRANDFATHER_MIGRATION = (
+    "migration.legacy_photo_grandfather_v1")
+
+
 def _migrate_enclosed_photos() -> None:
-    """Backfill enclosed photos for correspondence predating P2:
-    the 2nd / 5th / 9th historical reply of each (device, character)
-    gains its layer photo + no-repeat record, so the album and the
-    letter itself agree. Idempotent — a photo already recorded (or a
-    letter already carrying one) is never reassigned. Crisis template
-    replies are skipped as carriers (the layer lands on the next
-    ordinary reply via the normal catch-up), detected by the fixed
-    template's hotline wording after decryption."""
-    with connect() as conn:
-        rows = conn.execute(
-            "SELECT id, device_id, character_id, text, enclosed_photo"
-            " FROM letters WHERE direction = 'ai' ORDER BY device_id,"
-            " character_id, id"
-        ).fetchall()
-        sent = {
-            (r["device_id"], r["character_id"], r["photo_id"])
-            for r in conn.execute(
-                "SELECT device_id, character_id, photo_id FROM enclosed_photos"
+    """ONE-TIME grandfathering of pre-judged-timing photo access.
+
+    Before this change a life photo was visible once the ordinary
+    (non-crisis) reply count reached its legacy threshold
+    (2nd / 5th / 9th, candid 13th+), whether or not it had actually
+    travelled with a letter; visibility is now received-only
+    (enclosed_photos). On the first startup of the new code, every
+    photo a user could already see under the old rule gains its
+    enclosed record — attached to the threshold reply when that
+    letter carries no photo yet, else to the next ordinary reply
+    without one, else recorded without a carrier letter (the album
+    keeps it; no other photo is overwritten). Crisis template
+    replies never count toward the threshold and never carry, the
+    same rule reply_counts_by_character used for the old arm — so
+    a crisis reply sitting on the threshold no longer loses the
+    photo the old count had already opened.
+
+    Guarded by a settings marker written in the SAME transaction:
+    this runs exactly once, over correspondence that predates the
+    judged timing. Re-running it on later startups would backfill
+    fixed-count photos into new correspondence and defeat the
+    judged timing, so after the marker exists it is a no-op.
+    """
+    from . import crisis as _crisis
+
+    conn = connect()
+    conn.isolation_level = None
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            marker = conn.execute(
+                "SELECT value FROM settings WHERE key = ?",
+                (LEGACY_PHOTO_GRANDFATHER_MIGRATION,)).fetchone()
+            if marker is not None and marker["value"] == "1":
+                conn.execute("COMMIT")
+                return
+            rows = conn.execute(
+                "SELECT id, device_id, character_id, text, enclosed_photo"
+                " FROM letters WHERE direction = 'ai' ORDER BY device_id,"
+                " character_id, id"
             ).fetchall()
-        }
-        counters: dict[tuple[str, str], int] = {}
-        catalogs: dict[str, list[dict]] = {}
-        for r in rows:
-            key = (r["device_id"], r["character_id"])
-            counters[key] = counters.get(key, 0) + 1
-            if r["enclosed_photo"]:
-                continue
-            cid = r["character_id"]
-            if cid not in catalogs:
-                catalogs[cid] = _catalog_for(conn, cid)
-            due = next(
-                (e for e in catalogs[cid]
-                 if e["required_replies"] == counters[key]
-                 and (r["device_id"], cid, e["photo_id"]) not in sent),
-                None,
-            )
-            if due is None:
-                continue
-            text = decrypt_or_keep(r["text"] or "")
-            if "不是心理咨询师" in text or "not a therapist" in text:
-                continue  # crisis carrier: catch up on a later reply
-            enclosed = {**due, "reply_number": counters[key]}
+            sent = {
+                (r["device_id"], r["character_id"], r["photo_id"])
+                for r in conn.execute(
+                    "SELECT device_id, character_id, photo_id"
+                    " FROM enclosed_photos"
+                ).fetchall()
+            }
+            # A letter already carrying a photo whose no-repeat
+            # record is missing (legacy partial writes) keeps it:
+            # record it, never reassign.
+            for r in rows:
+                if not r["enclosed_photo"]:
+                    continue
+                try:
+                    carried = json.loads(r["enclosed_photo"])
+                except (TypeError, ValueError):
+                    continue
+                photo_id = (carried.get("photo_id")
+                            if isinstance(carried, dict) else None)
+                key = (r["device_id"], r["character_id"], photo_id)
+                if photo_id and key not in sent:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO enclosed_photos"
+                        " (device_id, character_id, photo_id, letter_id,"
+                        " created_at) VALUES (?, ?, ?, ?, ?)",
+                        (r["device_id"], r["character_id"], photo_id,
+                         r["id"], _now_iso()),
+                    )
+                    sent.add(key)
+            # Ordinary (non-crisis) replies per pair, in order; the
+            # old visibility arm counted exactly these.
+            ordinary: dict[tuple[str, str], list] = {}
+            for r in rows:
+                if _crisis.is_crisis_template(
+                        decrypt_or_keep(r["text"] or "")):
+                    continue
+                ordinary.setdefault(
+                    (r["device_id"], r["character_id"]), []).append(r)
+            catalogs: dict[str, list[dict]] = {}
+            claimed_ids: set[int] = set()
+            for (device_id, cid), replies in ordinary.items():
+                if cid not in catalogs:
+                    catalogs[cid] = _catalog_for(conn, cid)
+                for entry in catalogs[cid]:
+                    required = entry["required_replies"]
+                    if len(replies) < required:
+                        continue
+                    key = (device_id, cid, entry["photo_id"])
+                    if key in sent:
+                        continue
+                    carrier = next(
+                        (r for r in replies[required - 1:]
+                         if not r["enclosed_photo"]
+                         and r["id"] not in claimed_ids), None)
+                    # No free carrier (threshold letter already
+                    # claimed/carrying, rest too): record album
+                    # visibility WITHOUT a carrier letter — never
+                    # stack a second photo onto a claimed letter
+                    # (review P2 fallback branch).
+                    letter_id = (carrier["id"] if carrier is not None
+                                 else None)
+                    if carrier is not None:
+                        enclosed = {**entry, "reply_number": required}
+                        conn.execute(
+                            "UPDATE letters SET enclosed_photo = ?"
+                            " WHERE id = ? AND enclosed_photo IS NULL",
+                            (json.dumps(enclosed, ensure_ascii=False),
+                             carrier["id"]),
+                        )
+                        claimed_ids.add(carrier["id"])
+                    conn.execute(
+                        "INSERT OR IGNORE INTO enclosed_photos"
+                        " (device_id, character_id, photo_id, letter_id,"
+                        " created_at) VALUES (?, ?, ?, ?, ?)",
+                        (device_id, cid, entry["photo_id"], letter_id,
+                         _now_iso()),
+                    )
+                    sent.add(key)
             conn.execute(
-                "UPDATE letters SET enclosed_photo = ? WHERE id = ?",
-                (json.dumps(enclosed, ensure_ascii=False), r["id"]),
+                "INSERT INTO settings (key, value) VALUES (?, '1')"
+                " ON CONFLICT(key) DO UPDATE SET value = '1'",
+                (LEGACY_PHOTO_GRANDFATHER_MIGRATION,),
             )
-            conn.execute(
-                "INSERT OR IGNORE INTO enclosed_photos"
-                " (device_id, character_id, photo_id, letter_id, created_at)"
-                " VALUES (?, ?, ?, ?, ?)",
-                (r["device_id"], cid, due["photo_id"], r["id"], _now_iso()),
-            )
-            sent.add((r["device_id"], cid, due["photo_id"]))
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        conn.execute("COMMIT")
+    finally:
+        conn.close()
 
 
 def get_letter(device_id: str, letter_id: int) -> dict | None:
@@ -6473,6 +6876,12 @@ def _erase_letter_and_reevaluate(letter_id: int) -> dict:
             conn.execute(
                 "UPDATE enclosed_photos SET letter_id = NULL"
                 " WHERE letter_id = ?", (letter_id,))
+            if conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table'"
+                    " AND name='interaction_events'").fetchone():
+                conn.execute(
+                    "DELETE FROM interaction_events WHERE letter_id = ?",
+                    (letter_id,))
             # Composite FK: usage audit rows survive the letter
             # with the pointer NULLed, never block the erasure.
             conn.execute(
@@ -6923,6 +7332,13 @@ def record_consolidation_applied(
         return cur.rowcount > 0
 
 
+def count_account_user_letters(device_id: str) -> int:
+    with connect() as conn:
+        return conn.execute(
+            "SELECT COUNT(*) FROM letters WHERE device_id = ?"
+            " AND direction = 'user'", (device_id,)).fetchone()[0]
+
+
 def events_since(device_id: str, character_id: str, since: str | None) -> dict:
     """Recent letters for consolidation (decrypted in memory only).
     Never returned by any API.
@@ -6938,8 +7354,14 @@ def events_since(device_id: str, character_id: str, since: str | None) -> dict:
     with connect() as conn:
         letters = [
             dict(r) for r in conn.execute(
+                # Delivered exchange only: an in-transit user letter
+                # (reply not yet delivered) never enters memory
+                # distillation.
                 "SELECT id, direction, text, created_at FROM letters"
-                " WHERE device_id = ? AND character_id = ? AND created_at >= ? ORDER BY id",
+                " WHERE device_id = ? AND character_id = ?"
+                " AND created_at >= ?"
+                " AND NOT (direction = 'user' AND status = 'in_transit')"
+                " ORDER BY id",
                 (device_id, character_id, since),
             ).fetchall()
         ]

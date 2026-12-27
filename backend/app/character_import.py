@@ -4,9 +4,9 @@ Zip format (one pen pal per zip; a single wrapping folder is OK):
 
     profile.json   required, UTF-8 JSON object, fields below
     avatar.jpg     required, JPEG
-    life1.jpg      optional, JPEG (enclosed with reply #2)
-    life2.jpg      optional, JPEG (enclosed with reply #5)
-    work.jpg       optional, JPEG (stored as life3.jpg, reply #9)
+    life1.jpg      optional, JPEG (enclosed when the moment is right)
+    life2.jpg      optional, JPEG (enclosed when the moment is right)
+    work.jpg       optional, JPEG (stored as life3.jpg, enclosed when the moment is right)
 
 profile.json fields: id (e.g. US07), name, gender, occupation,
 personality, writing_style, boundaries, life_history (required);
@@ -46,9 +46,9 @@ FORMAT_SPEC = {
     "files": {
         "profile.json": "required, UTF-8 JSON object",
         "avatar.jpg": "required JPEG",
-        "life1.jpg": "optional JPEG, enclosed with reply #2",
-        "life2.jpg": "optional JPEG, enclosed with reply #5",
-        "work.jpg": "optional JPEG, stored as life3.jpg, reply #9",
+        "life1.jpg": "optional JPEG, enclosed when the moment is right",
+        "life2.jpg": "optional JPEG, enclosed when the moment is right",
+        "work.jpg": "optional JPEG, stored as life3.jpg, enclosed when the moment is right",
     },
     "required_fields": list(REQUIRED_FIELDS),
     "optional_fields": [

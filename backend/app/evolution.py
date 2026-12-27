@@ -28,7 +28,10 @@ No open-source memory project, no embeddings, no vector DB: plain
 SQLite + rule-based decay + at most one LLM call per pair per day.
 """
 import hashlib
+import logging
 from datetime import date, datetime, timedelta, timezone
+
+logger = logging.getLogger(__name__)
 
 from . import consolidation_schema, crisis, database, eligibility
 from . import usage_ledger
@@ -274,7 +277,8 @@ def depth_score(device_id: str, character_id: str) -> int:
     (they must not drive relationship upgrades either)."""
     letters = eligibility.filter_eligible_letters(
         [lt for lt in database.list_thread(device_id, character_id)
-         if lt["direction"] == "user"])
+         if lt["direction"] == "user"
+         and lt.get("status") != "in_transit"])
     if not letters:
         return 0
     score = 0
@@ -389,11 +393,33 @@ def decayed_familiarity(familiarity: float, gap_days: int | None,
     return round(value, 4)
 
 
+def preview_cadence(device_id: str, character_id: str,
+                    now: datetime | None = None) -> dict:
+    """Cadence state/gap for a letter arriving now, WITHOUT
+    advancing persona. The snapshot is stored on the letter at send
+    time; the persona itself advances only when the reply commits,
+    so an in-transit letter never influences its own reply."""
+    persona = database.get_persona(device_id, character_id)
+    now = now or datetime.now(timezone.utc)
+    last_day = _parse_day(persona.get("last_interaction_at"))
+    gap_days = (now.date() - last_day).days if last_day else None
+    if gap_days is not None and gap_days < 0:
+        gap_days = 0
+    return {
+        "cadence_state": cadence_state_for_gap(
+            gap_days, persona.get("cadence_state") or "active"),
+        "cadence_gap_days": gap_days,
+    }
+
+
 def record_interaction(
     device_id: str, character_id: str, event: str | None = None,
     now: datetime | None = None,
 ) -> dict:
-    """Count one user letter (interaction_count = user letters sent),
+    """Count one completed exchange (interaction_count = user
+    letters whose reply has committed; called from replies.py,
+    never at send time, so in-transit letters do not advance
+    stage/familiarity/traits before their reply is generated),
     advance the relationship stage, nudge traits.
 
     Batch 5 (定稿 §6/§7): the stage and relationship_depth are
@@ -404,6 +430,20 @@ def record_interaction(
     interaction_familiarity toward its stage floor; each new
     letter recovers familiarity a step toward the stage ceiling."""
     persona = database.get_persona(device_id, character_id)
+    return database.update_persona(
+        device_id, character_id,
+        _interaction_updates(persona, device_id, character_id,
+                             event=event, now=now))
+
+
+def _interaction_updates(persona: dict, device_id: str,
+                         character_id: str,
+                         event: str | None = None,
+                         now: datetime | None = None) -> dict:
+    """Persona field updates for one completed exchange, computed
+    from a persona snapshot. Pure apart from read-only depth_score,
+    so the outbox processor can run it inside the write transaction
+    that also marks the event done."""
     count = persona["interaction_count"] + 1
     traits = dict(persona["traits"])
     if event in _TRAIT_NUDGES:
@@ -429,10 +469,7 @@ def record_interaction(
         FAMILIARITY_CEILING.get(stage, 0.4),
         max(FAMILIARITY_FLOOR.get(stage, 0.2),
             familiarity + FAMILIARITY_RECOVERY_PER_LETTER)), 4)
-    return database.update_persona(
-        device_id,
-        character_id,
-        {
+    return {
             "interaction_count": count,
             "relationship_stage": stage,
             "relationship_depth": depth,
@@ -442,8 +479,7 @@ def record_interaction(
             "cadence_gap_days": gap_days,
             "last_interaction_at": now.isoformat(),
             "traits": traits,
-        },
-    )
+        }
 
 
 def register_recall(device_id: str, character_id: str, memory_ids: list[int],
@@ -2067,20 +2103,83 @@ def run_consolidation(device_id: str, character_id: str,
         return {"status": "error"}
 
 
+def _event_arrival(event: dict) -> datetime | None:
+    raw = str(event.get("arrival_at") or "")
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def process_interaction_events(limit: int = 50, call_budget=None) -> dict:
+    """Drain the interaction outbox: advance persona exactly once
+    per completed exchange (database.apply_interaction_event is
+    atomic + idempotent by letter_id), then lazy consolidation
+    when due. A failure on one event leaves it pending for the
+    next pass and never blocks the rest. Called right after a
+    reply commits and on every scheduler pass, so a crash between
+    reply commit and advancement self-heals on restart."""
+    result = {"processed": 0, "advanced": 0, "failed": 0}
+    for event in database.list_pending_interaction_events(limit=limit):
+        result["processed"] += 1
+        try:
+            applied = database.apply_interaction_event(
+                event["letter_id"],
+                lambda persona, ev: _interaction_updates(
+                    persona, ev["device_id"], ev["character_id"],
+                    event="letter", now=_event_arrival(ev)))
+        except Exception:
+            # Observability (review P2): a poison event must not
+            # fail silently pass after pass. Log identifiers only —
+            # never letter content — and count the failed attempt
+            # on the pending row so operators can see it ageing.
+            logger.exception(
+                "interaction event failed letter_id=%s device_id=%s"
+                " character_id=%s",
+                event["letter_id"], event["device_id"],
+                event["character_id"])
+            try:
+                database.record_interaction_event_failure(
+                    event["letter_id"])
+            except Exception:
+                logger.exception(
+                    "could not record interaction event failure"
+                    " letter_id=%s", event["letter_id"])
+            result["failed"] += 1
+            continue
+        if not applied:
+            continue
+        result["advanced"] += 1
+        try:
+            if consolidation_due(event["device_id"],
+                                 event["character_id"]):
+                run_consolidation(event["device_id"],
+                                  event["character_id"],
+                                  call_budget=call_budget)
+        except Exception:
+            pass
+    return result
+
+
 def after_interaction(
     device_id: str, character_id: str, event: str | None = None,
     used_memory_ids: list[int] | None = None,
-) -> None:
-    """Wire evolution into a user flow: count the letter, strengthen the
-    memories this call used, and run a lazy consolidation when due.
-    Never fails the request. Returns the persona after recording
-    (caller snapshots cadence onto the letter)."""
-    persona = record_interaction(device_id, character_id, event=event)
+    now: datetime | None = None, call_budget=None,
+) -> dict:
+    """Advance evolution for one COMPLETED exchange: count it,
+    strengthen the memories this call used, and run a lazy
+    consolidation when due. Called after the reply commits (never
+    at send time); `now` is the user letter's arrival time so gap /
+    cadence / familiarity keep send-time semantics."""
+    persona = record_interaction(
+        device_id, character_id, event=event, now=now)
     if used_memory_ids:
         register_recall(device_id, character_id, used_memory_ids)
     try:
         if consolidation_due(device_id, character_id):
-            run_consolidation(device_id, character_id)
+            run_consolidation(device_id, character_id,
+                              call_budget=call_budget)
     except Exception:
         pass
     return persona

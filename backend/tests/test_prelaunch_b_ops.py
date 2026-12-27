@@ -129,7 +129,8 @@ def test_process_due_cooldown_default_is_60(monkeypatch):
 
 def _due_letter(device, text="你好，最近有点累，想跟你聊聊。"):
     return database.create_user_letter(
-        device, "US01", text, "2020-01-01T00:00:00+00:00", False)
+        device, "US01", text, "2020-01-01T00:00:00+00:00", False,
+        status="in_transit")
 
 
 def _violation_count(vtype):

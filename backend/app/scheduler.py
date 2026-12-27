@@ -11,9 +11,10 @@ no new dependency):
 - first pass immediately at startup, so a fresh deploy clears the
   backlog of already-due in-transit letters (including ones that have
   been waiting for days);
-- then one pass every PENPAL_REPLY_INTERVAL_SECONDS (default 300,
-  i.e. every 5 minutes — the first-letter reply is due ~1 hour
-  after sending, so an hourly pass could make it up to 2 hours),
+- then one pass every PENPAL_REPLY_INTERVAL_SECONDS (default 60),
+  and wake() can pull a pass forward — the account's first letter
+  is due within ~1 minute, so the send path wakes the scheduler
+  instead of waiting for the next interval,
   sequential passes only — a slow pass is never run
   concurrently with the next one.
 
@@ -43,7 +44,7 @@ from .replies import _idle_generation_budget, process_all_due_replies
 
 logger = logging.getLogger("penpal.scheduler")
 
-DEFAULT_INTERVAL_SECONDS = 300
+DEFAULT_INTERVAL_SECONDS = 60
 # Pending consolidation jobs reprocessed per pass (bounded so a
 # large queue cannot starve reply generation; attempts are capped
 # inside evolution.process_consolidation_pending).
@@ -99,6 +100,14 @@ def run_scheduled_pass(day: str | None = None, process_fn=None) -> dict:
             _usage_ledger.reclaim_expired()
     except Exception:
         logger.exception("usage reservation reclaim failed")
+    # Drain the interaction outbox every pass: persona advancement
+    # for exchanges whose reply committed before a crash/restart.
+    try:
+        result["interaction_events"] = \
+            evolution.process_interaction_events(call_budget=budget)
+    except Exception:
+        logger.exception("interaction outbox drain failed")
+        result["interaction_events"] = {"error": "drain_failed"}
     # Drain the consolidation_pending queue every pass: jobs whose
     # structured output failed validation / publish are retried
     # here instead of waiting for a future letter. A failure in
@@ -172,6 +181,7 @@ class ReplyScheduler:
         self.interval = interval if interval is not None else interval_seconds()
         self.process_fn = process_fn
         self._stop = threading.Event()
+        self._wake = threading.Event()
         self._thread: threading.Thread | None = None
 
     @property
@@ -196,11 +206,23 @@ class ReplyScheduler:
                 run_scheduled_pass(process_fn=self.process_fn)
             except Exception:  # noqa: BLE001 — run_scheduled_pass already logs; never die
                 logger.exception("penpal scheduler pass raised unexpectedly")
-            # Wait the interval, but wake promptly on stop().
-            self._stop.wait(self.interval)
+            # Wait the interval, but wake promptly on stop()/wake().
+            self._wake.wait(self.interval)
+            self._wake.clear()
+
+    def wake(self, delay_seconds: float = 0.0) -> None:
+        """Pull the next pass forward (account-first letter due in
+        ~30s must not wait out the interval)."""
+        if delay_seconds > 0:
+            timer = threading.Timer(delay_seconds, self._wake.set)
+            timer.daemon = True
+            timer.start()
+        else:
+            self._wake.set()
 
     def stop(self, timeout: float = 5.0) -> None:
         self._stop.set()
+        self._wake.set()
         thread, self._thread = self._thread, None
         if thread is not None:
             thread.join(timeout=timeout)
@@ -242,3 +264,12 @@ def scheduler_status() -> dict:
         "last_run_at": last.get("finished_at"),
         "last_run": last or None,
     }
+
+
+def wake_scheduler(delay_seconds: float = 0.0) -> None:
+    """Wake the running scheduler (no-op when not running, e.g.
+    tests / one-shot passes)."""
+    with _scheduler_lock:
+        sched = _scheduler
+    if sched is not None and sched.running:
+        sched.wake(delay_seconds)

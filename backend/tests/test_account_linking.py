@@ -81,6 +81,7 @@ def _seed_legacy_anon(device_id: str) -> dict:
         # semantics), so seed yesterday for an already-due letter.
         device_id, "US01", "你好，我是老版本的匿名笔友。",
         (date.today() - timedelta(days=1)).isoformat(), True,
+        status="in_transit",
     )
     database.award_point(device_id, "write", ref_id=str(letter["id"]))
     database.award_point(device_id, "login")

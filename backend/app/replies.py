@@ -34,6 +34,17 @@ from .semantic_review import ReviewRejected, ReviewUnavailable
 
 logger = logging.getLogger(__name__)
 
+def _letter_arrival(letter: dict) -> datetime | None:
+    """User letter arrival as aware UTC (created_at is sqlite
+    datetime('now') naive UTC, or ISO in seeded rows)."""
+    raw = str(letter.get("created_at") or "")
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
 
 def _crisis_text(char_name: str, language: str | None = None,
                  region: str | None = None) -> str:
@@ -342,10 +353,11 @@ def process_due_replies(device_id: str, day: str | None = None,
                 # request inside generate_reply_text (PR23 P1); this
                 # layer only passes it through and queues the letter
                 # when it runs out mid-generation.
-                text = generate_reply_text(char, letter["text"], context=context,
-                                           language=language,
-                                           boundary_note=boundary_note,
-                                           call_budget=budget)
+                text = generate_reply_text(
+                    char, letter["text"], context=context,
+                    language=language, boundary_note=boundary_note,
+                    call_budget=budget,
+                    urgent=bool(letter.get("is_account_first")))
             except ReviewUnavailable as e:
                 # Fail-closed (定稿 §5.1.4): classifier timeout/failure
                 # pauses sending. The letter stays in_transit and is
@@ -519,16 +531,19 @@ def process_due_replies(device_id: str, day: str | None = None,
                     "letter_id": letter["id"], "status": "already_replied",
                 })
                 continue
-            # Consolidation only — do NOT count the reply as an interaction:
-            # interaction_count counts user letters (it drives the stage
-            # thresholds), so counting replies here would advance stages
-            # twice as fast.
+            # The exchange is complete only now. Persona advancement
+            # was committed as an outbox event in the same
+            # transaction as the reply (claim_and_create_reply);
+            # drain it (plus any crash leftovers) exactly once.
+            # At send time nothing advanced, so the in-transit letter
+            # could not influence its own reply context. A drain
+            # failure leaves the event pending for the scheduler —
+            # never silently lost, never double-counted.
             try:
-                if evolution.consolidation_due(device_id, letter["character_id"]):
-                    evolution.run_consolidation(device_id, letter["character_id"],
-                                            call_budget=budget)
+                evolution.process_interaction_events(call_budget=budget)
             except Exception:
-                pass
+                logger.exception(
+                    "interaction outbox drain failed; scheduler retries")
             result["replied"] += 1
             result["details"].append({"letter_id": letter["id"], "reply_id": reply["id"], "status": "replied"})
     finally:

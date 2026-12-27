@@ -163,7 +163,7 @@
     <string name="me_membership_free">免费版</string>
     <string name="me_plan_member">会员</string>
     <string name="me_plan_premium">高级会员</string>
-    <string name="me_membership_plan">免费 1 位笔友 · 每天 1 封信 · 首封当天回，之后每 3 天回信</string>
+    <string name="me_membership_plan">免费 1 位笔友 · 每天 1 封信 · 账号首封约 1 分钟回，之后每 3 天回信</string>
     <string name="me_points">积分</string>
     <string name="me_points_current">当前积分：%1$d</string>
     <string name="me_points_loading">积分加载中…</string>
@@ -382,8 +382,6 @@
     <string name="character_about">关于 TA</string>
     <string name="character_topics_title">爱聊的话题</string>
     <string name="character_photos_from">TA 寄来的相片</string>
-    <string name="character_photo_back_note">通信几次后，TA 会随信寄来</string>
-    <string name="character_photo_back_work">再熟一些，工作里的样子也会随信寄来</string>
     <string name="character_photo_received_note">随回信寄到</string>
     <string name="character_thread_empty_first">还没有通信过，第一封信由你寄出。</string>
     <string name="me_character_fonts">人物字体</string>
@@ -395,8 +393,6 @@
     <string name="character_unlock_member_hint">会员任选提前开放 · 积分也可逐档开放</string>
     <string name="character_open_now">提前开放通信</string>
     <string name="character_opened">已开放通信，可以写信了</string>
-    <string name="character_photo_back_at">第 %1$d 封回信时，TA 会随信寄来</string>
-    <string name="character_photo_album_empty">还没有收到相片。通信到第 2 封回信时，第一张会随信寄来。</string>
     <string name="letter_photo_enclosed">随信寄来的相片</string>
     <string name="letter_photo_tap_zoom">点按放大</string>
     <string name="letter_photo_close">关闭</string>
@@ -411,4 +407,17 @@
     <string name="err_member_required">提前开放通信需要会员；积分逐档也能开放</string>
     <string name="err_member_choice_quota">本期会员任选开放名额已用完；积分逐档也能开放</string>
     <string name="err_invalid_region">地区格式不对：国家填两位代码，省/州不超过 64 字</string>
+    <string name="mailbox_filter_unsent">未发出的信</string>
+    <string name="mailbox_unsent_empty">没有未发出的信。写了一半的信会留在这里。</string>
+    <string name="mailbox_unsent_to">写给 %1$s · 还没寄出</string>
+    <string name="mailbox_unsent_continue">点开继续写</string>
+    <string name="character_switch">换一位聊友</string>
+    <string name="character_switch_back">切回这位聊友</string>
+    <string name="character_switch_title">切换到 %1$s？</string>
+    <string name="character_switch_body">当前聊友会先暂停，不会结束：往来书信全部保留、随时能切回来，正在路上的信也会收到回信。每天发信上限按账号计算、不分收件人（免费/会员每天 1 封），回信节奏也不变——只有账号的第一封信约 1 分钟回复，此后免费每 3 天、会员每天，换聊友不会重置。</string>
+    <string name="character_switch_confirm">就换到 TA</string>
+    <string name="character_switch_cancel">再想想</string>
+    <string name="character_switch_done">已切换聊友，原来的往来书信都保留着</string>
+    <string name="character_paused_note">已暂停通信 · 往来书信保留，随时可切回</string>
+    <string name="character_active_note">当前聊友</string>
 </resources>

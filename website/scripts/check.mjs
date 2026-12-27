@@ -23,7 +23,7 @@ check("20 AI virtual character card labels", (html.match(/class="ai-label"[^>]*>
 check("no private character fields leaked", !/life_history|personality|boundaries/.test(JSON.stringify(data)));
 
 // Required copy / red lines
-for (const s of ["18+ only", "coming soon", "about an hour", "every three days",
+for (const s of ["18+ only", "coming soon", "in about a minute", "every three days",
   "support@slowfriend.app", 'href="/privacy"', 'href="/delete-account"',
   "1998", "Illustration — not a screenshot", "AI virtual pen pals, clearly labelled"])
   check(`contains: ${s}`, html.includes(s));

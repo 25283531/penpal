@@ -1,6 +1,7 @@
 package com.junze.penpal.ui.letters
 
 import com.junze.penpal.data.api.CharacterDto
+import com.junze.penpal.data.api.CharacterPhotoDto
 import com.junze.penpal.data.api.LetterDto
 import com.junze.penpal.ui.theme.CharacterFontGroup
 import com.junze.penpal.ui.theme.characterFontGroup
@@ -81,19 +82,20 @@ class UiRedesignP1Test {
         assertEquals(listOf(PenPalSection.US), grouped.map { it.first })
     }
 
-    // ---- Photo layers: 2nd / 5th / 9th reply ----
+    // ---- Photo layers: received only, never counted ----
 
     @Test
-    fun photoLayers_unlockAtSecondFifthNinthReply() {
-        assertFalse(photoLayerUnlocked(0, 0, isAiPersona = false))
-        assertFalse(photoLayerUnlocked(1, 0, isAiPersona = false))
-        assertTrue(photoLayerUnlocked(2, 0, isAiPersona = false))
-        assertFalse(photoLayerUnlocked(4, 1, isAiPersona = false))
-        assertTrue(photoLayerUnlocked(5, 1, isAiPersona = false))
-        assertFalse(photoLayerUnlocked(8, 2, isAiPersona = false))
-        assertTrue(photoLayerUnlocked(9, 2, isAiPersona = false))
-        // Ari's abstract images are not life photos: always visible.
-        assertTrue(photoLayerUnlocked(0, 0, isAiPersona = true))
+    fun photoLayers_openOnlyWhenReceived() {
+        val unreceived = CharacterPhotoDto(
+            photoId = "US01:life1", opened = false
+        )
+        // No reply count opens a photo that has not arrived.
+        assertFalse(photoLayerOpened(unreceived, replyCount = 99))
+        val received = CharacterPhotoDto(
+            photoId = "US01:life1", opened = true,
+            photoUrl = "/static/photos/US01/life1.jpg?exp=1&sig=s"
+        )
+        assertTrue(photoLayerOpened(received, replyCount = 0))
     }
 
     @Test

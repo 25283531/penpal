@@ -31,7 +31,8 @@ class UiRedesignP2Test {
                 layer("AI01:life2", "life2", 5, false)
             )
         )
-        assertEquals(2, ari.photoSlots().size)
+        // Nothing received yet: no slots, no placeholders.
+        assertEquals(0, ari.photoSlots().size)
         val human = CharacterDto(
             id = "US01", name = "Maggie",
             photoLayers = listOf(
@@ -40,8 +41,9 @@ class UiRedesignP2Test {
                 layer("US01:life3", "life3", 9, false)
             )
         )
-        assertEquals(3, human.photoSlots().size)
-        assertEquals(listOf(2, 5, 9), human.photoSlots().map { it.requiredReplies })
+        // Only the received layer shows.
+        assertEquals(1, human.photoSlots().size)
+        assertEquals("US01:life1", human.photoSlots()[0].photoId)
     }
 
     @Test
@@ -53,10 +55,10 @@ class UiRedesignP2Test {
         // Backend says opened (enclosed): face-up regardless of count.
         val open = layer("US01:life1", "life1", 2, opened = true)
         assertTrue(photoLayerOpened(open, replyCount = 0, slotIndex = 0, isAiPersona = false))
-        // Old backend (no field): local 2/5/9 judging as fallback.
+        // No backend field / not received: closed at any count —
+        // timing is judged server-side, never counted client-side.
         val legacy = layer("US01:life2", "life2", 5, opened = null)
-        assertFalse(photoLayerOpened(legacy, replyCount = 4, slotIndex = 1, isAiPersona = false))
-        assertTrue(photoLayerOpened(legacy, replyCount = 5, slotIndex = 1, isAiPersona = false))
+        assertFalse(photoLayerOpened(legacy, replyCount = 99, slotIndex = 1, isAiPersona = false))
     }
 
     @Test

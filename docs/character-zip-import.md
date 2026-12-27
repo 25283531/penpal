@@ -10,9 +10,9 @@
 US07.zip
 ├── profile.json   必填，UTF-8 JSON
 ├── avatar.jpg     必填，JPEG 头像（公开）
-├── life1.jpg      可选，第 2 封回信随信寄出
-├── life2.jpg      可选，第 5 封回信随信寄出
-└── work.jpg       可选，工作照，存为 life3.jpg，第 9 封寄出
+├── life1.jpg      可选，时机合适时随回信寄出
+├── life2.jpg      可选，时机合适时随回信寄出
+└── work.jpg       可选，工作照，存为 life3.jpg，时机合适时随回信寄出
 ```
 
 ## profile.json
