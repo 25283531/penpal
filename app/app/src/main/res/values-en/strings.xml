@@ -411,7 +411,7 @@
     <string name="character_switch">Switch pen pal</string>
     <string name="character_switch_back">Switch back to this pen pal</string>
     <string name="character_switch_title">Switch to %1$s?</string>
-    <string name="character_switch_body">Your current pen pal pauses — never ends: every letter is kept, you can switch back anytime, and a letter already on its way still gets its reply. The daily send limit counts per account, whoever you write to (free/member: 1 a day), and the reply rhythm does not change — only your account's first-ever letter replies within a minute; after that, free every 3 days, members daily. Switching resets neither.</string>
+    <string name="character_switch_body">Your current pen pal pauses — never ends: every letter is kept, you can switch back anytime, and a letter already on its way still gets its reply. The daily send limit counts per account, whoever you write to (free/member: 1 a day), and the reply rhythm does not change — only your account\'s first-ever letter replies within a minute; after that, free every 3 days, members daily. Switching resets neither.</string>
     <string name="character_switch_confirm">Switch to them</string>
     <string name="character_switch_cancel">Not yet</string>
     <string name="character_switch_done">Switched — your earlier letters are all kept</string>
