@@ -70,17 +70,20 @@ def _expire(device_id, tier):
     assert billing.current_tier(device_id) == "free"
 
 
-# ---------- enclosed photos: 2nd / 5th / 9th reply ----------
+# ---------- enclosed photos: judged timing, no fixed count ----------
 
 def test_enclosed_photo_layers_and_no_repeat():
     _tok, device_id = _registered("p2-photo@example.com")
     enclosed_at = {}
-    for n in range(1, 13):
+    for n in range(1, 20):
         reply = database.create_reply_letter(
             device_id, "US01", f"第{n}封回信，慢慢读。")
         if reply["enclosed_photo"]:
             enclosed_at[n] = reply["enclosed_photo"]["photo_id"]
-    assert enclosed_at == {2: "US01:life1", 5: "US01:life2", 9: "US01:life3"}
+    # Plain letters, no intimacy signals: photos wait for the
+    # generous backstop — NOT the old fixed 2nd/5th/9th reply.
+    assert enclosed_at == {6: "US01:life1", 12: "US01:life2",
+                           18: "US01:life3"}
     assert database.sent_photo_ids(device_id, "US01") == [
         "US01:life1", "US01:life2", "US01:life3"]
     # Caption / scene / label travel with the photo.
@@ -90,13 +93,13 @@ def test_enclosed_photo_layers_and_no_repeat():
     assert ep["scene"] == "主生活照"
     assert ep["caption"] and ep["caption_en"]
     assert ep["label"] == "AI 生成 · 虚拟人物"
-    assert ep["required_replies"] == 2 and ep["reply_number"] == 2
+    assert ep["reply_number"] == 6
 
 
 def test_ari_abstract_layers_only_two():
     _tok, device_id = _registered("p2-ari@example.com")
     got = []
-    for _ in range(10):
+    for _ in range(13):
         reply = database.create_reply_letter(device_id, "AI01", "一封信。")
         if reply["enclosed_photo"]:
             got.append(reply["enclosed_photo"]["photo_id"])
@@ -109,13 +112,17 @@ def test_crisis_reply_carries_no_photo_then_catches_up():
     # life1 layer must NOT ride the crisis letter.
     database.create_reply_letter(device_id, "UK01", "第一封。")
     user = database.create_user_letter(
-        device_id, "UK01", "我很难受。", "2026-12-21T00:00:00+00:00", False)
+        device_id, "UK01", "我很难受。", "2026-12-21T00:00:00+00:00", False,
+        status="in_transit")
     crisis = database.claim_and_create_reply(
         device_id, user["id"], "UK01",
         "我是 AI 生成的虚拟人物，不是心理咨询师。热线 12356。",
         violation_type="危机转介")
     assert crisis["enclosed_photo"] is None
-    # Next ordinary reply catches the layer up, exactly once.
+    # Next ordinary reply catches the layer up, exactly once, when
+    # intimacy makes the moment right.
+    database.update_persona(device_id, "UK01", {
+        "relationship_stage": "熟悉", "relationship_depth": 2})
     nxt = database.create_reply_letter(device_id, "UK01", "慢慢来。")
     assert nxt["enclosed_photo"]["photo_id"] == "UK01:life1"
     again = database.create_reply_letter(device_id, "UK01", "再一封。")
@@ -137,7 +144,10 @@ def test_letter_api_enclosed_signed_url_and_places():
     assert sent["recipient_country"] == "US"
     assert "哥伦布" in sent["recipient_place"]
     assert sent["enclosed_photo"] is None
-    # Two replies: the second encloses life1 with a signed URL.
+    # Two replies; with intimacy established the second encloses
+    # life1 with a signed URL.
+    database.update_persona(device_id, "US01", {
+        "relationship_stage": "熟悉", "relationship_depth": 2})
     database.create_reply_letter(device_id, "US01", "回信一。")
     database.create_reply_letter(device_id, "US01", "回信二，夹了相片。")
     r = client.get("/api/v1/letters?character_id=US01", headers=_auth(tok))
@@ -164,13 +174,19 @@ def test_character_photo_layers_per_user():
     assert r.json()["reply_count"] == 0
     for _ in range(5):
         database.create_reply_letter(device_id, "US01", "回信。")
+    # Reply count alone opens nothing: no photo was enclosed yet.
     r = client.get("/api/v1/characters/US01", headers=_auth(tok))
     layers = r.json()["photo_layers"]
-    assert [l["opened"] for l in layers] == [True, True, False]
+    assert [l["opened"] for l in layers] == [False, False, False]
+    assert r.json()["reply_count"] == 5
+    # The backstop reply actually encloses life1; only then it opens.
+    database.create_reply_letter(device_id, "US01", "回信。")
+    r = client.get("/api/v1/characters/US01", headers=_auth(tok))
+    layers = r.json()["photo_layers"]
+    assert [l["opened"] for l in layers] == [True, False, False]
     assert layers[0]["photo_url"].startswith("/static/photos/US01/life1.jpg?")
     assert layers[0]["scene"] == "主生活照"
     assert layers[2]["photo_url"] is None and layers[2]["scene"] is None
-    assert r.json()["reply_count"] == 5
     # Another user still sees nothing open.
     tok2, _ = _registered("p2-layers2@example.com")
     r = client.get("/api/v1/characters/US01", headers=_auth(tok2))

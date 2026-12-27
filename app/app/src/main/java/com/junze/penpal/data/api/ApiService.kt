@@ -231,6 +231,13 @@ data class PrivacyDto(
 
 // ---------- Characters (exists in M0) ----------
 
+data class SwitchRelationshipDto(
+    val characterId: String? = null,
+    val status: String? = null,
+    val pausedCharacterIds: List<String>? = null,
+    val note: String? = null
+)
+
 data class CharacterPhotoDto(
     val photoUrl: String? = null,
     val isPlaceholder: Boolean? = null,
@@ -240,13 +247,13 @@ data class CharacterPhotoDto(
     val scene: String? = null,
     /** P2 layer identity: "US01:life1" etc. */
     val photoId: String? = null,
-    /** "life1" (2nd reply) / "life2" (5th) / "life3" work (9th) /
-     * "candidN" future stock. */
+    /** "life1" / "life2" / "life3" work / "candidN" future stock.
+     * Timing is judged by intimacy/content — never a fixed reply
+     * count, and never announced in advance. */
     val layer: String? = null,
     val requiredReplies: Int? = null,
-    /** Per-user visibility from the backend: true once this photo
-     * has travelled with a reply to this user (or is grandfathered
-     * by reply count). Null on an old backend. */
+    /** Per-user visibility: true only once this photo has actually
+     * travelled with a reply to this user. Null on an old backend. */
     val opened: Boolean? = null,
     val caption: String? = null,
     val captionEn: String? = null
@@ -325,6 +332,12 @@ data class CharacterDto(
      * established contact, or an existing unlock. Null on an old
      * backend, where [unlocked] is the gate. */
     val canWrite: Boolean? = null,
+    /** Switching: "active" (holds a slot) / "paused" (switched away,
+     * letters kept, switch back anytime) / "ended" / null. */
+    val relationshipStatus: String? = null,
+    /** Who currently holds the active slot(s). */
+    val activeCharacterIds: List<String>? = null,
+    val maxActiveCharacters: Int? = null,
     /** Archive cards only: true when detail is locked (free/member
      * browsing a past issue). */
     val detailLocked: Boolean? = null
@@ -810,6 +823,14 @@ interface ApiService {
         @Header("Authorization") token: String,
         @Path("character_id") characterId: String
     ): CharacterDto
+
+    /** Switch the active pen pal: the previous one is paused (never
+     * ended), all letters kept. Returns the relationship row. */
+    @POST("relationships/{character_id}/switch")
+    suspend fun switchRelationship(
+        @Header("Authorization") token: String,
+        @Path("character_id") characterId: String
+    ): SwitchRelationshipDto
 
     // ---- Monthly issues ----
 

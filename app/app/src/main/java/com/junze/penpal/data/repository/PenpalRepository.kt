@@ -510,6 +510,15 @@ class PenpalRepository(
             }
         }
 
+    /** Switch active pen pal (previous one pauses, letters kept),
+     * then refresh the cached roster so statuses are current. */
+    suspend fun switchRelationship(characterId: String): Result<*> =
+        withAuth { api, header ->
+            api.switchRelationship(header, characterId).also {
+                runCatching { refreshCharacters() }
+            }
+        }
+
     /** Set the account postmark region (country + province/state). */
     suspend fun updateRegion(
         country: String?, state: String?

@@ -409,9 +409,11 @@ def test_failover_pause_queues_one_letter_continues():
     from app import replies
     device = "w2-replies-dev"
     l1 = database.create_user_letter(
-        device, "US01", "第一封", "2020-01-01T00:00:00+00:00", False)
+        device, "US01", "第一封", "2020-01-01T00:00:00+00:00", False,
+        status="in_transit")
     l2 = database.create_user_letter(
-        device, "US01", "第二封", "2020-01-01T00:00:00+00:00", False)
+        device, "US01", "第二封", "2020-01-01T00:00:00+00:00", False,
+        status="in_transit")
     calls = {"n": 0}
     def fake(*a, **kw):
         calls["n"] += 1

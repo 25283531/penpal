@@ -346,7 +346,10 @@ private fun MainScaffold(app: PenpalApp, onLanguageChange: (String) -> Unit) {
                     onVerifyClick = { navController.navigate(Routes.ACCOUNT) },
                     onRefreshUnread = { unreadViewModel.refresh() },
                     onLoginClick = { navController.navigate(Routes.ACCOUNT) },
-                    onGoPenPals = { goTab(Routes.CHARACTERS) }
+                    onGoPenPals = { goTab(Routes.CHARACTERS) },
+                    onDraftClick = { cid ->
+                        navController.navigate(Routes.writeLetter(cid))
+                    }
                 )
             }
             composable(Routes.CHARACTERS) {

@@ -23,9 +23,13 @@ Opening a pen pal (communication right) is NOT the same as the
 max_active_characters slot limit (how many relationships run at
 once); the API carries both so the subscription page can say so.
 
-Reply schedule (slow letters — a reply is never instant): each
-character's FIRST letter replies about 1 hour after sending;
-afterwards free every 3 days, member/premium daily. The due moment
+Reply schedule (slow letters — a reply is never instant): the
+ACCOUNT's first-ever letter replies within 1 minute;
+every later letter — including a first letter to a different pen
+pal after switching — replies free every 3 days, member/premium
+daily. Switching pen pals therefore cannot reset the fast first
+reply. The daily send cap is likewise per account across all
+recipients (free/member 1/day total, premium 5/day total). The due moment
 is a full UTC timestamp; generation only happens at/after it, so a
 reply cannot become visible early.
 """
@@ -70,13 +74,13 @@ def tier_for(plan: str) -> dict:
     return TIERS.get(plan, TIERS["free"])
 
 
-FIRST_REPLY_DELAY_SECONDS = 3600
+FIRST_REPLY_DELAY_SECONDS = 30
 
 
 def first_reply_delay_seconds() -> int:
     """First-letter delay; env override exists for tests/ops only.
-    Production default is one hour — slow, but a first reply still
-    lands the same day."""
+    Production default is 30 seconds, so the account's first reply
+    lands within about a minute including generation."""
     try:
         return max(0, int(os.environ.get(
             "PENPAL_FIRST_REPLY_DELAY_SECONDS",
@@ -85,21 +89,22 @@ def first_reply_delay_seconds() -> int:
         return FIRST_REPLY_DELAY_SECONDS
 
 
-def reply_due_at(sent: datetime, plan: str, is_first: bool) -> datetime:
-    """When a reply becomes due (aware UTC datetime). First letter
-    to a character: ~1 hour after sending. Afterwards: free +3 days,
-    member/premium +1 day, measured from the send moment."""
+def reply_due_at(sent: datetime, plan: str, is_account_first: bool) -> datetime:
+    """When a reply becomes due (aware UTC datetime). The account's
+    first-ever letter: within ~1 minute. Every later letter
+    (any recipient): free +3 days, member/premium +1 day, measured
+    from the send moment."""
     if sent.tzinfo is None:
         sent = sent.replace(tzinfo=timezone.utc)
-    if is_first:
+    if is_account_first:
         return sent + timedelta(seconds=first_reply_delay_seconds())
     return sent + timedelta(days=tier_for(plan)["reply_interval_days"])
 
 
-def expected_reply_at(sent: datetime, plan: str, is_first: bool) -> datetime:
+def expected_reply_at(sent: datetime, plan: str, is_account_first: bool) -> datetime:
     """Expected reply moment — the same rule as reply_due_at, reused
     here so the API never invents a second schedule."""
-    return reply_due_at(sent, plan, is_first)
+    return reply_due_at(sent, plan, is_account_first)
 
 
 def _parse_dt(value) -> datetime | None:
@@ -142,7 +147,7 @@ def delivery_stage(sent_at, due_at, replied: bool, *, city: str = "",
     - stages advance by elapsed fraction of the sent -> due interval
       (<0.20 posted, <0.40 collected, <0.65 in transit, <0.90 out
       for delivery, then replying), whether the interval is the
-      first letter's ~1 hour or a multi-day cycle. Overdue and
+      first letter's ~1 minute or a multi-day cycle. Overdue and
       still unreplied stays at "replying" — the character is writing.
     `city` is the character's city (for the in-transit line) and `name`
     the character's name (for the replying line).

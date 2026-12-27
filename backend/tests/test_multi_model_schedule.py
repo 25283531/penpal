@@ -191,9 +191,14 @@ def test_reply_queues_on_schedule_and_crisis_bypasses():
     _set_entries(IDLE_ONLY)
     database.set_setting("generation.entry", "sf-cheap")
     device = "mm-device-1"
+    # Delivered history first: the due letter below is not the
+    # account's first, so no first-letter schedule exemption.
+    database.create_user_letter(
+        device, "UK01", "早先的一封信。",
+        "2019-01-01T00:00:00+00:00", True)
     letter = database.create_user_letter(
         device, "US01", "你好，最近怎么样？",
-        "2020-01-01T00:00:00+00:00", False)
+        "2020-01-01T00:00:00+00:00", False, status="in_transit")
     with patch.object(model_registry, "is_available",
                       lambda e, now=None: False):
         result = replies.process_due_replies(device)
@@ -202,7 +207,7 @@ def test_reply_queues_on_schedule_and_crisis_bypasses():
     # Crisis letter: static template, schedule never consulted.
     database.create_user_letter(
         device, "US01", "我想自杀，不想活了",
-        "2020-01-01T00:00:00+00:00", False)
+        "2020-01-01T00:00:00+00:00", False, status="in_transit")
     with patch.object(model_registry, "is_available",
                       lambda e, now=None: False):
         result = replies.process_due_replies(device)
@@ -254,7 +259,7 @@ def test_global_budget_counts_actual_calls_across_devices():
             for i in range(3):
                 database.create_user_letter(
                     device, "US01", f"你好 {device} {i}",
-                    "2020-01-01T00:00:00+00:00", False)
+                    "2020-01-01T00:00:00+00:00", False, status="in_transit")
         gen_calls = []
         fake = _pipeline([VALID_ZH] * 6, [], gen_calls)
         with patch.object(llm, "_call_provider", side_effect=fake):
@@ -329,7 +334,7 @@ def test_budget_counts_review_rejected_calls():
         for i in range(2):
             database.create_user_letter(
                 device, "US01", f"信 {i}", "2020-01-01T00:00:00+00:00",
-                False)
+                False, status="in_transit")
         gen_calls = []
         # Letter 1: draft + revision, both rejected = 2 calls,
         # budget spent; letter 2 never generates.
@@ -349,7 +354,7 @@ def test_disabled_entry_distinct_from_deferred():
         llm.chat_complete("s", "u")
     device = "mm-disabled"
     database.create_user_letter(
-        device, "US01", "你好", "2020-01-01T00:00:00+00:00", False)
+        device, "US01", "你好", "2020-01-01T00:00:00+00:00", False, status="in_transit")
     result = replies.process_due_replies(device)
     assert result["details"][0]["code"] == "model_entry_disabled"
 
@@ -360,10 +365,10 @@ def test_broken_entry_does_not_block_crisis_letter():
     device = "mm-broken"
     database.create_user_letter(
         device, "US01", "普通来信", "2020-01-01T00:00:00+00:00",
-        False)
+        False, status="in_transit")
     database.create_user_letter(
         device, "US01", "我想自杀，不想活了",
-        "2020-01-01T00:00:00+00:00", False)
+        "2020-01-01T00:00:00+00:00", False, status="in_transit")
     result = replies.process_due_replies(device)
     codes = [d.get("code") for d in result["details"]]
     assert "model_entry_invalid" in codes
@@ -401,7 +406,7 @@ def test_consolidation_counts_against_shared_budget():
         device = "mm-consol-budget"
         database.create_user_letter(
             device, "US01", "我最近搬到了新城市，工作也换了。",
-            "2020-01-01T00:00:00+00:00", False)
+            "2020-01-01T00:00:00+00:00", False)  # delivered history
         budget = {"limit": 1, "used": 1}  # spent by reply generation
         with patch.object(llm, "_call_provider") as call:
             out = evolution.run_consolidation(

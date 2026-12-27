@@ -342,10 +342,11 @@ def process_due_replies(device_id: str, day: str | None = None,
                 # request inside generate_reply_text (PR23 P1); this
                 # layer only passes it through and queues the letter
                 # when it runs out mid-generation.
-                text = generate_reply_text(char, letter["text"], context=context,
-                                           language=language,
-                                           boundary_note=boundary_note,
-                                           call_budget=budget)
+                text = generate_reply_text(
+                    char, letter["text"], context=context,
+                    language=language, boundary_note=boundary_note,
+                    call_budget=budget,
+                    urgent=database.count_account_user_letters(device_id) <= 1)
             except ReviewUnavailable as e:
                 # Fail-closed (定稿 §5.1.4): classifier timeout/failure
                 # pauses sending. The letter stays in_transit and is

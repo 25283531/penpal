@@ -3,7 +3,8 @@
 Slow letters with virtual pen pals (知己 confidants, never lovers):
 a user writes a text-only letter (max 2000 chars) to a character;
 the character replies once, on a schedule — first letter same day,
-then free every 3 days / member+premium daily. One outstanding letter
+then free every 3 days / member+premium daily (account-level:
+switching pen pals resets neither). One outstanding letter
 per character (turn-taking); daily send cap per user per day (free/
 member 1, premium 5) — reaching the cap blocks further sends that day
 even to a different character.
@@ -379,10 +380,8 @@ def _photo_open_for(device_id: str, character_id: str,
                   if e["filename"] == filename), None)
     if entry is None:
         return False
-    if entry["photo_id"] in database.sent_photo_ids(device_id, character_id):
-        return True
-    counts = database.reply_counts_by_character(device_id)
-    return counts.get(character_id, 0) >= entry["required_replies"]
+    return entry["photo_id"] in database.sent_photo_ids(
+        device_id, character_id)
 
 
 @app.get("/static/photos/{character_id}/{filename}", include_in_schema=False)
@@ -624,6 +623,12 @@ def _unlock_context(device_id: str) -> dict:
         # Monthly issue: per-character current/grace/archive state
         # from the server clock (unified Asia/Shanghai).
         "issue_status": database.issue_status_by_character(),
+        # Switching: per-character relationship status + who holds
+        # the active slot(s) right now.
+        "relationships": {
+            r["character_id"]: r["status"]
+            for r in database.list_relationships(
+                device_id, include_expired_ended=True)},
     }
 
 
@@ -698,6 +703,11 @@ def _character_unlock_fields(char: dict, ctx: dict) -> dict:
         "is_new_in_issue": bool(issue.get("is_new")),
         "is_resident": bool(issue.get("is_resident")),
         "communicated": communicated,
+        "relationship_status": ctx.get("relationships", {}).get(cid),
+        "active_character_ids": sorted(
+            c for c, st in ctx.get("relationships", {}).items()
+            if st == "active"),
+        "max_active_characters": ctx["tier"]["max_active_characters"],
         "can_write": can_write,
         "can_open_now": member_choice_available,
         "open_paths": {
@@ -776,7 +786,8 @@ def _public_letter(letter: dict, plan: str = "free") -> dict:
 
     Delivery: user letters carry `expected_reply_at` (ISO 8601
     timestamp, from the same reply_due_at rule used at send time —
-    first letter ~1 hour, then free +3 days / member+premium +1 day)
+    account first letter ~1 minute, then free +3 days /
+    member+premium +1 day, each measured from that letter's arrival)
     and
     `delivery_stage` / `delivery_stage_text`, derived from real state
     (sent time, due date, whether a reply was generated, now). AI
@@ -1864,6 +1875,7 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
     # THIS response. The aggregate counter is recorded once, inside
     # deliver_crisis_reply's atomic claim.
     now_utc = datetime.now(timezone.utc)
+    account_first = database.count_account_user_letters(device_id) == 0
     due_first = now_utc if is_crisis else reply_due_at(
         now_utc, device["plan"], True)
     due_repeat = now_utc if is_crisis else reply_due_at(
@@ -1913,6 +1925,14 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
         database.set_letter_cadence_snapshot(
             letter["id"], persona_after.get("cadence_state") or "active",
             persona_after.get("cadence_gap_days"))
+    if account_first and not is_crisis:
+        # First reply is due within ~1 minute: pull the scheduler
+        # pass forward to just after the due moment.
+        from . import scheduler as _scheduler
+        _scheduler.wake_scheduler(
+            delay_seconds=max(
+                0.0, (due_first - datetime.now(timezone.utc))
+                .total_seconds()))
     if is_crisis:
         # Synchronous template reply: the user sees hotlines in the
         # thread immediately, not up to an hour later when the
@@ -2257,6 +2277,37 @@ def reconnect_relationship(character_id: str, device_id: str = Depends(get_curre
             raise ApiError(409, "active_character_limit", str(e)) from e
         raise ApiError(409, "relationship_not_found", str(e)) from e
     return rel
+
+
+@app.post("/api/v1/relationships/{character_id}/switch")
+def switch_relationship(character_id: str,
+                        device_id: str = Depends(get_current_device)):
+    """Switch the active pen pal to this character. The pen pal who
+    gives up the slot is PAUSED, never ended: every letter is kept,
+    the paused thread stays readable, an in-transit letter still
+    receives its reply, and switching back is always allowed.
+    Switching does not reset the daily send cap (per account, all
+    recipients) or the reply cadence (only the account's first-ever
+    letter replies within ~1 minute; later letters to anyone reply free
+    +3 days / member+premium +1 day)."""
+    _require_registered(device_id)
+    char = database.get_character(character_id)
+    if not char or char.get("listing_status") == "draft":
+        raise ApiError(404, "character_not_found", "character not found")
+    _device, tier = _device_plan(device_id)
+    try:
+        result = database.switch_relationship(
+            device_id, character_id, tier["max_active_characters"])
+    except ValueError as e:
+        if "30 days" in str(e):
+            raise ApiError(410, "relationship_expired", str(e)) from e
+        raise ApiError(409, "relationship_not_found", str(e)) from e
+    return {
+        **result["active"],
+        "paused_character_ids": result["paused_character_ids"],
+        "note": "已切换聊友。原来聊友的往来书信全部保留、随时可切回；"
+                "每天发信上限按账号计算（不分收件人），回信节奏不变。",
+    }
 
 
 # ---------- points / unlocks / referrals ----------

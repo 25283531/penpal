@@ -210,6 +210,18 @@ class CharactersViewModel(
         }
     }
 
+    /** Switch active pen pal: previous pauses, letters kept. */
+    fun switchCharacter(characterId: String, onSwitched: () -> Unit = {}) {
+        viewModelScope.launch {
+            repository.switchRelationship(characterId)
+                .onSuccess {
+                    _notice.value = Notice(R.string.character_switch_done)
+                    onSwitched()
+                }
+                .onFailure { _notice.value = it.userNotice() }
+        }
+    }
+
     suspend fun loadCharacter(characterId: String): CharacterDto? {
         refresh()
         return repository.getCharacter(characterId)
@@ -706,26 +718,13 @@ fun resolvePhotoUrl(url: String?): String? {
  * backend without layers falls back to the photos list.
  */
 fun CharacterDto.photoSlots(): List<CharacterPhotoDto> {
-    photoLayers?.takeIf { it.isNotEmpty() }?.let { return it }
-    val all = photos ?: emptyList()
-    // Ari has one abstract avatar slot, not 3 life photos; likewise a
-    // payload with a single photo renders as one image — never pad
-    // with empty carousel slots / indicators.
-    if (isAiPersonaCharacter || all.size == 1) {
-        return all.take(1).ifEmpty {
-            listOf(CharacterPhotoDto(photoUrl = null, isPlaceholder = true, label = null))
-        }
-    }
-    val real = all.take(3)
-    return real + List(3 - real.size) {
-        // Label is null: the UI falls back to stringResource(character_ai_label),
-        // so the placeholder text follows the app language.
-        CharacterPhotoDto(
-            photoUrl = null,
-            isPlaceholder = true,
-            label = null
-        )
-    }
+    // Received photos only: a layer shows once it has actually
+    // travelled with a reply to this user. Unreceived layers are
+    // never placeholdered or counted down — the album simply does
+    // not mention them yet.
+    val layers = photoLayers?.takeIf { it.isNotEmpty() }
+        ?: photos ?: emptyList()
+    return layers.filter { it.opened == true && !it.photoUrl.isNullOrBlank() }
 }
 
 /** Avatar: the real photo when available, else the initial-letter placeholder. */
@@ -976,28 +975,18 @@ fun CharacterCard(
 // ---------- Character detail + thread (P1 §6.2) ----------
 
 /**
- * Photo layers (plan §8.2, P2 backend): avatar public; life1 with
- * the 2nd reply, life2 with the 5th, work photo (life3) with the
- * 9th; Ari's abstract images travel the same way. Visibility is the
- * backend per-user `opened` field — the client no longer judges
- * from the local reply count except as an old-backend fallback.
+ * Photo layers: avatar public; life photos travel with a reply
+ * when intimacy and the letter's content make the moment right —
+ * never at a fixed reply count and never announced in advance.
+ * Visibility is the backend per-user `opened` field (actually
+ * received); the client never judges from reply counts.
  */
-val PHOTO_LAYER_REPLY_THRESHOLDS = listOf(2, 5, 9)
-
-fun photoLayerUnlocked(replyCount: Int, slotIndex: Int, isAiPersona: Boolean): Boolean {
-    if (isAiPersona) return true
-    val threshold = PHOTO_LAYER_REPLY_THRESHOLDS.getOrNull(slotIndex) ?: return false
-    return replyCount >= threshold
-}
-
-/** Backend opened state wins; local reply-count judging is only the
- * fallback for payloads without the field. */
 fun photoLayerOpened(
     photo: CharacterPhotoDto,
-    replyCount: Int,
-    slotIndex: Int,
-    isAiPersona: Boolean
-): Boolean = photo.opened ?: photoLayerUnlocked(replyCount, slotIndex, isAiPersona)
+    replyCount: Int = 0,
+    slotIndex: Int = 0,
+    isAiPersona: Boolean = false
+): Boolean = photo.opened == true
 
 /** Caption in the UI language (backend sends both). */
 fun photoCaption(photo: CharacterPhotoDto): String? {
@@ -1163,6 +1152,7 @@ fun CharacterDetailScreen(
     onRegisterClick: () -> Unit = {}
 ) {
     var character by remember { mutableStateOf<CharacterDto?>(null) }
+    var showSwitchDialog by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val thread by viewModel.thread(characterId).collectAsState(initial = emptyList())
     val notice by viewModel.notice.collectAsState()
@@ -1179,6 +1169,39 @@ fun CharacterDetailScreen(
 
     LaunchedEffect(characterId) {
         character = viewModel.loadCharacter(characterId)
+    }
+
+    if (showSwitchDialog && character != null) {
+        AlertDialog(
+            onDismissRequest = { showSwitchDialog = false },
+            title = {
+                Text(
+                    text = stringResource(
+                        R.string.character_switch_title, character!!.name
+                    )
+                )
+            },
+            text = {
+                Text(text = stringResource(R.string.character_switch_body))
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showSwitchDialog = false
+                    viewModel.switchCharacter(character!!.id) {
+                        scope.launch {
+                            character = viewModel.loadCharacter(character!!.id)
+                        }
+                    }
+                }) {
+                    Text(text = stringResource(R.string.character_switch_confirm))
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { showSwitchDialog = false }) {
+                    Text(text = stringResource(R.string.character_switch_cancel))
+                }
+            }
+        )
     }
 
     val current = character
@@ -1245,11 +1268,57 @@ fun CharacterDetailScreen(
                             }
                         }
                         isRegistered -> {
-                            Button(
-                                onClick = onWriteClick,
-                                modifier = Modifier.fillMaxWidth().height(48.dp)
-                            ) {
-                                Text(text = stringResource(R.string.character_write))
+                            // Switching: slot held by someone else ->
+                            // offer the switch (pause, never end)
+                            // before writing. Slot free or already
+                            // active -> write directly.
+                            val activeIds = current.activeCharacterIds
+                                ?: emptyList()
+                            val slotFull = current.relationshipStatus !=
+                                "active" &&
+                                activeIds.isNotEmpty() &&
+                                activeIds.size >=
+                                (current.maxActiveCharacters ?: 1)
+                            if (current.relationshipStatus == "paused") {
+                                Text(
+                                    text = stringResource(
+                                        R.string.character_paused_note
+                                    ),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme
+                                        .onSurfaceVariant
+                                )
+                            }
+                            if (slotFull) {
+                                Button(
+                                    onClick = { showSwitchDialog = true },
+                                    modifier = Modifier.fillMaxWidth()
+                                        .height(48.dp)
+                                ) {
+                                    Text(
+                                        text = stringResource(
+                                            if (current.relationshipStatus ==
+                                                "paused"
+                                            ) {
+                                                R.string.character_switch_back
+                                            } else {
+                                                R.string.character_switch
+                                            }
+                                        )
+                                    )
+                                }
+                            } else {
+                                Button(
+                                    onClick = onWriteClick,
+                                    modifier = Modifier.fillMaxWidth()
+                                        .height(48.dp)
+                                ) {
+                                    Text(
+                                        text = stringResource(
+                                            R.string.character_write
+                                        )
+                                    )
+                                }
                             }
                         }
                         else -> {
@@ -1394,10 +1463,6 @@ fun CharacterDetailScreen(
                         style = MaterialTheme.typography.titleMedium,
                         letterSpacing = 2.sp
                     )
-                    current.appearance?.takeIf { it.isNotBlank() }?.let {
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(text = it, style = MaterialTheme.typography.bodyLarge)
-                    }
                     current.personality?.takeIf { it.isNotBlank() }?.let {
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(text = it, style = MaterialTheme.typography.bodyLarge)
@@ -1455,117 +1520,40 @@ fun CharacterDetailScreen(
             items(thread, key = { it.id }) { letter ->
                 LetterRow(letter = letter, onClick = { onLetterClick(letter.id) })
             }
-            // ---- Album (P2): photos that arrived enclosed with
-            // replies, gathered face-up; layers not yet sent show
-            // the back of the print with the reply they travel with.
-            // Backend opened state decides — never local guessing. ----
-            item {
-                Column(modifier = Modifier.padding(top = 20.dp)) {
-                    HorizontalDivider(
-                        thickness = 1.6.dp,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = stringResource(R.string.character_photos_from),
-                        style = MaterialTheme.typography.titleMedium,
-                        letterSpacing = 2.sp
-                    )
-                    val anyOpened = current.photoSlots().any { photo ->
-                        photoLayerOpened(
-                            photo, current.replyCount ?: replyCount,
-                            current.photoSlots().indexOf(photo),
-                            current.isAiPersonaCharacter
+            // ---- Album: only photos actually received (enclosed
+            // with a reply). Nothing received yet = no section at
+            // all: no placeholders, no countdown, no preview. ----
+            val receivedPhotos = (
+                enclosedPhotosInThread(thread) +
+                    current.photoSlots()
+                ).distinctBy { it.photoId ?: it.photoUrl }
+            if (receivedPhotos.isNotEmpty()) {
+                item {
+                    Column(modifier = Modifier.padding(top = 20.dp)) {
+                        HorizontalDivider(
+                            thickness = 1.6.dp,
+                            color = MaterialTheme.colorScheme.onSurface
                         )
-                    } || enclosedPhotosInThread(thread).isNotEmpty()
-                    if (!anyOpened) {
-                        Spacer(modifier = Modifier.height(6.dp))
+                        Spacer(modifier = Modifier.height(8.dp))
                         Text(
                             text = stringResource(
-                                R.string.character_photo_album_empty
+                                R.string.character_photos_from
                             ),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            style = MaterialTheme.typography.titleMedium,
+                            letterSpacing = 2.sp
                         )
+                        Spacer(modifier = Modifier.height(10.dp))
                     }
-                    Spacer(modifier = Modifier.height(10.dp))
                 }
-            }
-            items(current.photoSlots().withIndex().toList()) { (index, photo) ->
-                // A photo enclosed in the thread is face-up even if a
-                // stale cached layer still says unopened.
-                val enclosed = enclosedPhotosInThread(thread)
-                    .firstOrNull { it.photoId != null && it.photoId == photo.photoId }
-                val openedLayer = enclosed != null || photoLayerOpened(
-                    photo, current.replyCount ?: replyCount, index,
-                    current.isAiPersonaCharacter
-                )
-                if (openedLayer) {
+                items(receivedPhotos.withIndex().toList()) { (index, photo) ->
                     EnclosedPhotoCard(
                         characterId = current.id,
-                        photo = enclosed ?: photo,
+                        photo = photo,
                         tilt = if (index % 2 == 0) -1f else 1f,
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(bottom = PenpalSpacing.item)
                     )
-                } else {
-                    // Back of the print: aged paper, inner rule, a
-                    // stamp corner and a handwritten note naming the
-                    // reply it will travel with. No mosaic, no lock.
-                    val note = photo.requiredReplies?.let { at ->
-                        stringResource(R.string.character_photo_back_at, at)
-                    } ?: stringResource(
-                        if (index >= 2) {
-                            R.string.character_photo_back_work
-                        } else {
-                            R.string.character_photo_back_note
-                        }
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = PenpalSpacing.item)
-                            .aspectRatio(4f / 3f)
-                            .background(MaterialTheme.colorScheme.surfaceVariant)
-                            .border(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                            .padding(14.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .border(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                        )
-                        Stamp(
-                            characterId = current.id,
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .padding(10.dp),
-                            width = 34.dp,
-                            height = 42.dp
-                        )
-                        Text(
-                            text = note,
-                            style = characterHandStyle(current.id, note, sizeSp = 21),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier
-                                .align(Alignment.Center)
-                                .padding(horizontal = 36.dp)
-                        )
-                        PostmarkLabel(
-                            text = stringResource(
-                                if (current.isAiPersonaCharacter) {
-                                    R.string.character_ai_persona_label
-                                } else {
-                                    R.string.character_ai_label
-                                }
-                            ),
-                            modifier = Modifier
-                                .align(Alignment.BottomStart)
-                                .padding(10.dp)
-                        )
-                    }
                 }
             }
             item { Spacer(modifier = Modifier.height(16.dp)) }

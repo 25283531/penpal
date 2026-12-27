@@ -214,23 +214,30 @@ class CharacterUnlockTest {
     }
 
     @Test
-    fun ari_photoSlots_singleSlotNotPaddedToThree() {
+    fun photoSlots_receivedOnly_noPlaceholders() {
+        // Unreceived layers never render: no placeholder slots, no
+        // countdown — the album section simply does not exist yet.
         val placeholder = CharacterPhotoDto(photoUrl = null, isPlaceholder = true)
         val ari = CharacterDto(
             id = "AI01", name = "Ari", isAiPersona = true,
             photos = listOf(placeholder, placeholder, placeholder)
         )
-        assertEquals(1, ari.photoSlots().size)
-        // No photos at all: still exactly one placeholder slot.
+        assertEquals(0, ari.photoSlots().size)
         val ariNoPhotos = CharacterDto(id = "AI01", name = "Ari", isAiPersona = true)
-        assertEquals(1, ariNoPhotos.photoSlots().size)
-        // A human with a single photo also renders just that one.
-        val humanOne = CharacterDto(
-            id = "US01", name = "US01", photos = listOf(placeholder)
+        assertEquals(0, ariNoPhotos.photoSlots().size)
+        assertEquals(0, character("US01", unlocked = true).photoSlots().size)
+        // A received photo shows.
+        val received = CharacterDto(
+            id = "US01", name = "US01",
+            photoLayers = listOf(
+                CharacterPhotoDto(
+                    photoId = "US01:life1", opened = true,
+                    photoUrl = "/static/photos/US01/life1.jpg?exp=1&sig=s"
+                ),
+                CharacterPhotoDto(photoId = "US01:life2", opened = false)
+            )
         )
-        assertEquals(1, humanOne.photoSlots().size)
-        // Humans otherwise keep the 3 life-photo slots.
-        assertEquals(3, character("US01", unlocked = true).photoSlots().size)
+        assertEquals(1, received.photoSlots().size)
     }
 
     @Test

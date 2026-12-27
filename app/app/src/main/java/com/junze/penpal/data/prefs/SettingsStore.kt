@@ -153,6 +153,24 @@ class SettingsStore(context: Context) {
         }
     }
 
+    /** All unsent drafts of the current account: characterId -> text.
+     * Drives the mailbox "未发出的信" section. Other accounts'
+     * namespaces are never read. */
+    val allDrafts: Flow<Map<String, String>> = store.data.map { prefs ->
+        val prefix = "draft_letter_" + draftNamespace(prefs) + "_"
+        prefs.asMap().entries.mapNotNull { (key, value) ->
+            if (!key.name.startsWith(prefix) || value !is String) {
+                null
+            } else {
+                val text = runCatching {
+                    LetterTextCrypto.decrypt(value)
+                }.getOrNull()
+                if (text.isNullOrBlank()) null
+                else key.name.removePrefix(prefix) to text
+            }
+        }.toMap()
+    }
+
     suspend fun saveDraftLetter(characterId: String, text: String) {
         if (text.isBlank()) {
             clearDraftLetter(characterId)

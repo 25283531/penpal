@@ -274,7 +274,8 @@ def depth_score(device_id: str, character_id: str) -> int:
     (they must not drive relationship upgrades either)."""
     letters = eligibility.filter_eligible_letters(
         [lt for lt in database.list_thread(device_id, character_id)
-         if lt["direction"] == "user"])
+         if lt["direction"] == "user"
+         and lt.get("status") != "in_transit"])
     if not letters:
         return 0
     score = 0

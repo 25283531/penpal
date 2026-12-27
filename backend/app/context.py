@@ -421,7 +421,13 @@ def _build_reply_context_impl(device_id: str, character_id: str,
     # Unified eligibility gate (§1.1): crisis letters, crisis
     # template replies and anything pending/invalidated never enter
     # ordinary context — excerpts, memory scoring query, or summary.
-    eligible_thread = eligibility.filter_eligible_letters(thread_all)
+    # Delivered exchange only: in-transit user letters (reply not
+    # yet delivered) never enter reply context. The letter being
+    # answered arrives separately as query_text at its due moment.
+    eligible_thread = [
+        lt for lt in eligibility.filter_eligible_letters(thread_all)
+        if not (lt["direction"] == "user"
+                and lt.get("status") == "in_transit")]
     if query_text is None:
         user_letters = [lt for lt in eligible_thread
                         if lt["direction"] == "user"]
@@ -617,8 +623,11 @@ def build_reply_context_dict(device_id: str, character_id: str,
     """Structured version of the same context (for tests / debugging).
     Does not register recalls."""
     persona = database.get_persona(device_id, character_id)
-    eligible_thread = eligibility.filter_eligible_letters(
-        database.list_thread(device_id, character_id))
+    eligible_thread = [
+        lt for lt in eligibility.filter_eligible_letters(
+            database.list_thread(device_id, character_id))
+        if not (lt["direction"] == "user"
+                and lt.get("status") == "in_transit")]
     if query_text is None:
         user_letters = [lt for lt in eligible_thread
                         if lt["direction"] == "user"]

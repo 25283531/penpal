@@ -299,7 +299,8 @@ def test_crisis_reply_rolls_back_on_insert_failure_then_retries():
     # Queue a crisis letter without the synchronous send-path reply:
     # insert directly as an old queued letter would exist.
     letter = database.create_user_letter(
-        device_id, "US01", CRISIS_LETTER, date.today().isoformat(), False)
+        device_id, "US01", CRISIS_LETTER, date.today().isoformat(), False,
+        status="in_transit")
     real_encrypt = database.encrypt_text
     calls = {"n": 0}
 
@@ -365,8 +366,13 @@ def test_historical_crisis_memory_and_summary_never_enter_llm():
     ctxd = build_reply_context_dict(device_id, "US01")
     assert "想自杀" not in (ctxd["persona"]["summary"] or "")
     assert all("想自杀" not in m["text"] for m in ctxd["memories"])
-    # Consolidation prompt: seed a normal letter so it runs, capture prompt.
+    # Consolidation prompt: seed a delivered normal letter so it
+    # runs (in-transit letters never enter memory), capture prompt.
     assert _send(tok, SAD_LETTER).status_code == 201
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE letters SET status='replied'"
+            " WHERE device_id=? AND direction='user'", (device_id,))
     captured = {}
 
     def fake_chat(system, user, **kw):

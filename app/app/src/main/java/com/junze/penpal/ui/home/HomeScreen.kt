@@ -1,6 +1,8 @@
 package com.junze.penpal.ui.home
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -76,6 +78,10 @@ class HomeViewModel(
 
     val letters: StateFlow<List<LetterDto>> = repository.letters
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    /** Unsent drafts (characterId -> text) for 未发出的信. */
+    val drafts: StateFlow<Map<String, String>> = settings.allDrafts
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
 
     /** Null = no email account yet; non-null + unverified = show the banner. */
     val accountEmail: StateFlow<String?> = settings.accountEmail
@@ -220,7 +226,7 @@ fun letterReadLine(letter: LetterDto): String {
 }
 
 /** Mailbox filter (P0, user decision #12: in the first version). */
-private enum class MailboxFilter { ALL, RECEIVED, SENT }
+private enum class MailboxFilter { ALL, RECEIVED, SENT, UNSENT }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -230,10 +236,12 @@ fun HomeScreen(
     onVerifyClick: () -> Unit,
     onRefreshUnread: () -> Unit = {},
     onLoginClick: () -> Unit = {},
-    onGoPenPals: () -> Unit = {}
+    onGoPenPals: () -> Unit = {},
+    onDraftClick: (String) -> Unit = {}
 ) {
     val characters by viewModel.characters.collectAsState()
     val letters by viewModel.letters.collectAsState()
+    val drafts by viewModel.drafts.collectAsState()
     val accountEmail by viewModel.accountEmail.collectAsState()
     val emailVerified by viewModel.emailVerified.collectAsState()
     val verifyBannerDismissedFor by viewModel.verifyBannerDismissedFor
@@ -266,11 +274,18 @@ fun HomeScreen(
     // sections: in-transit letters are sent letters.
     val inTransit = letters.filter { isInTransit(it) }
     val rest = letters.filter { !isInTransit(it) }
-    val shownInTransit = if (filter == MailboxFilter.RECEIVED) emptyList() else inTransit
+    val shownInTransit = if (filter == MailboxFilter.RECEIVED ||
+        filter == MailboxFilter.UNSENT
+    ) {
+        emptyList()
+    } else {
+        inTransit
+    }
     val shownRest = when (filter) {
         MailboxFilter.ALL -> rest
         MailboxFilter.RECEIVED -> rest.filter { it.direction == "ai" }
         MailboxFilter.SENT -> rest.filter { it.direction != "ai" }
+        MailboxFilter.UNSENT -> emptyList()
     }
     val todayLine = remember {
         val today = java.time.LocalDate.now(com.junze.penpal.ui.components.SHANGHAI_ZONE)
@@ -319,7 +334,7 @@ fun HomeScreen(
         ) {
             // The epigraph only greets an empty mailbox now; once
             // letters exist it would just be noise on every open.
-            if (letters.isEmpty() && lettersError == null && !isRefreshing) {
+            if (letters.isEmpty() && drafts.isEmpty() && lettersError == null && !isRefreshing) {
                 item {
                     Column {
                         Text(
@@ -376,9 +391,12 @@ fun HomeScreen(
                 }
             }
             // Filter: 全部 / 收到 / 寄出 (first version, decision #12).
-            if (letters.isNotEmpty()) {
+            if (letters.isNotEmpty() || drafts.isNotEmpty()) {
                 item {
                     Row(
+                        modifier = Modifier.horizontalScroll(
+                            rememberScrollState()
+                        ),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -397,6 +415,17 @@ fun HomeScreen(
                             onClick = { filter = MailboxFilter.SENT },
                             label = { Text(text = stringResource(R.string.mailbox_filter_sent)) }
                         )
+                        FilterChip(
+                            selected = filter == MailboxFilter.UNSENT,
+                            onClick = { filter = MailboxFilter.UNSENT },
+                            label = {
+                                Text(
+                                    text = stringResource(
+                                        R.string.mailbox_filter_unsent
+                                    )
+                                )
+                            }
+                        )
                         if (isRefreshing) CircularProgressIndicator()
                     }
                 }
@@ -404,7 +433,7 @@ fun HomeScreen(
             // Empty timeline: error card when the refresh failed (never
             // a silent "信箱还是空的"), blank-envelope empty state only
             // when the refresh succeeded and the mailbox is empty.
-            if (letters.isEmpty() && !isRefreshing) {
+            if (letters.isEmpty() && drafts.isEmpty() && !isRefreshing) {
                 val error = lettersError
                 if (error != null) {
                     item {
@@ -472,7 +501,55 @@ fun HomeScreen(
                     )
                 }
             }
-            if (letters.isNotEmpty() && shownInTransit.isEmpty() && shownRest.isEmpty()) {
+            if (filter == MailboxFilter.UNSENT) {
+                if (drafts.isEmpty()) {
+                    item {
+                        Text(
+                            text = stringResource(R.string.mailbox_unsent_empty),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                items(drafts.entries.toList(), key = { "draft-${it.key}" }) { (cid, text) ->
+                    PaperCard(
+                        containerColor = MaterialTheme.colorScheme.surface
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onDraftClick(cid) }
+                                .padding(PenpalSpacing.card)
+                        ) {
+                            Text(
+                                text = stringResource(
+                                    R.string.mailbox_unsent_to,
+                                    characterById[cid]?.name ?: cid
+                                ),
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = text.take(80),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = stringResource(
+                                    R.string.mailbox_unsent_continue
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
+            }
+            if (letters.isNotEmpty() && filter != MailboxFilter.UNSENT &&
+                shownInTransit.isEmpty() && shownRest.isEmpty()
+            ) {
                 item {
                     Text(
                         text = stringResource(R.string.mailbox_filter_empty),

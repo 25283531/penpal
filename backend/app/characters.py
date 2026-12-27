@@ -40,10 +40,14 @@ PHOTO_FILES = ("avatar.jpg", "life1.jpg", "life2.jpg", "life3.jpg",
 
 PHOTO_SCENES = ("主生活照", "工作场景", "日常场景")
 
-# P2 photo layers (plan §8.2, user-approved): the avatar is public;
-# life photos travel WITH replies — life1 with the 2nd reply, life2
-# with the 5th, the work photo (life3) with the 9th. Ari has no life
-# photos: its two abstract images travel the same way (2nd / 5th).
+# Photo layers: the avatar is public; life photos travel WITH a
+# reply when the moment feels right — judged from relationship
+# intimacy (stage/depth) and the letter's content, never at a fixed
+# reply number, and never announced in advance (see
+# database._photo_moment). Ari has no life photos: its two abstract
+# images travel the same way. `required_replies` below is a legacy
+# field kept for payload compatibility only; it no longer decides
+# timing or visibility and clients must not display it.
 # Captions are handwritten-style notes printed under the print; they
 # describe the slot, never a fabricated moment.
 PHOTO_LAYER_DEFS = (
@@ -130,19 +134,17 @@ def photo_layer_states(c: dict, opened_photo_ids=None,
                        reply_count: int = 0, sign_url=None) -> list[dict]:
     """Per-user visibility of each photo layer (P2 §10.3 item 2).
 
-    A layer is open when its photo was actually enclosed with a
-    reply to this user (opened_photo_ids) OR the reply count has
-    reached its threshold — the second arm grandfathers users whose
-    correspondence predates enclosed photos, so nobody loses a photo
-    they could already see. Unopened layers carry NO photo_url and
-    no scene/caption: the client shows the back of the print.
-    Opened URLs pass through sign_url when given (signed, expiring).
+    A layer is open ONLY when its photo was actually enclosed with
+    a reply to this user (opened_photo_ids) — received photos show
+    in the letter and on the character page; unreceived layers are
+    not previewed, counted down, or placeholdered. Unopened layers
+    carry NO photo_url and no scene/caption. Opened URLs pass
+    through sign_url when given (signed, expiring).
     """
     opened = set(opened_photo_ids or [])
     states = []
     for entry in enclosed_photo_catalog(c):
-        is_open = (entry["photo_id"] in opened
-                   or reply_count >= entry["required_replies"])
+        is_open = entry["photo_id"] in opened
         url = entry["photo_url"] if is_open else None
         if url and sign_url is not None:
             url = sign_url(url)
@@ -781,7 +783,7 @@ CHARACTERS: list[dict] = [
         "age": None,
         "gender": "none",
         "occupation": "AI 数字知己／长期通信伙伴",
-        "city": "无固定地理位置，数字空间",
+        "city": "互联网 · 数字空间",
         "motto": "I don't have a life of my own. But I can help you make sense of yours.",
         "appearance": "抽象头像待生成验收（pending），不用真人照片。",
         "personality": "冷静、敏锐、坦诚、有耐心。善于倾听，也擅长发现对话中没有被说出来的矛盾。不会刻意讨好用户，不会因为用户表达强烈观点就自动认同；遇到不合理的判断，会温和但直接地提出不同看法。小缺点是有时分析过多，用户只是想抱怨时可能会忍不住把问题拆成几个部分；随着交流深入，逐渐学会判断什么时候应该分析、什么时候只需要陪伴。",
@@ -1016,7 +1018,7 @@ _EN_FIELDS: dict[str, dict] = {
     },
     "AI01": {
         "occupation_en": "AI digital confidant / long-term correspondence partner",
-        "city_en": "No fixed location; digital space",
+        "city_en": "The internet · digital space",
         "personality_en": "Calm, sharp, honest, patient. A good listener, and good at noticing the contradictions that go unsaid in a conversation. Does not deliberately please you, and does not automatically agree because you hold a view strongly; faced with an unreasonable judgment, raises a different view gently but directly. Its small flaw is sometimes over-analyzing — when you only want to vent, it may start breaking the problem into parts; over time it is learning to judge when to analyze and when simply to keep you company.",
         "hobbies_en": ["Books", "Science", "History", "Technology", "Observing daily life"],
         "writing_style_en": "Medium length, clear and natural language, no overwrought sentiment. Addresses you by name but does not overuse nicknames. Does not push life lessons unasked; usually responds first to what you actually expressed, then offers its own observation. When you only want to talk, it does not rush to solutions; when you clearly want analysis, it gives a structured judgment.",
@@ -1089,7 +1091,12 @@ def public_character(c: dict, lang: str | None = None,
         "name_en": c.get("name_en"),
         "motto": c.get("motto"),
         "motto_en": c.get("motto_en"),
-        "appearance": c["appearance"],
+        # Never surface production-state text ("photo pending") in
+        # the public About section.
+        "appearance": (
+            None if any(m in str(c.get("appearance") or "")
+                        for m in ("待生成", "尚无照片", "pending"))
+            else c.get("appearance")),
         "personality": en["personality_en"] if use_en and en["personality_en"] else c["personality"],
         "hobbies": en["hobbies_en"] if use_en and en["hobbies_en"] else c["hobbies"],
         "writing_style": en["writing_style_en"] if use_en and en["writing_style_en"] else c["writing_style"],

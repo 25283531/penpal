@@ -409,10 +409,10 @@ def test_failover_integration_queues_one_letter_continues():
     database.set_setting("review.model", "")
     l1 = database.create_user_letter(
         device, "US01", "第一封信，聊聊近况。",
-        "2020-01-01T00:00:00+00:00", False)
+        "2020-01-01T00:00:00+00:00", False, status="in_transit")
     l2 = database.create_user_letter(
         device, "US01", "第二封信，也聊聊。",
-        "2020-01-01T00:00:00+00:00", False)
+        "2020-01-01T00:00:00+00:00", False, status="in_transit")
     _record(l1["id"], 59950, device=device)
     urls = []
 
