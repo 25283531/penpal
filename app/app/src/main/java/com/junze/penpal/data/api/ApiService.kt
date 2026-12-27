@@ -258,7 +258,11 @@ data class OpenPathsDto(
     val pointsRemaining: Int? = null,
     val queuePosition: Int? = null,
     val memberChoice: Boolean? = null,
-    val premiumAllOpen: Boolean? = null
+    val memberChoiceRemaining: Int? = null,
+    val premiumAllOpen: Boolean? = null,
+    /** True when this is a past-issue pen pal redeemable via the
+     * existing points / invite / member-choice / premium paths. */
+    val archiveRedeem: Boolean? = null
 )
 
 data class CharacterDto(
@@ -307,7 +311,62 @@ data class CharacterDto(
     val unlockSource: String? = null,
     /** Member may open this pen pal right now, by choice. */
     val canOpenNow: Boolean? = null,
-    val openPaths: OpenPathsDto? = null
+    val openPaths: OpenPathsDto? = null,
+    /** Monthly issue state: "current" / "grace" (7-day 补寄期) /
+     * "archive" / "unpublished". Null on an old backend. */
+    val issueStatus: String? = null,
+    val issueKey: String? = null,
+    val isNewInIssue: Boolean? = null,
+    /** Ari (AI01) is resident in every issue. */
+    val isResident: Boolean? = null,
+    /** Already written to: the contact is permanent, issue or not. */
+    val communicated: Boolean? = null,
+    /** Server-computed write gate: current/grace listing, an
+     * established contact, or an existing unlock. Null on an old
+     * backend, where [unlocked] is the gate. */
+    val canWrite: Boolean? = null,
+    /** Archive cards only: true when detail is locked (free/member
+     * browsing a past issue). */
+    val detailLocked: Boolean? = null
+)
+
+/** One monthly issue (统一刊物: same roster for everyone). */
+data class IssueDto(
+    val id: Int? = null,
+    val issueKey: String? = null,
+    val title: String? = null,
+    /** "current" / "grace" / "archive" / "future". */
+    val phase: String? = null,
+    val startsAt: String? = null,
+    val endsAt: String? = null,
+    val graceUntil: String? = null,
+    val graceDays: Int? = null,
+    val isInaugural: Boolean? = null,
+    val characterCount: Int? = null,
+    val characterIds: List<String>? = null,
+    val characters: List<CharacterDto>? = null
+)
+
+/** GET /api/v1/issues/current */
+data class CurrentIssueDto(
+    val serverTime: String? = null,
+    val timezone: String? = null,
+    val plan: String? = null,
+    val issue: IssueDto? = null,
+    val characters: List<CharacterDto>? = null,
+    val graceIssue: IssueDto? = null,
+    val graceCharacters: List<CharacterDto>? = null
+)
+
+/** GET /api/v1/issues/archive — free/member get cards
+ * (detailLocked), premium gets full detail. */
+data class ArchiveIssuesDto(
+    val serverTime: String? = null,
+    val timezone: String? = null,
+    val plan: String? = null,
+    /** "cards" / "full". */
+    val access: String? = null,
+    val issues: List<IssueDto>? = null
 )
 
 // ---------- Letters (exists in M0) ----------
@@ -751,6 +810,18 @@ interface ApiService {
         @Header("Authorization") token: String,
         @Path("character_id") characterId: String
     ): CharacterDto
+
+    // ---- Monthly issues ----
+
+    @GET("issues/current")
+    suspend fun getCurrentIssue(
+        @Header("Authorization") token: String
+    ): CurrentIssueDto
+
+    @GET("issues/archive")
+    suspend fun getArchiveIssues(
+        @Header("Authorization") token: String
+    ): ArchiveIssuesDto
 
     // ---- Google Play Billing ----
 

@@ -219,7 +219,7 @@
     <string name="err_character_limit">You\'ve reached your active pen pal limit (%1$d). End a relationship or upgrade your membership first.</string>
     <string name="err_daily_limit">You\'ve used up today\'s letter allowance. Please write again tomorrow.</string>
     <string name="err_too_frequent">Too many requests. Please try again in a little while.</string>
-    <string name="err_character_locked">This pen pal isn\'t unlocked yet. Unlock them first to write.</string>
+    <string name="err_character_locked">This pen pal isn\'t in the current issue. Redeem a past-issue pen pal with points, invitations, member choice or premium.</string>
     <string name="err_letter_empty">Your letter can\'t be empty.</string>
     <string name="err_letter_too_long">Letters can be at most 2,000 characters. Please shorten yours and try again.</string>
     <string name="err_letter_invalid">This letter doesn\'t meet the requirements. Please revise it and try again.</string>
@@ -372,6 +372,10 @@
     <string name="penpals_no">No. %1$s</string>
     <string name="penpals_can_write">Open to letters</string>
     <string name="penpals_not_yet">Not yet open</string>
+    <string name="issue_current">In this issue</string>
+    <string name="issue_grace">Grace period</string>
+    <string name="issue_archive">Past issue</string>
+    <string name="issue_communicated">In correspondence</string>
     <string name="character_about">About them</string>
     <string name="character_topics_title">Loves to talk about</string>
     <string name="character_photos_from">Photos they have sent</string>

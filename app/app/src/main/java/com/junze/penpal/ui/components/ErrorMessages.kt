@@ -160,7 +160,7 @@ private fun keyForCode(code: String): ErrorKey? = when (code) {
     "active_character_limit" -> ErrorKey.CHARACTER_LIMIT
     "daily_send_limit" -> ErrorKey.DAILY_LIMIT
     "rate_limited" -> ErrorKey.TOO_FREQUENT
-    "character_locked" -> ErrorKey.CHARACTER_LOCKED
+    "character_locked", "character_not_in_current_issue" -> ErrorKey.CHARACTER_LOCKED
     "member_required_for_early_open" -> ErrorKey.MEMBER_REQUIRED
     "member_choice_quota_exceeded" -> ErrorKey.MEMBER_CHOICE_QUOTA
     "invalid_region" -> ErrorKey.INVALID_REGION

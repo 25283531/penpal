@@ -365,10 +365,17 @@ fun sortCharactersForDating(characters: List<CharacterDto>): List<CharacterDto> 
         )
     )
 
-/** The write entry is open only for an unlocked character AND a
+/** Server write gate with old-backend fallback: monthly-issue
+ * listing (current/grace), an established contact, or an existing
+ * unlock — the backend computes [CharacterDto.canWrite]; before it
+ * existed, [CharacterDto.unlocked] was the whole gate. */
+val CharacterDto.canWriteNow: Boolean
+    get() = canWrite ?: unlocked
+
+/** The write entry is open only for a writable character AND a
  * registered (email) account — either gate alone keeps it shut. */
 fun canWriteToCharacter(character: CharacterDto, isRegistered: Boolean): Boolean =
-    character.unlocked && isRegistered
+    character.canWriteNow && isRegistered
 
 /** Localised copy for an [UnlockHint] (used on locked cards and on the
  * locked detail page's disabled write entry). */
@@ -493,7 +500,7 @@ fun CharactersScreen(
     // everyone; only the right to write is gated (status stamp on
     // the entry), never the right to know who they are.
     val sorted = sortCharactersForDating(characters)
-    val visible = if (onlyOpen) sorted.filter { it.unlocked } else sorted
+    val visible = if (onlyOpen) sorted.filter { it.canWriteNow } else sorted
     val sections = groupCharactersForNewspaper(visible)
 
     Scaffold { padding ->
@@ -618,7 +625,7 @@ fun CharactersScreen(
                     CharacterCard(
                         character = character,
                         onClick = { onCharacterClick(character.id) },
-                        unlockHint = if (character.unlocked) {
+                        unlockHint = if (character.canWriteNow) {
                             null
                         } else {
                             unlockHintFor(
@@ -803,6 +810,37 @@ fun StampAvatar(character: CharacterDto, size: androidx.compose.ui.unit.Dp) {
  * what is gated is the right to write, not the listing itself
  * (plan §6.1: "暂未通邮", not a paywall).
  */
+/** Issue-aware stamp: 已通信 (permanent contact) outranks 本期刊登 /
+ * 补寄期, which outrank 往期. Falls back to the plain can-write stamp
+ * on an old backend (no issueStatus). */
+@Composable
+fun PenPalStatusStamp(character: CharacterDto, modifier: Modifier = Modifier) {
+    val res = when {
+        character.communicated == true -> R.string.issue_communicated
+        character.issueStatus == "current" -> R.string.issue_current
+        character.issueStatus == "grace" -> R.string.issue_grace
+        character.issueStatus == "archive" && !character.canWriteNow ->
+            R.string.issue_archive
+        character.canWriteNow -> R.string.penpals_can_write
+        else -> R.string.penpals_not_yet
+    }
+    val color = if (character.canWriteNow) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Text(
+        text = stringResource(res),
+        style = MaterialTheme.typography.labelMedium,
+        fontWeight = FontWeight.Bold,
+        color = color,
+        modifier = modifier
+            .rotate(-2f)
+            .border(BorderStroke(1.2.dp, color), RoundedCornerShape(2.dp))
+            .padding(horizontal = 6.dp, vertical = 2.dp)
+    )
+}
+
 @Composable
 fun PenPalStatusStamp(canWrite: Boolean, modifier: Modifier = Modifier) {
     val color = if (canWrite) {
@@ -880,7 +918,7 @@ fun CharacterCard(
                         AiPersonaBadge()
                     }
                     Spacer(modifier = Modifier.weight(1f))
-                    PenPalStatusStamp(canWrite = canWrite)
+                    PenPalStatusStamp(character = character)
                 }
                 Spacer(modifier = Modifier.height(3.dp))
                 Text(
@@ -1171,8 +1209,8 @@ fun CharacterDetailScreen(
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     when {
-                        !current.unlocked -> {
-                            PenPalStatusStamp(canWrite = false)
+                        !current.canWriteNow -> {
+                            PenPalStatusStamp(character = current)
                             Text(
                                 text = unlockHintText(
                                     unlockHintFor(
@@ -1310,8 +1348,8 @@ fun CharacterDetailScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             Spacer(modifier = Modifier.height(6.dp))
-                            PenPalStatusStamp(canWrite = current.unlocked)
-                            if (!current.unlocked) {
+                            PenPalStatusStamp(character = current)
+                            if (!current.canWriteNow) {
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
                                     text = unlockHintText(

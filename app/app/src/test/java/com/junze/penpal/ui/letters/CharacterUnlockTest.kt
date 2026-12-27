@@ -260,4 +260,30 @@ class CharacterUnlockTest {
     fun writeEntry_lockedAndAnonymous_shut() {
         assertFalse(canWriteToCharacter(character("US02", false), isRegistered = false))
     }
+
+    // ---- monthly issue: canWrite (server gate) wins over unlocked ----
+
+    @Test
+    fun writeEntry_currentIssueNotUnlocked_open() {
+        val c = CharacterDto(
+            id = "US02", name = "US02", unlocked = false,
+            issueStatus = "current", canWrite = true)
+        assertTrue(canWriteToCharacter(c, isRegistered = true))
+    }
+
+    @Test
+    fun writeEntry_archiveNotRedeemed_shut() {
+        val c = CharacterDto(
+            id = "US02", name = "US02", unlocked = false,
+            issueStatus = "archive", canWrite = false)
+        assertFalse(canWriteToCharacter(c, isRegistered = true))
+    }
+
+    @Test
+    fun writeEntry_communicatedArchive_open() {
+        val c = CharacterDto(
+            id = "US02", name = "US02", unlocked = false,
+            issueStatus = "archive", communicated = true, canWrite = true)
+        assertTrue(canWriteToCharacter(c, isRegistered = true))
+    }
 }

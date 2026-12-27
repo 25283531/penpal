@@ -52,7 +52,19 @@ def _subscribe(device_id, tier, days=30):
         assert billing.current_tier(device_id) == tier
 
 
+def _archive_all_issues():
+    """Monthly issue: member choice redeems archive pen pals;
+    current/grace listing already grants writing. Move the
+    seeded inaugural issue into the past for choice tests."""
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE issues SET starts_at = '2020-01-01T00:00:00+08:00',"
+            " ends_at = '2020-02-01T00:00:00+08:00',"
+            " grace_until = '2020-02-08T00:00:00+08:00'")
+
+
 def test_member_choice_quota_3_per_30d():
+    _archive_all_issues()
     tok, device_id = _registered("r1-quota@example.com")
     _subscribe(device_id, "member")
     locked = [c for c in client.get(
