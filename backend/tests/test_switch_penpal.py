@@ -1042,3 +1042,210 @@ def test_expedite_only_earliest_in_transit_same_penpal():
                     headers=_auth(tok))
     assert r.status_code == 200, r.text
     assert r.json()["expedite_remaining"] == 0
+
+
+def test_archive_ticket_concurrent_open_same_penpal_spends_once():
+    """ChatGPT P1: two concurrent opens of the same archive pen pal
+    spend ONE ticket total; the loser sees the winner's unlock row
+    inside its transaction and succeeds without spending (even
+    when that was the last ticket)."""
+    import threading
+    _set_issues((-2, _PAST), (0, _CURRENT))
+    tok, device_id = _registered(
+        f"ticket-race-{uuid.uuid4().hex[:8]}@example.com")
+    _subscribe_member(device_id)
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 1
+    barrier = threading.Barrier(2)
+    results, errors = [], []
+
+    def spend():
+        try:
+            barrier.wait(timeout=10)
+            results.append(
+                database.spend_archive_ticket(device_id, "US02"))
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+
+    threads = [threading.Thread(target=spend) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    assert not errors
+    assert sorted(results) == [0, 0]  # both succeed, one spend
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 0
+    assert database.unlock_sources(device_id)["US02"] == "member_ticket"
+    # Already-open rights never spend: default seat, communicated,
+    # points/referral row, current-issue listing.
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE entitlement_state SET archive_tickets = 2"
+            " WHERE device_id = ?", (device_id,))
+    assert database.spend_archive_ticket(device_id, "US01") == 2
+    assert database.spend_archive_ticket(device_id, "US05") == 2
+    database.grant_unlock(device_id, "US03", "points_or_referral")
+    assert database.spend_archive_ticket(device_id, "US03") == 2
+
+
+@pytest.mark.parametrize("old_status", ["expired", "refunded"])
+@pytest.mark.parametrize("path", ["upsert", "update", "cas"])
+def test_period_reset_expired_refunded_within_48h(old_status, path):
+    """ChatGPT P2: expired/refunded rows get no 2-day renewal
+    grace — resubscribing 1 day after expiry/refund starts a new
+    coverage segment on all three write paths (Python upsert, SQL
+    partial update, Apple CAS), so tickets do not bank."""
+    tok, device_id = _registered(
+        f"period48-{old_status}-{path}-{uuid.uuid4().hex[:6]}@example.com")
+    _subscribe_member(device_id)
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 1
+    now = datetime.now(timezone.utc)
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE entitlement_state SET ticket_anchor_at = ?,"
+            " ticket_anchor_last_seen_at = ? WHERE device_id = ?",
+            ((now - timedelta(days=110)).isoformat(),
+             (now - timedelta(days=90)).isoformat(), device_id))
+        conn.execute(
+            "UPDATE subscriptions SET created_at = ?,"
+            " period_started_at = ?, expires_at = ?, status = ?"
+            " WHERE device_id = ?",
+            ((now - timedelta(days=120)).isoformat(),
+             (now - timedelta(days=120)).isoformat(),
+             (now - timedelta(days=1)).isoformat(), old_status,
+             device_id))
+    if path == "upsert":
+        row = database.upsert_subscription(
+            device_id=device_id, platform="google",
+            product_id="penpal_member_monthly", tier="member",
+            purchase_token_hash=hashlib.sha256(
+                f"member-{device_id}".encode()).hexdigest(),
+            original_transaction_id=None, status="active",
+            expires_at=(now + timedelta(days=30)).isoformat(),
+            auto_renew=True)
+    elif path == "update":
+        sub = database.list_subscriptions(device_id)[0]
+        row = database.update_subscription(
+            sub["id"], status="active",
+            expires_at=(now + timedelta(days=30)).isoformat(),
+            auto_renew=True)
+    else:
+        sub = database.list_subscriptions(device_id)[0]
+        row = database.update_subscription_if_newer_notification(
+            sub["id"], 4000, status="active",
+            expires_at=(now + timedelta(days=30)).isoformat(),
+            auto_renew=True, last_notification_uuid="period48-1",
+            last_notification_signed_date=4000)
+    assert row is not None
+    period = datetime.fromisoformat(row["period_started_at"])
+    assert period > now - timedelta(days=1), (old_status, path, row)
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 1
+
+
+def test_expedite_historical_crisis_letter_no_quota_burn():
+    """ChatGPT P2: a legacy in-transit crisis letter (no verdict,
+    future due) must not burn expedite quota — the entry
+    adjudicates fail-closed, pulls it due-now for the template
+    path, and refuses. A proven-harmless ambiguous letter (stored
+    verdict) expedites normally."""
+    tok, device_id = _registered(
+        f"exp-crisis-{uuid.uuid4().hex[:8]}@example.com")
+    _subscribe_member(device_id)
+    future = (datetime.now(timezone.utc)
+              + timedelta(days=2)).isoformat()
+    crisis_letter = database.create_user_letter(
+        device_id, "US01", "我不想活了，真的撑不下去了。",
+        future, False, status="in_transit")
+    r = client.post(
+        f"/api/v1/letters/{crisis_letter['id']}/expedite",
+        headers=_auth(tok))
+    assert r.status_code == 409, r.text
+    assert r.json()["code"] == "crisis_letter_not_expeditable"
+    status = client.get("/api/v1/membership/status",
+                        headers=_auth(tok)).json()
+    assert status["expedite_remaining"] == 1  # no quota burned
+    after = database.get_letter(device_id, crisis_letter["id"])
+    assert after["expedited_at"] is None
+    assert datetime.fromisoformat(
+        after["reply_due_at"]) <= datetime.now(timezone.utc)
+    # Direct database call is fail-closed too (ambiguous, no verdict).
+    amb = database.create_user_letter(
+        device_id, "UK01", "新闻里说有人自杀，我很担心他。",
+        future, False, status="in_transit")
+    with pytest.raises(database.ExpediteRejected) as exc:
+        database.expedite_letter(device_id, amb["id"], "member")
+    assert exc.value.code == "crisis_letter_not_expeditable"
+    # Stored harmless verdict: expedites and consumes the quota.
+    with database.connect() as conn:
+        conn.execute(
+            "INSERT INTO crisis_intent_verdicts (letter_id, verdict,"
+            " created_at) VALUES (?, 'harmless', ?)",
+            (amb["id"], database._now_iso()))
+    out = database.expedite_letter(device_id, amb["id"], "member")
+    assert out["expedite_remaining"] == 0
+
+
+def test_processing_lease_prevents_duplicate_generation(monkeypatch):
+    """ChatGPT P2: scheduler + manual process-due racing one due
+    letter generate ONCE — the lease loser queues with
+    processing_lease_held; after the winner finishes the lease is
+    released and an expired lease is reclaimable (crash recovery)."""
+    import threading
+    from app import replies
+    tok, device_id = _registered(
+        f"lease-{uuid.uuid4().hex[:8]}@example.com")
+    r1 = _send(tok, "US01")
+    assert r1.status_code == 201, r1.text
+    letter_id = r1.json()["id"]
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def blocking_generate(char, text, **kwargs):
+        calls.append(1)
+        started.set()
+        assert release.wait(timeout=30)
+        return "收到你的信，很高兴读到。慢慢来，我们一封一封写。"
+
+    monkeypatch.setattr(
+        replies, "generate_reply_text", blocking_generate)
+    outcome = {}
+    winner = threading.Thread(target=lambda: outcome.setdefault(
+        "out", replies.process_due_replies(
+            device_id, day="2999-01-01T00:00:00+00:00")))
+    winner.start()
+    assert started.wait(timeout=30)
+    loser = replies.process_due_replies(
+        device_id, day="2999-01-01T00:00:00+00:00")
+    assert loser["replied"] == 0
+    assert loser["details"][0]["code"] == "processing_lease_held"
+    release.set()
+    winner.join(timeout=30)
+    assert outcome["out"]["replied"] == 1, outcome
+    assert len(calls) == 1  # generated exactly once
+    # Lease released / cleared on reply: nothing held afterwards.
+    with database.connect() as conn:
+        row = conn.execute(
+            "SELECT processing_lease_token FROM letters WHERE id = ?",
+            (letter_id,)).fetchone()
+    assert row["processing_lease_token"] is None
+    # Expired lease (crashed holder) is reclaimable.
+    r2 = database.create_user_letter(
+        device_id, "UK01", "第二封信，慢慢读。",
+        "2026-12-27T00:00:00+00:00", False, status="in_transit")
+    token = database.claim_letter_processing(device_id, r2["id"])
+    assert token
+    assert database.claim_letter_processing(device_id, r2["id"]) is None
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE letters SET processing_lease_until = ? WHERE id = ?",
+            ((datetime.now(timezone.utc)
+              - timedelta(minutes=1)).isoformat(), r2["id"]))
+    token2 = database.claim_letter_processing(device_id, r2["id"])
+    assert token2 and token2 != token
+    database.release_letter_processing(r2["id"], token)  # stale: no-op
+    assert database.claim_letter_processing(device_id, r2["id"]) is None
+    database.release_letter_processing(r2["id"], token2)

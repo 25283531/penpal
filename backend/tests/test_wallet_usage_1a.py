@@ -587,6 +587,9 @@ def test_replies_exception_restores_outer_attribution():
     letter = {"id": 1, "character_id": "US01"}
     with patch.object(replies.database, "due_user_letters",
                       return_value=[letter]), \
+            patch.object(replies.database, "claim_letter_processing",
+                         return_value="lease-token"), \
+            patch.object(replies.database, "release_letter_processing"), \
             patch.object(replies.database, "character_for_llm",
                          side_effect=RuntimeError("boom")):
         with pytest.raises(RuntimeError):

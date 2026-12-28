@@ -2098,6 +2098,24 @@ def expedite_letter(letter_id: int,
     already-expedited letters are refused without consuming."""
     _require_registered(device_id)
     _device, _tier = _device_plan(device_id)
+    # Historical in-transit letters may have no crisis verdict and
+    # a future due time (predate the due=now crisis path).
+    # Adjudicate fail-closed BEFORE quota is touched: assess_letter
+    # persists the verdict, so database.expedite_letter's in-txn
+    # keyword guard passes only a proven-harmless letter. A crisis
+    # letter is pulled due-now for the template path and refused
+    # without consuming quota.
+    _letter = database.get_letter(device_id, letter_id)
+    if (_letter and _letter.get("direction") == "user"
+            and _letter.get("status") == "in_transit"
+            and crisis.crisis_class(_letter.get("text") or "") != "none"
+            and crisis_intent.assess_letter(_letter)):
+        database.mark_letter_due_now(device_id, letter_id)
+        from . import scheduler as _scheduler
+        _scheduler.wake_scheduler(delay_seconds=0)
+        raise ApiError(
+            409, "crisis_letter_not_expeditable",
+            "crisis replies are already immediate")
     try:
         result = database.expedite_letter(
             device_id, letter_id, _device["plan"])

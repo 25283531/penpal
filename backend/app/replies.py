@@ -257,6 +257,7 @@ def process_due_replies(device_id: str, day: str | None = None,
     # contextvars for the next task to inherit, and restoring
     # (vs clearing) preserves any outer caller's attribution.
     _attr_token = usage_ledger.snapshot_attribution()
+    _leases: list[tuple[int, str]] = []
     try:
         for letter in due:
             # Wallet 1A attribution: every model call for this letter
@@ -267,6 +268,21 @@ def process_due_replies(device_id: str, day: str | None = None,
                                          device_id=device_id,
                                          letter_id=letter["id"])
             result["processed"] += 1
+            # Per-letter processing lease BEFORE crisis adjudication
+            # / generation / review: scheduler and manual process-due
+            # racing the same letter must not duplicate model calls.
+            # Loser queues honestly; winner releases in finally (a
+            # crash leaves the lease to expire, never strands it).
+            _lease = database.claim_letter_processing(
+                device_id, letter["id"])
+            if _lease is None:
+                result["queued"] += 1
+                result["details"].append({
+                    "letter_id": letter["id"],
+                    "status": "queued_processing",
+                    "code": "processing_lease_held"})
+                continue
+            _leases.append((letter["id"], _lease))
             char = database.character_for_llm(letter["character_id"], device_id)
             if not char:
                 result["failed"] += 1
@@ -547,5 +563,11 @@ def process_due_replies(device_id: str, day: str | None = None,
             result["replied"] += 1
             result["details"].append({"letter_id": letter["id"], "reply_id": reply["id"], "status": "replied"})
     finally:
+        for _lid, _tok in _leases:
+            try:
+                database.release_letter_processing(_lid, _tok)
+            except Exception:
+                logger.exception(
+                    "processing lease release failed letter=%s", _lid)
         usage_ledger.restore_attribution(_attr_token)
     return result

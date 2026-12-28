@@ -153,6 +153,8 @@ def _letters_table_sql(name: str = "letters") -> str:
     -- is scoped to these rows (see _ensure_one_in_transit_index).
     one_outstanding_guard INTEGER NOT NULL DEFAULT 0,
     expedited_at TEXT,
+    processing_lease_until TEXT,
+    processing_lease_token TEXT,
     created_at TEXT NOT NULL,
     replied_at TEXT,
     UNIQUE (id, device_id, character_id)
@@ -1163,6 +1165,8 @@ def _migrate_columns() -> None:
             ("one_outstanding_guard", "INTEGER NOT NULL DEFAULT 0"),
             ("is_account_first", "INTEGER NOT NULL DEFAULT 0"),
             ("expedited_at", "TEXT"),
+            ("processing_lease_until", "TEXT"),
+            ("processing_lease_token", "TEXT"),
         ],
         "characters": [
             ("interaction_personality", "TEXT"),
@@ -2841,13 +2845,17 @@ def _period_started_at(existing, *, tier: str, status: str,
         return prev_period
     if tier == "member" and existing["tier"] != "member":
         return now
+    # Expired/refunded rows get NO renewal grace (ChatGPT P2):
+    # resubscribing within 48h of a refund/revocation/expiry is a
+    # new segment, not continuous coverage. This check must come
+    # BEFORE the expiry-grace branch below.
+    if existing["status"] in ("expired", "refunded"):
+        return now
     prev_expires = _parse_dt(existing["expires_at"])
     if prev_expires is not None:
         if prev_expires < now_dt - _COVERAGE_GRACE:
             return now
         return prev_period
-    if existing["status"] in ("expired", "refunded"):
-        return now
     return prev_period
 
 
@@ -2984,13 +2992,13 @@ def _period_started_case(fields: dict, now: str) -> tuple[str, list]:
         "   THEN COALESCE(period_started_at, created_at)"
         " WHEN COALESCE(?, tier) = 'member' AND tier != 'member'"
         "   THEN ?"
+        # Expired/refunded first: no 2d renewal grace (Python twin).
+        " WHEN status IN ('expired', 'refunded') THEN ?"
         " WHEN expires_at IS NOT NULL AND expires_at < ? THEN ?"
-        " WHEN expires_at IS NULL"
-        "   AND status IN ('expired', 'refunded') THEN ?"
         " ELSE COALESCE(period_started_at, created_at) END")
     params = [fields.get("status"), fields.get("expires_at"),
               fields.get("expires_at"), now, fields.get("tier"), now,
-              grace_floor, now, now]
+              now, grace_floor, now]
     return sql, params
 
 
@@ -4587,7 +4595,9 @@ def claim_and_create_reply(
     with connect() as conn:
         cur = conn.execute(
             "UPDATE letters SET status = 'replied', replied_at = ?,"
-            " character_read_at = ? WHERE id = ? AND device_id = ?"
+            " character_read_at = ?, processing_lease_until = NULL,"
+            " processing_lease_token = NULL"
+            " WHERE id = ? AND device_id = ?"
             " AND status = 'in_transit'",
             (replied_at, char_read_at, letter_id, device_id),
         )
@@ -7443,7 +7453,10 @@ def _shift_anchor_for_coverage_gap(conn, device_id: str,
     for r in conn.execute(
             "SELECT created_at, expires_at, period_started_at"
             " FROM subscriptions"
-            " WHERE device_id = ? AND tier = 'member'",
+            " WHERE device_id = ? AND tier = 'member'"
+            # Only entitled rows are coverage evidence: an
+            # expired/refunded/on_hold row must not bridge a gap.
+            " AND status IN ('active', 'grace', 'canceled')",
             (device_id,)).fetchall():
         created = _parse_dt(r["created_at"])
         expires = _parse_dt(r["expires_at"])
@@ -7555,12 +7568,60 @@ def entitlement_state(device_id: str, plan: str) -> dict:
     return _immediate_txn(_read)
 
 
+def _already_open_in_txn(conn, device_id: str, character_id: str) -> bool:
+    """Existing write right for this pen pal, judged INSIDE the
+    caller's write transaction (ChatGPT P1): any stored unlock row
+    (points/referral/member_ticket permanent; member/premium
+    choice while subscribed — spend only runs for members), a
+    ready default seat, established contact, or a current/grace
+    issue listing. Mirrors unlocked_character_ids + the /open
+    route's current/grace arm so a concurrent winner's grant is
+    seen by the loser before any ticket is spent."""
+    if conn.execute(
+            "SELECT 1 FROM unlocks WHERE device_id = ?"
+            " AND character_id = ? LIMIT 1",
+            (device_id, character_id)).fetchone():
+        return True
+    if conn.execute(
+            "SELECT 1 FROM letters WHERE device_id = ?"
+            " AND character_id = ? AND direction = 'user' LIMIT 1",
+            (device_id, character_id)).fetchone():
+        return True
+    char = conn.execute(
+        "SELECT unlocked_by_default,"
+        " COALESCE(listing_status, 'ready') AS listing_status"
+        " FROM characters WHERE id = ?", (character_id,)).fetchone()
+    if char is None:
+        return False
+    if char["unlocked_by_default"] and char["listing_status"] == "ready":
+        return True
+    if char["listing_status"] in ("draft", "retired"):
+        return False
+    now = issue_now()
+    for issue in conn.execute(
+            "SELECT i.starts_at, i.ends_at, i.grace_until"
+            " FROM issues i JOIN issue_characters ic"
+            " ON ic.issue_id = i.id"
+            " WHERE ic.character_id = ? AND i.status = 'published'",
+            (character_id,)).fetchall():
+        phase = issue_phase(dict(issue, status="published"), now)
+        if phase in ("current", "grace"):
+            return True
+    return False
+
+
 def spend_archive_ticket(device_id: str, character_id: str) -> int | None:
     """Spend 1 member archive ticket for a PERMANENT redeem.
-    Returns tickets left, or None when none available. Existing
-    ticket/communicated rights consume nothing (caller checks)."""
+    Returns tickets left, or None when none available. The
+    already-open check is repeated INSIDE this BEGIN IMMEDIATE
+    transaction: two concurrent opens of the same pen pal both
+    pass the route check, but only the first spends — the second
+    sees the winner's unlock row and spends nothing (and succeeds
+    even with 0 tickets left)."""
     def _spend(conn):
         row = _accrue_archive_tickets(conn, device_id, "member")
+        if _already_open_in_txn(conn, device_id, character_id):
+            return int(row["archive_tickets"])
         if int(row["archive_tickets"]) <= 0:
             return None
         conn.execute(
@@ -7630,6 +7691,20 @@ def expedite_letter(device_id: str, letter_id: int, plan: str) -> dict:
             raise ExpediteRejected(
                 "crisis_letter_not_expeditable",
                 "crisis replies are already immediate")
+        # Historical in-transit letters may predate verdicts (and
+        # the due=now crisis fast path): a keyword hit without a
+        # persisted HARMLESS verdict is fail-closed here, so quota
+        # is never burned on a letter the scheduler will template.
+        # The route adjudicates first (assess_letter persists the
+        # verdict), so a genuinely harmless letter arrives with
+        # verdict='harmless' and expedites normally.
+        if not verdict or verdict["verdict"] != "harmless":
+            from . import crisis as _crisis
+            text = decrypt_or_keep(row["text"] or "")
+            if _crisis.crisis_class(text) != "none":
+                raise ExpediteRejected(
+                    "crisis_letter_not_expeditable",
+                    "crisis replies are already immediate")
         state = _entitlement_row(conn, device_id)
         month = now.strftime("%Y-%m")
         used = int(state["expedite_used"]) if state.get(
@@ -7651,6 +7726,61 @@ def expedite_letter(device_id: str, letter_id: int, plan: str) -> dict:
                 "expedite_remaining": quota - used - 1,
                 "reply_due_at": now.isoformat()}
     return _immediate_txn(_exp)
+
+
+# ---- per-letter processing lease (duplicate-generation guard) ----
+
+PROCESSING_LEASE_SECONDS = 1800
+
+
+def claim_letter_processing(device_id: str, letter_id: int) -> str | None:
+    """Atomically lease one in-transit letter for reply processing.
+
+    Scheduler and manual process-due can both see the same due
+    letter; only the lease winner may adjudicate/generate/review
+    it, so model calls are never duplicated (claim_and_create_reply
+    already prevented duplicate REPLIES, not duplicate generation).
+    Returns the lease token, or None when another processor holds
+    an unexpired lease. A crashed holder's lease expires after
+    PROCESSING_LEASE_SECONDS and the letter becomes claimable
+    again — no letter is stranded."""
+    token = secrets.token_hex(16)
+    now = datetime.now(timezone.utc)
+    until = (now + timedelta(seconds=PROCESSING_LEASE_SECONDS)).isoformat()
+    with connect() as conn:
+        cur = conn.execute(
+            "UPDATE letters SET processing_lease_until = ?,"
+            " processing_lease_token = ?"
+            " WHERE id = ? AND device_id = ? AND direction = 'user'"
+            " AND status = 'in_transit'"
+            " AND (processing_lease_until IS NULL"
+            "      OR processing_lease_until <= ?)",
+            (until, token, letter_id, device_id, now.isoformat()))
+        return token if cur.rowcount else None
+
+
+def release_letter_processing(letter_id: int, token: str) -> None:
+    """Release a processing lease (token-matched: never clear a
+    successor's lease after expiry + reclaim)."""
+    with connect() as conn:
+        conn.execute(
+            "UPDATE letters SET processing_lease_until = NULL,"
+            " processing_lease_token = NULL"
+            " WHERE id = ? AND processing_lease_token = ?",
+            (letter_id, token))
+
+
+def mark_letter_due_now(device_id: str, letter_id: int) -> bool:
+    """Pull an in-transit letter's reply to due-now without
+    consuming expedite quota (historical crisis letter found at
+    the expedite entry: template path must not wait)."""
+    with connect() as conn:
+        cur = conn.execute(
+            "UPDATE letters SET reply_due_at = ?"
+            " WHERE id = ? AND device_id = ? AND direction = 'user'"
+            " AND status = 'in_transit'",
+            (_now_iso(), letter_id, device_id))
+        return bool(cur.rowcount)
 
 
 # ---- points / unlocks / referrals ----

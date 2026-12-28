@@ -609,16 +609,35 @@ def test_member_archive_ticket_atomic_spend():
     dev = _dev("quota")
     assert database.entitlement_state(dev, "member")["archive_tickets"] == 1
     chars = ["UK02", "UK03", "CA02", "CA03", "AU02", "AU03"]
-    results: list = []
-    barrier = threading.Barrier(len(chars))
-    def opener(cid):
-        barrier.wait(timeout=10)
-        results.append(database.spend_archive_ticket(dev, cid))
-    threads = [threading.Thread(target=opener, args=(c,)) for c in chars]
-    for t in threads: t.start()
-    for t in threads: t.join(timeout=30)
-    assert [r for r in results if r is not None] == [0]
-    assert database.member_choice_remaining(dev) == 0
+    # Archive pen pals: current/grace listings spend no ticket
+    # (spend rechecks inside its transaction), so move every
+    # published issue into archive for this race, then restore.
+    with database.connect() as conn:
+        saved = [dict(r) for r in conn.execute(
+            "SELECT id, ends_at, grace_until FROM issues")]
+        conn.execute(
+            "UPDATE issues SET ends_at = datetime('now', '-8 days'),"
+            " grace_until = datetime('now', '-1 day')"
+            " WHERE status = 'published'")
+    try:
+        results: list = []
+        barrier = threading.Barrier(len(chars))
+        def opener(cid):
+            barrier.wait(timeout=10)
+            results.append(database.spend_archive_ticket(dev, cid))
+        threads = [threading.Thread(target=opener, args=(c,))
+                   for c in chars]
+        for t in threads: t.start()
+        for t in threads: t.join(timeout=30)
+        assert [r for r in results if r is not None] == [0]
+        assert database.member_choice_remaining(dev) == 0
+    finally:
+        with database.connect() as conn:
+            for row in saved:
+                conn.execute(
+                    "UPDATE issues SET ends_at = ?, grace_until = ?"
+                    " WHERE id = ?",
+                    (row["ends_at"], row["grace_until"], row["id"]))
 
 
 def test_member_archive_ticket_accrual_cap():
