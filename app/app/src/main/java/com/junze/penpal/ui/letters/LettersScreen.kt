@@ -215,18 +215,6 @@ class CharactersViewModel(
         return repository.getCharacter(characterId)
     }
 
-    fun expedite() {
-        val current = _letter.value ?: return
-        viewModelScope.launch {
-            repository.expediteLetter(current.id)
-                .onSuccess {
-                    _letter.value = it.letter ?: repository.getLetter(current.id)
-                    repository.refreshLetters()
-                }
-                .onFailure { _notice.value = it.userNotice() }
-        }
-    }
-
     fun clearNotice() {
         _notice.value = null
     }
@@ -1667,18 +1655,6 @@ class WriteLetterViewModel(
                     runCatching { repository.refreshLetters() }
                 }
             _isSending.value = false
-        }
-    }
-
-    fun expedite() {
-        val current = _letter.value ?: return
-        viewModelScope.launch {
-            repository.expediteLetter(current.id)
-                .onSuccess {
-                    _letter.value = it.letter ?: repository.getLetter(current.id)
-                    repository.refreshLetters()
-                }
-                .onFailure { _notice.value = it.userNotice() }
         }
     }
 

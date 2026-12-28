@@ -312,22 +312,12 @@ internal fun parseLimitCount(detail: String?): Int {
 fun errorMappingFor(code: String?, status: Int?, detail: String?): ErrorMapping {
     val fromCode = code?.trim()?.takeIf { it.isNotEmpty() }?.let { keyForCode(it) }
     if (fromCode != null) {
-        val args = if (fromCode == ErrorKey.CHARACTER_LIMIT) {
-            listOf(parseLimitCount(detail))
-        } else {
-            emptyList()
-        }
-        return ErrorMapping(fromCode, args)
+return ErrorMapping(fromCode)
     }
     if (!detail.isNullOrBlank()) {
         for ((needle, key) in DETAIL_RULES) {
             if (needle in detail) {
-                val args = if (key == ErrorKey.CHARACTER_LIMIT) {
-                    listOf(parseLimitCount(detail))
-                } else {
-                    emptyList()
-                }
-                return ErrorMapping(key, args)
+return ErrorMapping(key)
             }
         }
     }

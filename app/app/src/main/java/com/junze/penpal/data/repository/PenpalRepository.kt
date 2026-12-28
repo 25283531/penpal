@@ -444,7 +444,7 @@ class PenpalRepository(
     suspend fun getLetter(id: Int): LetterDto? = db.letterDao().getById(id)?.toDto()
 
     suspend fun expediteLetter(id: Int): Result<ExpediteResponse> =
-        withToken { api.expediteLetter(it, id) }
+        withAuth { api, header -> api.expediteLetter(header, id) }
 
     suspend fun markLetterRead(id: Int): Result<ReadLetterResponse> =
         withAuth { api, header ->
