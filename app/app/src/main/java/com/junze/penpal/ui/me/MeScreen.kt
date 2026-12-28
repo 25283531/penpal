@@ -1,5 +1,6 @@
 package com.junze.penpal.ui.me
 
+import android.content.Intent
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -45,6 +46,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -55,6 +57,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.junze.penpal.R
 import com.junze.penpal.data.api.EntitlementDto
+import com.junze.penpal.data.api.InviteDto
 import com.junze.penpal.data.api.MembershipStatusDto
 import com.junze.penpal.data.api.ProfileDto
 import com.junze.penpal.data.api.UnlocksDto
@@ -140,6 +143,9 @@ class MeViewModel(
     private val _unlocks = MutableStateFlow<UnlocksDto?>(null)
     val unlocks: StateFlow<UnlocksDto?> = _unlocks
 
+    private val _invite = MutableStateFlow<InviteDto?>(null)
+    val invite: StateFlow<InviteDto?> = _invite
+
     /** Server profile incl. postmark region (P2). */
     private val _profile = MutableStateFlow<ProfileDto?>(null)
     val profile: StateFlow<ProfileDto?> = _profile
@@ -165,6 +171,7 @@ class MeViewModel(
             repository.getEntitlement().onSuccess { _entitlement.value = it }
             repository.refreshPoints()
             repository.getUnlocks().onSuccess { _unlocks.value = it }
+            repository.getInvite().onSuccess { _invite.value = it }
         }
     }
 
@@ -224,6 +231,18 @@ class MeViewModel(
         }
     }
 
+    /** Redeem a friend's invite code (before first letter). */
+    fun redeemInvite(code: String) {
+        if (code.isBlank()) return
+        viewModelScope.launch {
+            _busy.value = true
+            repository.redeemInvite(code)
+                .onSuccess { _notice.value = Notice(R.string.me_invite_redeemed) }
+                .onFailure { _notice.value = it.userNotice() }
+            _busy.value = false
+        }
+    }
+
     fun clearNotice() {
         _notice.value = null
     }
@@ -245,6 +264,7 @@ fun MeScreen(
     val points by viewModel.points.collectAsState()
     val pointsError by viewModel.pointsError.collectAsState()
     val unlocks by viewModel.unlocks.collectAsState()
+    val invite by viewModel.invite.collectAsState()
     val notice by viewModel.notice.collectAsState()
     val busy by viewModel.busy.collectAsState()
     val accountEmail by viewModel.accountEmail.collectAsState()
@@ -535,6 +555,72 @@ fun MeScreen(
                             subtitle = stringResource(R.string.me_subscription_hint),
                             onClick = onSubscriptionClick
                         )
+                        // ---- Invite channel: my code/link to share,
+                        // and redeem a friend's code. Invites grant
+                        // archive-unlock milestones, not points. ----
+                        Spacer(modifier = Modifier.height(PenpalSpacing.tight))
+                        Divider(color = MaterialTheme.colorScheme.outlineVariant)
+                        Spacer(modifier = Modifier.height(PenpalSpacing.tight))
+                        Text(
+                            text = stringResource(R.string.me_invite_title),
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = stringResource(R.string.me_invite_hint),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        val inviteCode = invite?.code
+                        if (inviteCode != null) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = stringResource(R.string.me_invite_my_code, inviteCode),
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium
+                            )
+                            invite?.referralCount?.let { count ->
+                                Text(
+                                    text = stringResource(R.string.me_invite_count, count),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
+                            val context = LocalContext.current
+                            val shareText = stringResource(
+                                R.string.me_invite_share_text,
+                                inviteCode, invite?.link ?: ""
+                            )
+                            OutlinedButton(onClick = {
+                                val intent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_TEXT, shareText)
+                                }
+                                context.startActivity(
+                                    Intent.createChooser(intent, null))
+                            }) {
+                                Text(text = stringResource(R.string.me_invite_share))
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(8.dp))
+                        var redeemDraft by remember { mutableStateOf("") }
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedTextField(
+                                value = redeemDraft,
+                                onValueChange = { redeemDraft = it },
+                                label = { Text(stringResource(R.string.me_invite_redeem_label)) },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Button(
+                                onClick = { viewModel.redeemInvite(redeemDraft) },
+                                enabled = !busy && redeemDraft.isNotBlank()
+                            ) { Text(text = stringResource(R.string.me_invite_redeem)) }
+                        }
                     }
                 }
             }

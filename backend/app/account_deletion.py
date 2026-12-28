@@ -90,6 +90,7 @@ _DEVICE_TABLES = (
     "unlocks",
     "subscriptions",
     "entitlement_state",
+    "invite_codes",
 )
 
 _EMAIL_TABLES = (

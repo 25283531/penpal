@@ -2479,6 +2479,57 @@ def open_character(character_id: str,
     return _public_character_for(char, _unlock_context(device_id))
 
 
+class InviteRedeemIn(BaseModel):
+    code: str = Field(..., min_length=1, max_length=32)
+
+
+@app.get("/api/v1/invite")
+def get_invite(device_id: str = Depends(get_current_device)):
+    """My shareable invite code + link and referral progress.
+    Invites grant archive-unlock milestones (1/10/30/40/50
+    successful referrals -> 1..5 unlocks), not points."""
+    _require_registered(device_id)
+    code = database.get_or_create_invite_code(device_id)
+    count = database.referral_count(device_id)
+    return {
+        "code": code,
+        "link": f"https://slowfriend.app/invite?code={code}",
+        "referral_count": count,
+        "referral_unlocks": database.referral_unlocks(count),
+        "milestones": [m[0] for m in database.REFERRAL_MILESTONES],
+    }
+
+
+@app.post("/api/v1/invite/rotate")
+def rotate_invite(device_id: str = Depends(get_current_device)):
+    _require_registered(device_id)
+    code = database.rotate_invite_code(device_id)
+    return {"code": code,
+            "link": f"https://slowfriend.app/invite?code={code}"}
+
+
+@app.post("/api/v1/invite/redeem", status_code=status.HTTP_201_CREATED)
+def redeem_invite(body: InviteRedeemIn,
+                  device_id: str = Depends(get_current_device)):
+    """Redeem an invite code as the referred (new) account, before
+    writing the first letter. Success flips when that first letter
+    is sent (existing referral flow)."""
+    _require_registered(device_id)
+    try:
+        return database.redeem_invite_code(body.code, device_id)
+    except database.ReferralRejected as e:
+        status_by_code = {
+            "self_referral": 400,
+            "invite_code_not_found": 404,
+            "referral_device_not_found": 404,
+            "referral_already_recorded": 409,
+            "referral_not_eligible": 409,
+            "referral_daily_limit": 429,
+        }
+        raise ApiError(
+            status_by_code.get(e.code, 400), e.code, str(e)) from e
+
+
 @app.post("/api/v1/referrals", status_code=status.HTTP_201_CREATED)
 def record_referral(body: ReferralIn, device_id: str = Depends(get_current_device)):
     """Register a referral. Anti-self-brush (prelaunch A2, enforced
