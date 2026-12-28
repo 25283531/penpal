@@ -808,6 +808,75 @@ def test_archive_ticket_anchor_freezes_while_nonmember():
         device_id, "member")["archive_tickets"] == 2
 
 
+def test_archive_ticket_resubscribe_after_90d_no_banking():
+    """No sighting during the lapse: member, 90d unobserved gap,
+    resubscribe (new subscription row). The uncovered gap must not
+    bank a ticket; pre-lapse partial progress is preserved."""
+    tok, device_id = _registered(
+        f"resub-{uuid.uuid4().hex[:8]}@example.com")
+    _subscribe_member(device_id)
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 1
+    now = datetime.now(timezone.utc)
+    with database.connect() as conn:
+        # Anchor 110d ago, last seen 90d ago (20d member progress),
+        # then nobody sighted the account while it lapsed.
+        conn.execute(
+            "UPDATE entitlement_state SET ticket_anchor_at = ?,"
+            " ticket_anchor_last_seen_at = ? WHERE device_id = ?",
+            ((now - timedelta(days=110)).isoformat(),
+             (now - timedelta(days=90)).isoformat(), device_id))
+        # Old subscription covered until 90d ago; resubscribe is a
+        # new row starting now.
+        conn.execute(
+            "UPDATE subscriptions SET created_at = ?, expires_at = ?,"
+            " status = 'expired' WHERE device_id = ?",
+            ((now - timedelta(days=120)).isoformat(),
+             (now - timedelta(days=90)).isoformat(), device_id))
+    database.upsert_subscription(
+        device_id=device_id, platform="google",
+        product_id="penpal_member_monthly", tier="member",
+        purchase_token_hash=hashlib.sha256(
+            f"resub-{device_id}".encode()).hexdigest(),
+        original_transaction_id=None, status="active",
+        expires_at=(now + timedelta(days=30)).isoformat(),
+        auto_renew=True)
+    # 90d gap banks nothing: still the first ticket only.
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 1
+    # The preserved 20d progress completes after ~10 more member days.
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE entitlement_state SET ticket_anchor_at ="
+            " datetime(ticket_anchor_at, '-11 days')"
+            " WHERE device_id = ?", (device_id,))
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 2
+
+
+def test_archive_ticket_continuous_member_90d_earns_cap():
+    """Continuous membership with no sighting for 90d still accrues
+    to the cap: the subscription row covers the whole span."""
+    tok, device_id = _registered(
+        f"cont-{uuid.uuid4().hex[:8]}@example.com")
+    _subscribe_member(device_id)
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 1
+    now = datetime.now(timezone.utc)
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE entitlement_state SET ticket_anchor_at = ?,"
+            " ticket_anchor_last_seen_at = ? WHERE device_id = ?",
+            ((now - timedelta(days=90)).isoformat(),
+             (now - timedelta(days=90)).isoformat(), device_id))
+        conn.execute(
+            "UPDATE subscriptions SET created_at = ?"
+            " WHERE device_id = ?",
+            ((now - timedelta(days=90)).isoformat(), device_id))
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 2
+
+
 def test_expedite_only_earliest_in_transit_same_penpal():
     tok, device_id = _registered(
         f"exp-earliest-{uuid.uuid4().hex[:8]}@example.com")

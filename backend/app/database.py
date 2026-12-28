@@ -7336,6 +7336,55 @@ def _entitlement_row(conn, device_id: str) -> dict:
         (device_id,)).fetchone())
 
 
+def _shift_anchor_for_coverage_gap(conn, device_id: str,
+                                   anchor, now):
+    """No-sighting gap guard: freeze-on-sighting cannot see a lapse
+    nobody observed (member -> lapse 90d with no calls -> resubscribe
+    looks identical to continuous membership in entitlement_state).
+    The subscriptions table can: a resubscribe is a NEW row whose
+    coverage starts after the old row expired, while a continuous
+    member's row (renewed in place) covers the whole span. Shift the
+    anchor forward by the uncovered gap, preserving pre-lapse
+    partial progress; continuous coverage shifts nothing. No
+    subscription rows / no prior expired row = no evidence of a
+    lapse, anchor unchanged."""
+    if anchor is None:
+        return anchor
+    rows = []
+    for r in conn.execute(
+            "SELECT created_at, expires_at FROM subscriptions"
+            " WHERE device_id = ? AND tier = 'member'",
+            (device_id,)).fetchall():
+        created = _parse_dt(r["created_at"])
+        expires = _parse_dt(r["expires_at"])
+        if created is not None and expires is not None:
+            rows.append((created, expires))
+    current = [c for c, e in rows if e > now]
+    if not current:
+        return anchor
+    start = min(current)
+    # Chain backwards over rows whose coverage reaches the current
+    # start (2d grace for renewal timing): continuous membership.
+    changed = True
+    while changed:
+        changed = False
+        for created, expires in rows:
+            if created < start and expires >= start - timedelta(days=2):
+                start = created
+                changed = True
+    prev_ends = [e for c, e in rows if e < start - timedelta(days=2)]
+    if not prev_ends or anchor >= start:
+        return anchor
+    prev_end = max(prev_ends)
+    if anchor <= prev_end:
+        # Anchor predates the lapse: shift by the uncovered gap so
+        # only member time counts, partial progress preserved.
+        return anchor + (start - prev_end)
+    # Anchor inside the gap can only be a freeze-shifted anchor
+    # (sightings while non-member already moved it); keep it.
+    return anchor
+
+
 def _accrue_archive_tickets(conn, device_id: str, plan: str) -> dict:
     """Member: +1 archive ticket per 30 days of membership, hold
     at most 2. Anchor starts at first member sighting; while full
@@ -7367,6 +7416,7 @@ def _accrue_archive_tickets(conn, device_id: str, plan: str) -> dict:
             (anchor.isoformat() if anchor else None,
              now.isoformat(), _now_iso(), device_id))
         return _entitlement_row(conn, device_id)
+    anchor = _shift_anchor_for_coverage_gap(conn, device_id, anchor, now)
     if anchor is None:
         # First ticket immediately on becoming a member, then
         # +1 every 30 days (cap 2).
