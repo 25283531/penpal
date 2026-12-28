@@ -439,7 +439,7 @@ fun MeScreen(
                                     )
                                 }
                                 Text(
-                                    text = stringResource(R.string.me_membership_plan),
+                                    text = stringResource(membershipBenefitsRes(entitlement?.plan ?: membership?.plan)),
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -951,6 +951,14 @@ private fun LanguageOption(
         RadioButton(selected = selected, onClick = onClick)
         Text(text = label, style = MaterialTheme.typography.bodyLarge)
     }
+}
+
+/** Benefits line under the plan name in the stamp album: must follow
+ * the CURRENT tier (member/premium must not show free benefits). */
+internal fun membershipBenefitsRes(plan: String?): Int = when (plan) {
+    "member" -> R.string.me_membership_plan_member
+    "premium" -> R.string.me_membership_plan_premium
+    else -> R.string.me_membership_plan
 }
 
 @Composable

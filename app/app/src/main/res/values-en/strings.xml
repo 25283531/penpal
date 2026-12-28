@@ -164,6 +164,8 @@
     <string name="me_plan_member">Member</string>
     <string name="me_plan_premium">Premium</string>
     <string name="me_membership_plan">Free: unlimited pen pals · 1 letter a day · account first reply in about a minute, then 3 days</string>
+    <string name="me_membership_plan_member">Member: unlimited pen pals · 2 letters a day · account first reply in about a minute, then 1 day · 1 archive ticket / 30 days · expedite 1/month</string>
+    <string name="me_membership_plan_premium">Premium: unlimited pen pals · 3 letters a day · first reply each day in 12 hours, others in 1 day · all past issues open · expedite 2/month</string>
     <string name="me_points">Points</string>
     <string name="me_points_current">Current points: %1$d</string>
     <string name="me_points_loading">Loading points…</string>

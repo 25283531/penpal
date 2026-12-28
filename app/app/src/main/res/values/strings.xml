@@ -164,6 +164,8 @@
     <string name="me_plan_member">会员</string>
     <string name="me_plan_premium">高级会员</string>
     <string name="me_membership_plan">免费同时交往不限 · 每天 1 封信 · 账号首封约 1 分钟回，之后每 3 天回信</string>
+    <string name="me_membership_plan_member">会员同时交往不限 · 每天 2 封信 · 账号首封约 1 分钟回，之后每 1 天回信 · 往期票 1 张/30 天 · 每月加急 1 次</string>
+    <string name="me_membership_plan_premium">高级会员同时交往不限 · 每天 3 封信 · 每天第一封 12 小时回，其余 1 天 · 往期全开 · 每月加急 2 次</string>
     <string name="me_points">积分</string>
     <string name="me_points_current">当前积分：%1$d</string>
     <string name="me_points_loading">积分加载中…</string>
