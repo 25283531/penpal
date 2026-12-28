@@ -487,7 +487,18 @@ fun MeScreen(
                                     100, 300, 400, 500, 600, 700, 800, 900,
                                     1000, 1100, 1200, 1300, 1400, 1500, 1600
                                 )
-                            val nextThreshold = thresholds.firstOrNull { it > currentPoints }
+                            val plan = entitlement?.plan ?: membership?.plan
+                            val nextThreshold = pointsNextThreshold(currentPoints, thresholds)
+                            if (plan == "premium") {
+                                // Premium already opens every past-issue
+                                // pen pal: a points-progress bar would
+                                // imply something is still locked.
+                                Text(
+                                    text = stringResource(R.string.me_points_premium_all_open),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            } else {
                             LinearProgressIndicator(
                                 progress = if (nextThreshold != null) {
                                     currentPoints.toFloat() / nextThreshold
@@ -509,6 +520,7 @@ fun MeScreen(
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.primary
                             )
+                            }
                         } else if (pointsError != null) {
                             Text(
                                 text = stringResource(
@@ -1038,6 +1050,12 @@ private fun LanguageOption(
         Text(text = label, style = MaterialTheme.typography.bodyLarge)
     }
 }
+
+/** Next points threshold above [points], or null when every points
+ * tier is reached. Premium opens the whole archive, so the points
+ * progress line is replaced by an all-open note (see MeScreen). */
+internal fun pointsNextThreshold(points: Int, thresholds: List<Int>): Int? =
+    thresholds.filter { it > points }.minOrNull()
 
 /** Benefits line under the plan name in the stamp album: must follow
  * the CURRENT tier (member/premium must not show free benefits). */

@@ -169,7 +169,7 @@
     <string name="me_points">积分</string>
     <string name="me_points_current">当前积分：%1$d</string>
     <string name="me_points_loading">积分加载中…</string>
-    <string name="me_points_hint">写信 +1 · 读完回信 +1 · 每日登录 +1；积分逐档补选往期笔友（100 分起，覆盖全部非默认笔友）；邀请朋友不加积分，邀请成功 1/10/30/40/50 人各多开放 1 位往期笔友（最多 5 位，永久）；会员每 30 天得 1 张往期票（最多攒 2 张，补选永久）</string>
+    <string name="me_points_hint">写信 +1 · 读完回信 +1 · 每日登录 +1；积分逐档补选往期笔友（100 分起，覆盖全部非默认笔友）；邀请朋友不加积分，邀请成功 1/10/30/40/50 人各多开放 1 位往期笔友（最多 5 位，永久）；会员往期票与积分是两条独立通道：积分攒够档位自动按顺序开放下一位往期笔友；往期票每 30 天 1 张（最多攒 2 张）可自选任一往期笔友补选（永久），用票不扣积分、也不影响积分进度</string>
     <string name="me_invite_title">邀请朋友</string>
     <string name="me_invite_hint">把邀请码或链接分享给朋友。朋友注册后、写第一封信前填你的邀请码，他寄出第一封信就算邀请成功；成功 1/10/30/40/50 人，各多开放 1 位往期笔友（最多 5 位，永久）。邀请不加积分。</string>
     <string name="me_invite_my_code">我的邀请码：%1$s</string>
@@ -189,8 +189,9 @@
     <string name="me_tag_message">消息</string>
     <string name="me_icon_desc">Slowfriend 图标</string>
     <string name="me_language_title">语言</string>
-    <string name="me_points_next_unlock">再得 %1$d 分可解锁 1 位笔友</string>
-    <string name="me_points_all_unlocked">已解锁全部积分笔友</string>
+    <string name="me_points_next_unlock">再得 %1$d 分可解锁 1 位往期笔友</string>
+    <string name="me_points_all_unlocked">积分已解锁全部往期笔友</string>
+    <string name="me_points_premium_all_open">高级会员往期笔友已全开，无需再攒积分解锁</string>
     <string name="me_verified">已验证</string>
     <string name="messages">消息</string>
     <string name="messages_empty">暂无新消息，打开 App 时会自动拉取</string>

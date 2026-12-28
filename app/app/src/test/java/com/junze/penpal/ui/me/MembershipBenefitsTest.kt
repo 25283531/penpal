@@ -19,3 +19,12 @@ class MembershipBenefitsTest {
         assertEquals(R.string.me_membership_plan, membershipBenefitsRes("bogus"))
     }
 }
+
+class PointsProgressTest {
+    @org.junit.Test fun nextThresholdAbovePoints() {
+        val t = listOf(100, 300, 400)
+        org.junit.Assert.assertEquals(100, pointsNextThreshold(0, t))
+        org.junit.Assert.assertEquals(300, pointsNextThreshold(100, t))
+        org.junit.Assert.assertNull(pointsNextThreshold(400, t))
+    }
+}

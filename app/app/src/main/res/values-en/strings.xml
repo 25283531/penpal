@@ -169,7 +169,7 @@
     <string name="me_points">Points</string>
     <string name="me_points_current">Current points: %1$d</string>
     <string name="me_points_loading">Loading points…</string>
-    <string name="me_points_hint">Write +1 · Finish a reply +1 · Daily sign-in +1; points redeem past-issue pen pals (from 100, every non-default pen pal); invites give no points — 1/10/30/40/50 successful invites each open 1 more past-issue pen pal (max 5, permanent); members earn 1 archive ticket / 30 days (hold max 2, redeem permanent)</string>
+    <string name="me_points_hint">Write +1 · Finish a reply +1 · Daily sign-in +1; points redeem past-issue pen pals (from 100, every non-default pen pal); invites give no points — 1/10/30/40/50 successful invites each open 1 more past-issue pen pal (max 5, permanent); member archive tickets are a separate path from points: points auto-open the next past-issue pen pal in queue order at each tier, while a ticket (1 per 30 days, hold max 2) redeems any past-issue pen pal you choose (permanent) without spending points or affecting points progress</string>
     <string name="me_invite_title">Invite friends</string>
     <string name="me_invite_hint">Share your invite code or link. After registering and before their first letter, your friend enters your code; the invite counts once they send that first letter. 1/10/30/40/50 successful invites each open 1 more past-issue pen pal (max 5, permanent). Invites give no points.</string>
     <string name="me_invite_my_code">My invite code: %1$s</string>
@@ -189,8 +189,9 @@
     <string name="me_tag_message">Message</string>
     <string name="me_icon_desc">Slowfriend icon</string>
     <string name="me_language_title">Language</string>
-    <string name="me_points_next_unlock">%1$d more points to unlock a pen pal</string>
-    <string name="me_points_all_unlocked">All points pen pals unlocked</string>
+    <string name="me_points_next_unlock">%1$d more points to unlock 1 past-issue pen pal</string>
+    <string name="me_points_all_unlocked">Points have unlocked every past-issue pen pal</string>
+    <string name="me_points_premium_all_open">Premium already opens every past-issue pen pal — no points needed</string>
     <string name="me_verified">Verified</string>
     <string name="messages">Messages</string>
     <string name="messages_empty">No new messages. The app pulls them whenever you open it.</string>
