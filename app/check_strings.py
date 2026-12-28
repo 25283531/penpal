@@ -76,13 +76,14 @@ check(set(keys) <= set(mapped),
 for key, res in sorted(mapped.items()):
     check(res in zh and res in en, f"ErrorKey.{key} -> {res} exists in zh+en")
 
-check(zh.get("err_unanswered_letter") == "这位笔友还有一封没回的信，等回信到了再写下一封",
-      "zh err_unanswered_letter is the required wording")
-check(zh.get("err_character_limit") == "已达到同时交往的人物上限（%1$d 位），请先结束一段关系或升级会员",
-      "zh err_character_limit is the required wording (renders '(1 位)' for free tier)")
-check(en.get("err_unanswered_letter", "").startswith("This pen pal still has an unanswered letter"),
-      "en err_unanswered_letter is idiomatic English, not a machine translation of the Chinese")
-check("机翻" not in en.get("err_unanswered_letter", ""), "en strings contain no Chinese")
+# Unlimited active pen pals + in-transit letters never block sending:
+# the old cap / turn-taking strings must stay gone.
+check("err_unanswered_letter" not in zh and "err_unanswered_letter" not in en,
+      "no unanswered-letter blocking string")
+check("err_character_limit" not in zh and "err_character_limit" not in en,
+      "no active-character-limit string")
+check("character_switch" not in zh and "character_switch" not in en,
+      "no switch-pen-pal button string")
 
 # New product rules (2026-11-21): anonymous accounts cannot write;
 # registering retires the anonymous identity; a virtual-world name is

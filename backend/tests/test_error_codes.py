@@ -64,17 +64,13 @@ def _send(token: str, character_id: str, text: str = "你好，我是新来的�
 
 # ---------- letters: the two live-verified scenarios ----------
 
-def test_duplicate_letter_409_has_code_unanswered_letter():
+def test_second_letter_while_in_transit_hits_daily_cap_not_turn_taking():
     tok, _device_id = _registered("errcodes-dup@example.com")
     r = _send(tok, "US01", "你好。")
     assert r.status_code == 201, r.text
     r = _send(tok, "US01", "再写一封。")
-    assert r.status_code == 409, r.text
-    body = r.json()
-    assert body["code"] == "unanswered_letter"
-    assert body["detail"] == (
-        "this character has an unanswered letter; wait for the reply before writing again"
-    )
+    assert r.status_code == 429, r.text
+    assert r.json()["code"] == "character_daily_limit"
 
 
 def test_daily_cap_429_has_code_daily_send_limit():
@@ -88,19 +84,11 @@ def test_daily_cap_429_has_code_daily_send_limit():
     assert "daily send limit reached" in body["detail"]
 
 
-def test_active_character_limit_409_has_code():
-    # Free tier: 1 active slot. Occupy it via the DB (no letter sent,
-    # so the daily cap does not fire first), then a send to a second
-    # character must hit the slot rule with its own code.
+def test_no_active_character_limit_free():
     tok, device_id = _registered("errcodes-slot@example.com")
-    database.start_relationship(device_id, "US01", max_active=1)
+    database.start_relationship(device_id, "US01")
     r = _send(tok, "UK01", "你好。")
-    assert r.status_code == 409, r.text
-    body = r.json()
-    assert body["code"] == "active_character_limit"
-    assert body["detail"] == (
-        "active character limit reached (1); end a relationship or upgrade first"
-    )
+    assert r.status_code == 201, r.text
 
 
 def test_letter_validation_codes():
@@ -214,9 +202,6 @@ def test_code_inference_covers_plain_http_exceptions():
     assert code_for_exception(
         HTTPException(status_code=403, detail="character is locked; unlock it first")
     ) == "character_locked"
-    assert code_for_exception(
-        HTTPException(status_code=409, detail="active character limit reached (1); end a relationship or upgrade first")
-    ) == "active_character_limit"
     assert code_for_exception(
         HTTPException(status_code=400, detail="something entirely new")
     ) == "bad_request"

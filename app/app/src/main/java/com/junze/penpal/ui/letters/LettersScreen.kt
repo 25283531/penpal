@@ -210,21 +210,21 @@ class CharactersViewModel(
         }
     }
 
-    /** Switch active pen pal: previous pauses, letters kept. */
-    fun switchCharacter(characterId: String, onSwitched: () -> Unit = {}) {
-        viewModelScope.launch {
-            repository.switchRelationship(characterId)
-                .onSuccess {
-                    _notice.value = Notice(R.string.character_switch_done)
-                    onSwitched()
-                }
-                .onFailure { _notice.value = it.userNotice() }
-        }
-    }
-
     suspend fun loadCharacter(characterId: String): CharacterDto? {
         refresh()
         return repository.getCharacter(characterId)
+    }
+
+    fun expedite() {
+        val current = _letter.value ?: return
+        viewModelScope.launch {
+            repository.expediteLetter(current.id)
+                .onSuccess {
+                    _letter.value = it.letter ?: repository.getLetter(current.id)
+                    repository.refreshLetters()
+                }
+                .onFailure { _notice.value = it.userNotice() }
+        }
     }
 
     fun clearNotice() {
@@ -1152,7 +1152,6 @@ fun CharacterDetailScreen(
     onRegisterClick: () -> Unit = {}
 ) {
     var character by remember { mutableStateOf<CharacterDto?>(null) }
-    var showSwitchDialog by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val thread by viewModel.thread(characterId).collectAsState(initial = emptyList())
     val notice by viewModel.notice.collectAsState()
@@ -1169,39 +1168,6 @@ fun CharacterDetailScreen(
 
     LaunchedEffect(characterId) {
         character = viewModel.loadCharacter(characterId)
-    }
-
-    if (showSwitchDialog && character != null) {
-        AlertDialog(
-            onDismissRequest = { showSwitchDialog = false },
-            title = {
-                Text(
-                    text = stringResource(
-                        R.string.character_switch_title, character!!.name
-                    )
-                )
-            },
-            text = {
-                Text(text = stringResource(R.string.character_switch_body))
-            },
-            confirmButton = {
-                Button(onClick = {
-                    showSwitchDialog = false
-                    viewModel.switchCharacter(character!!.id) {
-                        scope.launch {
-                            character = viewModel.loadCharacter(character!!.id)
-                        }
-                    }
-                }) {
-                    Text(text = stringResource(R.string.character_switch_confirm))
-                }
-            },
-            dismissButton = {
-                OutlinedButton(onClick = { showSwitchDialog = false }) {
-                    Text(text = stringResource(R.string.character_switch_cancel))
-                }
-            }
-        )
     }
 
     val current = character
@@ -1268,57 +1234,18 @@ fun CharacterDetailScreen(
                             }
                         }
                         isRegistered -> {
-                            // Switching: slot held by someone else ->
-                            // offer the switch (pause, never end)
-                            // before writing. Slot free or already
-                            // active -> write directly.
-                            val activeIds = current.activeCharacterIds
-                                ?: emptyList()
-                            val slotFull = current.relationshipStatus !=
-                                "active" &&
-                                activeIds.isNotEmpty() &&
-                                activeIds.size >=
-                                (current.maxActiveCharacters ?: 1)
-                            if (current.relationshipStatus == "paused") {
+                            // Active pen pals are unlimited on every
+                            // tier: write directly, no switch step.
+                            Button(
+                                onClick = onWriteClick,
+                                modifier = Modifier.fillMaxWidth()
+                                    .height(48.dp)
+                            ) {
                                 Text(
                                     text = stringResource(
-                                        R.string.character_paused_note
-                                    ),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme
-                                        .onSurfaceVariant
+                                        R.string.character_write
+                                    )
                                 )
-                            }
-                            if (slotFull) {
-                                Button(
-                                    onClick = { showSwitchDialog = true },
-                                    modifier = Modifier.fillMaxWidth()
-                                        .height(48.dp)
-                                ) {
-                                    Text(
-                                        text = stringResource(
-                                            if (current.relationshipStatus ==
-                                                "paused"
-                                            ) {
-                                                R.string.character_switch_back
-                                            } else {
-                                                R.string.character_switch
-                                            }
-                                        )
-                                    )
-                                }
-                            } else {
-                                Button(
-                                    onClick = onWriteClick,
-                                    modifier = Modifier.fillMaxWidth()
-                                        .height(48.dp)
-                                ) {
-                                    Text(
-                                        text = stringResource(
-                                            R.string.character_write
-                                        )
-                                    )
-                                }
                             }
                         }
                         else -> {
@@ -1734,12 +1661,24 @@ class WriteLetterViewModel(
                     _notice.value = notice
                     // A failed send can mean the server already holds a
                     // letter we have not cached (e.g. the 409
-                    // unanswered-letter case): pull the timeline so Home
+                    // pull the timeline so Home
                     // shows it with its delivery status + expected reply
                     // time instead of "还没有信". The draft is kept.
                     runCatching { repository.refreshLetters() }
                 }
             _isSending.value = false
+        }
+    }
+
+    fun expedite() {
+        val current = _letter.value ?: return
+        viewModelScope.launch {
+            repository.expediteLetter(current.id)
+                .onSuccess {
+                    _letter.value = it.letter ?: repository.getLetter(current.id)
+                    repository.refreshLetters()
+                }
+                .onFailure { _notice.value = it.userNotice() }
         }
     }
 
@@ -2174,29 +2113,35 @@ class LetterDetailViewModel(
         }
     }
 
+    fun expedite() {
+        val current = _letter.value ?: return
+        viewModelScope.launch {
+            repository.expediteLetter(current.id)
+                .onSuccess {
+                    _letter.value = it.letter ?: repository.getLetter(current.id)
+                    repository.refreshLetters()
+                }
+                .onFailure { _notice.value = it.userNotice() }
+        }
+    }
+
     fun clearNotice() {
         _notice.value = null
     }
 
-    /** The thread for one character (oldest first), for the reply gate:
-     * the server allows the next letter only when no user letter for
-     * this character is still in_transit (409 unanswered_letter). */
+    /** The thread for one character (oldest first). */
     fun thread(characterId: String) = repository.lettersForCharacter(characterId)
 }
 
 /**
- * Whether the "Reply" button on an AI letter's detail page may open the
- * write screen. Mirrors the server's turn-taking rule exactly: one
- * outstanding (in_transit) user letter per character blocks the next
- * send (409 unanswered_letter). A reply still in transit is not
- * reply-able either — it has not been delivered yet.
+ * Whether the "Reply" button may open the write screen. In-transit
+ * letters stay unread until due but never block writing another
+ * letter (daily cap is per account); only an undelivered AI reply
+ * itself is not reply-able.
  */
 fun canReplyToLetter(letter: LetterDto, thread: List<LetterDto>): Boolean {
     if (letter.direction != "ai") return false
-    if (letter.status == "in_transit") return false
-    return thread
-        .filter { it.characterId == letter.characterId }
-        .none { it.direction == "user" && it.status == "in_transit" }
+    return letter.status != "in_transit"
 }
 
 /**
@@ -2531,6 +2476,44 @@ fun LetterDetailScreen(
                     }
                 }
             }
+            if (!received && current.status == "in_transit"
+                && current.expeditedAt == null) {
+                var confirmExpedite by remember(current.id) {
+                    mutableStateOf(false) }
+                OutlinedButton(
+                    onClick = { confirmExpedite = true },
+                    modifier = Modifier.fillMaxWidth().height(48.dp)
+                ) {
+                    Text(text = stringResource(R.string.letter_expedite))
+                }
+                Text(
+                    text = stringResource(R.string.letter_expedite_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (confirmExpedite) {
+                    AlertDialog(
+                        onDismissRequest = { confirmExpedite = false },
+                        title = { Text(stringResource(
+                            R.string.letter_expedite)) },
+                        text = { Text(stringResource(
+                            R.string.letter_expedite_confirm)) },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                confirmExpedite = false
+                                viewModel.expedite()
+                            }) { Text(stringResource(
+                                R.string.letter_expedite)) }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = {
+                                confirmExpedite = false }) {
+                                Text(stringResource(
+                                    R.string.common_cancel)) }
+                        }
+                    )
+                }
+            }
             if (received) {
                 val alreadyRead = (current.userReadAt ?: current.readAt) != null
                 Button(
@@ -2546,11 +2529,8 @@ fun LetterDetailScreen(
                         }
                     )
                 }
-                // ---- Reply: opens the write screen for this character.
-                // Only once the thread is loaded (never decide on the
-                // empty initial list), and only when the turn-taking
-                // rule allows a new letter — otherwise the button stays
-                // disabled with the reason, never a tap-then-error.
+                // Reply opens the write screen; in-transit letters
+                // never block writing within the daily caps.
                 if (threadLoaded) {
                     if (!isRegistered) {
                         Button(
@@ -2591,7 +2571,7 @@ fun LetterDetailScreen(
                                 if (current.status == "in_transit") {
                                     R.string.letter_reply_waiting
                                 } else {
-                                    R.string.err_unanswered_letter
+                                    R.string.letter_reply_waiting
                                 }
                             ),
                             style = MaterialTheme.typography.bodyMedium,

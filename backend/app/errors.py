@@ -48,9 +48,13 @@ ERROR_CODES: dict[str, str] = {
     "member_required_for_early_open": "early opening a pen pal by choice needs a membership",
     "invalid_region": "region country must be ISO alpha-2; state/province max 64 chars",
     "photo_locked": "photo layer not opened for this user yet",
-    "unanswered_letter": "character already has an unanswered letter",
     "daily_send_limit": "daily send cap reached",
-    "active_character_limit": "active-character slot limit reached",
+    "character_daily_limit": "at most 1 letter per day to the same pen pal",
+    "expedite_quota_exceeded": "monthly expedite quota used up",
+    "letter_not_in_transit": "letter is not in transit",
+    "letter_already_expedited": "letter already expedited",
+    "letter_already_due": "reply is already due",
+    "crisis_letter_not_expeditable": "crisis replies are already immediate",
     "relationship_not_found": "no such relationship",
     "relationship_expired": "relationship ended >30 days ago / reconnect window passed",
     "letter_not_found": "no such letter",
@@ -65,6 +69,8 @@ ERROR_CODES: dict[str, str] = {
     "request_too_large": "request body exceeds the size limit",
     # device auth
     "birth_date_required": "new registration requires a birth date (18+ gate); age-only registration is closed",
+    "active_character_limit": "legacy: active pen pals are unlimited; no longer emitted",
+    "unanswered_letter": "legacy: in-transit letters no longer block sending; no longer emitted",
     # legacy codes, kept for old clients / old responses; no longer emitted
     "age_required": "age is required at registration (legacy, no longer emitted)",
     "age_invalid": "age must be an integer between 1 and 120",
@@ -158,11 +164,9 @@ ERROR_CODES: dict[str, str] = {
 # substrings of the *existing* detail texts — do not change the detail
 # texts to match these; change these if a detail text ever changes.
 _DETAIL_RULES: list[tuple[str, str]] = [
-    ("active character limit reached", "active_character_limit"),
     ("reconnect window (30 days) has passed", "relationship_expired"),
     ("this relationship ended more than 30 days ago", "relationship_expired"),
     ("daily send limit reached", "daily_send_limit"),
-    ("unanswered letter", "unanswered_letter"),
     ("character is locked", "character_locked"),
     ("letter is empty", "letter_empty"),
     ("must be at most 2000", "letter_too_long"),

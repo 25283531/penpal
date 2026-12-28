@@ -167,7 +167,7 @@ def test_google_verify_grants_tier_and_acknowledges(monkeypatch):
     assert database.get_device(device_id)["plan"] == "premium"
     r = client.get("/api/v1/membership/status", headers=_auth(tok))
     assert r.json()["plan"] == "premium"
-    assert r.json()["daily_send_cap"] == 5
+    assert r.json()["daily_send_cap"] == 3
 
 
 def test_google_token_stored_only_as_hash(monkeypatch):

@@ -8,8 +8,8 @@ import org.junit.Test
 /**
  * The "Reply" button gate on an AI letter's detail page
  * (canReplyToLetter in LettersScreen.kt). It mirrors the server's
- * turn-taking rule: one outstanding (in_transit) user letter per
- * character blocks the next send (409 unanswered_letter).
+ * rule: in-transit user letters stay unread until due but never
+ * block writing another letter.
  */
 class LetterReplyTest {
 
@@ -49,22 +49,21 @@ class LetterReplyTest {
     }
 
     @Test
-    fun deliveredAiReply_outstandingUserLetter_cannotReply() {
-        // The thread's newest letter is a user letter still waiting
-        // for its reply: the round is not over yet.
+    fun deliveredAiReply_outstandingUserLetter_canReply() {
+        // A newer user letter is still in transit/unread; writing
+        // again is allowed (daily cap is per account).
         val oldReply = letter(2, "ai", "delivered")
         val thread = listOf(
             letter(1, "user", "replied"),
             oldReply,
             letter(3, "user", "in_transit")
         )
-        assertFalse(canReplyToLetter(oldReply, thread))
+        assertTrue(canReplyToLetter(oldReply, thread))
     }
 
     @Test
     fun deliveredAiReply_otherCharacterOutstanding_doesNotBlock() {
-        // An outstanding letter to another character is irrelevant:
-        // turn-taking is per character.
+        // Outstanding letters never block.
         val reply = letter(2, "ai", "delivered")
         val thread = listOf(
             letter(1, "user", "replied"),

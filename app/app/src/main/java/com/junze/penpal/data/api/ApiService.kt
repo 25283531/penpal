@@ -231,12 +231,6 @@ data class PrivacyDto(
 
 // ---------- Characters (exists in M0) ----------
 
-data class SwitchRelationshipDto(
-    val characterId: String? = null,
-    val status: String? = null,
-    val pausedCharacterIds: List<String>? = null,
-    val note: String? = null
-)
 
 data class CharacterPhotoDto(
     val photoUrl: String? = null,
@@ -332,8 +326,7 @@ data class CharacterDto(
      * established contact, or an existing unlock. Null on an old
      * backend, where [unlocked] is the gate. */
     val canWrite: Boolean? = null,
-    /** Switching: "active" (holds a slot) / "paused" (switched away,
-     * letters kept, switch back anytime) / "ended" / null. */
+    /** "active" (unlimited) / legacy "paused" / "ended" / null. */
     val relationshipStatus: String? = null,
     /** Who currently holds the active slot(s). */
     val activeCharacterIds: List<String>? = null,
@@ -400,6 +393,7 @@ data class LetterDto(
     val status: String? = null,
     /** "YYYY-MM-DD" — when the reply is due (account first letter: about a minute). */
     val replyDueAt: String? = null,
+    val expeditedAt: String? = null,
     val isFirst: Boolean? = null,
     val aiGenerated: Boolean? = null,
     val aiLabel: String? = null,
@@ -441,6 +435,7 @@ data class ReadLetterResponse(
     val text: String,
     val status: String? = null,
     val replyDueAt: String? = null,
+    val expeditedAt: String? = null,
     val isFirst: Boolean? = null,
     val aiGenerated: Boolean? = null,
     val aiLabel: String? = null,
@@ -498,6 +493,12 @@ data class ProcessDueResponse(
 
 // ---------- Membership / points / unlocks (exist in M0) ----------
 
+data class ExpediteResponse(
+    val letterId: Int? = null,
+    val expediteRemaining: Int? = null,
+    val letter: LetterDto? = null
+)
+
 data class MembershipStatusDto(
     /** "free" | "member" | "premium". */
     val plan: String,
@@ -509,6 +510,11 @@ data class MembershipStatusDto(
     val replyIntervalDays: Int? = null,
     /** Member: open any locked pen pal early, by choice. */
     val canChooseOpen: Boolean? = null,
+    val archiveTickets: Int? = null,
+    val archiveTicketCap: Int? = null,
+    val expeditePerMonth: Int? = null,
+    val expediteUsed: Int? = null,
+    val expediteRemaining: Int? = null,
     /** Premium: every pen pal open. */
     val allCharactersOpen: Boolean? = null,
     val priceMemberCny: Double? = null,
@@ -584,7 +590,7 @@ data class EntitlementDto(
     val autoRenew: Boolean? = null,
     /** Verify response only: Play acknowledgement done server-side. */
     val acknowledged: Boolean? = null,
-    /** P2 unlock benefits, distinct from maxActiveCharacters. */
+    /** P2 unlock benefits, maxActiveCharacters null = unlimited. */
     val canChooseOpen: Boolean? = null,
     val allCharactersOpen: Boolean? = null,
     val maxActiveCharacters: Int? = null
@@ -780,6 +786,12 @@ interface ApiService {
         @Path("id") id: Int
     ): LetterDto
 
+    @POST("letters/{id}/expedite")
+    suspend fun expediteLetter(
+        @Header("Authorization") token: String,
+        @Path("id") id: Int
+    ): ExpediteResponse
+
     @POST("letters/{id}/read")
     suspend fun markLetterRead(
         @Header("Authorization") token: String,
@@ -815,8 +827,9 @@ interface ApiService {
     @GET("unlocks")
     suspend fun getUnlocks(@Header("Authorization") token: String): UnlocksDto
 
-    /** Member early-open by choice: opens one locked pen pal now,
-     * permanently. Free accounts get 403
+    /** Member choice: opens one archive pen pal (3 per 30 days;
+     * permanent once written to, re-locks unwritten after expiry).
+     * Free accounts get 403
      * member_required_for_early_open. Returns the character. */
     @POST("unlocks/{character_id}/open")
     suspend fun openCharacter(
@@ -824,13 +837,6 @@ interface ApiService {
         @Path("character_id") characterId: String
     ): CharacterDto
 
-    /** Switch the active pen pal: the previous one is paused (never
-     * ended), all letters kept. Returns the relationship row. */
-    @POST("relationships/{character_id}/switch")
-    suspend fun switchRelationship(
-        @Header("Authorization") token: String,
-        @Path("character_id") characterId: String
-    ): SwitchRelationshipDto
 
     // ---- Monthly issues ----
 

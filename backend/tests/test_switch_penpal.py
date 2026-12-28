@@ -153,17 +153,18 @@ def test_account_first_fast_then_switching_does_not_reset():
     assert r.status_code == 429, r.text
     assert r.json()["code"] == "daily_send_limit"
 
-    # Switch to UK01: US01 pauses, letters kept.
+    # Legacy switch endpoint activates UK01 WITHOUT pausing US01:
+    # active pen pals are unlimited.
     r = client.post("/api/v1/relationships/UK01/switch",
                     headers=_auth(tok))
     assert r.status_code == 200, r.text
     assert r.json()["status"] == "active"
-    assert r.json()["paused_character_ids"] == ["US01"]
-    assert database.get_relationship(device_id, "US01")["status"] == "paused"
+    assert r.json()["paused_character_ids"] == []
+    assert database.get_relationship(device_id, "US01")["status"] == "active"
     thread = client.get("/api/v1/letters?character_id=US01",
                         headers=_auth(tok))
     assert thread.status_code == 200
-    assert len(thread.json()) == 1  # preserved while paused
+    assert len(thread.json()) == 1  # preserved
 
     # Next day (backdate yesterday's send): first letter to UK01 is
     # NOT fast — free cadence +3 days, switching reset nothing.
@@ -176,16 +177,15 @@ def test_account_first_fast_then_switching_does_not_reset():
     assert r.json()["is_first"] is True  # first to this character
     assert _due_hours(r.json()) > 48  # but ~3 days, not ~1 minute
 
-    # Switch back to US01 anytime (no 30-day window on paused).
     r = client.post("/api/v1/relationships/US01/switch",
                     headers=_auth(tok))
     assert r.status_code == 200, r.text
-    assert r.json()["paused_character_ids"] == ["UK01"]
+    assert r.json()["paused_character_ids"] == []
     chars = {c["id"]: c for c in
              client.get("/api/v1/characters", headers=_auth(tok)).json()}
     assert chars["US01"]["relationship_status"] == "active"
-    assert chars["UK01"]["relationship_status"] == "paused"
-    assert chars["US01"]["active_character_ids"] == ["US01"]
+    assert chars["UK01"]["relationship_status"] == "active"
+    assert chars["US01"]["active_character_ids"] == ["UK01", "US01"]
 
 
 def test_ari_location_and_no_production_text_in_about():
@@ -366,7 +366,8 @@ def test_switch_allowed_archive_premium_ticket_and_communicated():
             " WHERE id = 'US02'")
     r = _switch(tok3, "US02")
     assert r.status_code == 200, r.text
-    assert r.json()["paused_character_ids"] == ["US01"]
+    assert r.json()["paused_character_ids"] == []
+    assert database.get_relationship(dev3, "US01")["status"] == "active"
 
 
 def test_first_letter_urgent_survives_second_send(monkeypatch):
@@ -597,3 +598,175 @@ def test_account_first_backfill_runs_once():
     database._migrate_columns()
     second = database.get_letter(device_id, ids[1])
     assert second["is_account_first"] == 0
+
+
+def test_unlimited_active_and_premium_daily_rules():
+    tok, device_id = _registered(
+        f"unlimited-{uuid.uuid4().hex[:8]}@example.com")
+    _subscribe_premium(device_id)
+    # Premium: 3/day across recipients, max 1/day to same pen pal.
+    # First letter today (not account-first after backdating below
+    # is covered separately) — here account first is ~1 minute.
+    assert _send(tok, "US01").status_code == 201
+    r = _send(tok, "US01")
+    assert r.status_code == 429
+    assert r.json()["code"] == "character_daily_limit"
+    assert _send(tok, "UK01").status_code == 201
+    assert _send(tok, "CA01").status_code == 201
+    r = _send(tok, "AU01")
+    assert r.status_code == 429
+    assert r.json()["code"] == "daily_send_limit"
+    for cid in ("AU01", "SG01", "AI01", "US02"):
+        assert database.start_relationship(
+            device_id, cid)["status"] == "active"
+    assert database.active_relationship_count(device_id) >= 7
+    status = client.get("/api/v1/membership/status",
+                        headers=_auth(tok)).json()
+    assert status["max_active_characters"] is None
+    assert status["daily_send_cap"] == 3
+    assert status["expedite_per_month"] == 2
+
+
+def test_free_daily_letter_while_previous_in_transit_unread():
+    tok, device_id = _registered(
+        f"intransit-{uuid.uuid4().hex[:8]}@example.com")
+    assert _send(tok, "US01", "第一封。").status_code == 201
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE letters SET created_at = datetime('now', '-1 day')"
+            " WHERE device_id = ?", (device_id,))
+    r = _send(tok, "US01", "第二封，第一封还在路上。")
+    assert r.status_code == 201, r.text
+    assert _due_hours(r.json()) > 48  # free +3 days
+    thread = client.get("/api/v1/letters?character_id=US01",
+                        headers=_auth(tok)).json()
+    assert [x["status"] for x in thread] == ["in_transit", "in_transit"]
+
+
+def test_points_archive_hint_and_admin_character_queue():
+    tok, device_id = _registered(
+        f"points-{uuid.uuid4().hex[:8]}@example.com")
+    _set_issues((-2, _PAST), (0, _CURRENT))
+    body = client.get("/api/v1/characters/US02",
+                      headers=_auth(tok)).json()
+    assert body["issue_status"] == "archive"
+    assert body["open_paths"]["points_threshold"] == 100
+    assert body["open_paths"]["archive_redeem"] is True
+    # Admin-added pen pals join the points queue after the seed 15.
+    database.create_character({
+        "id": "ZZ01", "name": "新笔友", "age": 30,
+        "gender": "女", "occupation": "教师", "writing_style": "平实", "city": "测试市", "country": "CN",
+        "personality": "温和", "life_history": "普通生活。",
+        "boundaries": "知己", "motto": "慢慢来",
+        "name_en": "New", "occupation_en": "Teacher",
+        "city_en": "Test", "personality_en": "Calm",
+        "life_history_en": "Ordinary.", "boundaries_en": "Confidant",
+        "motto_en": "Slowly"})
+    queue = database.points_unlock_queue()
+    assert queue[-1] == "ZZ01"
+    assert database.points_unlock_threshold(len(queue) - 1) == 1700
+    with database.connect() as conn:
+        conn.execute("DELETE FROM characters WHERE id = 'ZZ01'")
+
+
+def test_downgrade_points_permanent_choice_relocks_unwritten():
+    tok, device_id = _registered(
+        f"downgrade-{uuid.uuid4().hex[:8]}@example.com")
+    database.grant_unlock(device_id, "US02", "points_or_referral")
+    database.grant_unlock(device_id, "US03", "member_choice")
+    database.grant_unlock(device_id, "US04", "member_choice")
+    database.create_user_letter(
+        device_id, "US04", "写过了。", "2026-12-27T00:00:00+00:00",
+        True, status="replied")
+    free = database.unlocked_character_ids(device_id, "free")
+    assert "US02" in free       # points ticket permanent
+    assert "US03" not in free   # choice unwritten re-locks
+    assert "US04" in free       # choice written-to permanent
+
+
+def _subscribe_member(device_id):
+    database.upsert_subscription(
+        device_id=device_id, platform="google",
+        product_id="penpal_member_monthly", tier="member",
+        purchase_token_hash=hashlib.sha256(
+            f"member-{device_id}".encode()).hexdigest(),
+        original_transaction_id=None, status="active",
+        expires_at=(datetime.now(timezone.utc)
+                    + timedelta(days=30)).isoformat(),
+        auto_renew=True)
+    assert billing.current_tier(device_id) == "member"
+
+
+def test_member_two_per_day_and_expedite_once_month():
+    tok, device_id = _registered(
+        f"member-{uuid.uuid4().hex[:8]}@example.com")
+    _subscribe_member(device_id)
+    r1 = _send(tok, "US01")
+    assert r1.status_code == 201, r1.text
+    # Account first already due ~1min: expedite refused, no quota burn.
+    r = client.post(f"/api/v1/letters/{r1.json()['id']}/expedite",
+                    headers=_auth(tok))
+    assert r.status_code == 409
+    r2 = _send(tok, "UK01")
+    assert r2.status_code == 201, r2.text
+    assert 20 < _due_hours(r2.json()) < 28  # member +1 day
+    r = _send(tok, "CA01")
+    assert r.status_code == 429
+    assert r.json()["code"] == "daily_send_limit"
+    # Expedite second letter: due now, quota 1/month consumed.
+    r = client.post(f"/api/v1/letters/{r2.json()['id']}/expedite",
+                    headers=_auth(tok))
+    assert r.status_code == 200, r.text
+    assert r.json()["expedite_remaining"] == 0
+    assert r.json()["letter"]["expedited_at"]
+    r = client.post(f"/api/v1/letters/{r2.json()['id']}/expedite",
+                    headers=_auth(tok))
+    assert r.status_code == 409  # already expedited/due, no double burn
+    status = client.get("/api/v1/membership/status",
+                        headers=_auth(tok)).json()
+    assert status["daily_send_cap"] == 2
+    assert status["archive_tickets"] == 1
+    assert status["expedite_remaining"] == 0
+
+
+def test_premium_first_today_12h_and_expedite_two():
+    tok, device_id = _registered(
+        f"prem12-{uuid.uuid4().hex[:8]}@example.com")
+    _subscribe_premium(device_id)
+    # Burn account-first yesterday.
+    assert _send(tok, "US01").status_code == 201
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE letters SET created_at = datetime('now', '-1 day')"
+            " WHERE device_id = ?", (device_id,))
+    r1 = _send(tok, "UK01")
+    assert r1.status_code == 201, r1.text
+    assert 11 < _due_hours(r1.json()) < 13  # premium first today 12h
+    r2 = _send(tok, "CA01")
+    assert 20 < _due_hours(r2.json()) < 28  # later today +1 day
+    for letter in (r1.json(), r2.json()):
+        r = client.post(f"/api/v1/letters/{letter['id']}/expedite",
+                        headers=_auth(tok))
+        assert r.status_code == 200, r.text
+    r3 = _send(tok, "AU01")
+    assert r3.status_code == 201
+    r = client.post(f"/api/v1/letters/{r3.json()['id']}/expedite",
+                    headers=_auth(tok))
+    assert r.status_code == 429
+    assert r.json()["code"] == "expedite_quota_exceeded"
+
+
+def test_archive_ticket_accrual_cap_two():
+    tok, device_id = _registered(
+        f"ticket-{uuid.uuid4().hex[:8]}@example.com")
+    _subscribe_member(device_id)
+    state = database.entitlement_state(device_id, "member")
+    assert state["archive_tickets"] == 1  # first ticket immediate
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE entitlement_state SET ticket_anchor_at = ?"
+            " WHERE device_id = ?",
+            ((datetime.now(timezone.utc)
+              - timedelta(days=95)).isoformat(), device_id))
+    state = database.entitlement_state(device_id, "member")
+    assert state["archive_tickets"] == 2  # cap, no banking beyond

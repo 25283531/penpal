@@ -142,7 +142,7 @@ def test_membership_status_no_subscription_is_free():
     assert body["platform"] is None
     assert body["expires_at"] is None
     assert body["auto_renew"] is False
-    assert body["max_active_characters"] == 1
+    assert body["max_active_characters"] is None  # unlimited
     assert body["daily_send_cap"] == 1
     assert body["reply_interval_days"] == 3
     # No fake phase/prices: prices live in the stores only.
@@ -205,7 +205,7 @@ def test_characters_seed_21_intl_default_six_locked_rest():
     assert BY_ID["US01"]["life_history"] not in ctx
 
 
-# ---------- letters: send, turn-taking, daily cap, 2000-char limit ----------
+# ---------- letters: send, in-transit, daily cap, 2000-char limit ----------
 
 def test_send_letter_first_letter_same_day():
     tok, _device_id = _registered("send@example.com")
@@ -222,11 +222,11 @@ def test_send_letter_first_letter_same_day():
     r = client.get("/api/v1/points", headers=_auth(tok))
     assert r.json()["points"] == 2
 
-    # turn-taking: a second letter to US01 while one is outstanding -> 409
+    # In-transit letters do not block writing; the per-account
+    # daily cap does (free = 1/day, any recipient).
     r = _send(tok, "US01", "再写一封。")
-    assert r.status_code == 409, r.text
-
-    # daily cap: even to a DIFFERENT character, after 1 send today -> 429
+    assert r.status_code == 429, r.text
+    assert r.json()["code"] == "character_daily_limit"
     r = _send(tok, "UK01", "你好。")
     assert r.status_code == 429, r.text
 
@@ -259,22 +259,20 @@ def test_premium_can_send_to_more_characters_same_day():
     for cid in ("US01", "UK01"):
         r = _send(tok, cid, f"你好，{cid}，我是新笔友。")
         assert r.status_code == 201, r.text
-    # free tier would have been capped at 1; premium cap is 5
+    # premium cap is 3/day
     r = client.get("/api/v1/membership/status", headers=_auth(tok))
-    assert r.json()["daily_send_cap"] == 5
-    assert r.json()["max_active_characters"] == 5
+    assert r.json()["daily_send_cap"] == 3
+    assert r.json()["max_active_characters"] is None
 
 
-def test_second_character_blocked_while_one_active_free():
+def test_second_character_allowed_while_one_active_free():
     tok, device_id = _registered("slot@example.com")
     r = _send(tok, "US01", "你好。")
     assert r.status_code == 201
-    # The daily cap (1) already blocks a second send today; to test the
-    # slot rule itself, end US01 and try UK01 tomorrow's cap via DB date
-    # manipulation is covered by the cap test — here check the slot
-    # error path directly at the database layer:
-    with pytest.raises(ValueError):
-        database.start_relationship(device_id, "UK01", max_active=1)
+    # Unlimited active pen pals: starting another never raises.
+    rel = database.start_relationship(device_id, "UK01")
+    assert rel["status"] == "active"
+    assert database.active_relationship_count(device_id) == 2
 
 
 # ---------- reply scheduling: first same day, then free 3 days ----------

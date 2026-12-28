@@ -1,6 +1,7 @@
 package com.junze.penpal.data.repository
 
 import android.graphics.BitmapFactory
+import com.junze.penpal.data.api.ExpediteResponse
 import com.junze.penpal.data.api.ActivityDto
 import com.junze.penpal.data.api.ApiClient
 import com.junze.penpal.data.api.ApiService
@@ -442,6 +443,9 @@ class PenpalRepository(
 
     suspend fun getLetter(id: Int): LetterDto? = db.letterDao().getById(id)?.toDto()
 
+    suspend fun expediteLetter(id: Int): Result<ExpediteResponse> =
+        withToken { api.expediteLetter(it, id) }
+
     suspend fun markLetterRead(id: Int): Result<ReadLetterResponse> =
         withAuth { api, header ->
             api.markLetterRead(header, id).also { updated ->
@@ -502,7 +506,7 @@ class PenpalRepository(
         withAuth { api, header -> api.getUnlocks(header) }
 
     /** Member early-open by choice (P2): opens one locked pen pal
-     * now, permanently, and refreshes the cached character row. */
+     * now and refreshes the cached character row. */
     suspend fun openCharacter(characterId: String): Result<CharacterDto> =
         withAuth { api, header ->
             api.openCharacter(header, characterId).also { opened ->
@@ -510,14 +514,6 @@ class PenpalRepository(
             }
         }
 
-    /** Switch active pen pal (previous one pauses, letters kept),
-     * then refresh the cached roster so statuses are current. */
-    suspend fun switchRelationship(characterId: String): Result<*> =
-        withAuth { api, header ->
-            api.switchRelationship(header, characterId).also {
-                runCatching { refreshCharacters() }
-            }
-        }
 
     /** Set the account postmark region (country + province/state). */
     suspend fun updateRegion(

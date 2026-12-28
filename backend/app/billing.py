@@ -165,12 +165,14 @@ def _entitlement_from_rows(
             "tier": best["tier"],
             "plan": best["tier"],
             "entitled": True,
-            # P2 unlock benefits, distinct from max_active_characters
-            # (simultaneous relationships): member may open any pen
-            # pal early by choice; premium has everyone open.
+            # Unlock benefits; max_active_characters null = unlimited:
+            # member may open archive pen pals by choice (3/30d);
+            # premium has everyone open.
             "can_choose_open": tier["can_choose_open"],
             "all_characters_open": tier["all_characters_open"],
             "max_active_characters": tier["max_active_characters"],
+            "daily_send_cap": tier["daily_send_cap"],
+            "expedite_per_month": tier["expedite_per_month"],
             "status": best["status"],
             "product_id": best["product_id"],
             "platform": best["platform"],
@@ -185,6 +187,8 @@ def _entitlement_from_rows(
         "can_choose_open": False,
         "all_characters_open": False,
         "max_active_characters": tier_for("free")["max_active_characters"],
+        "daily_send_cap": tier_for("free")["daily_send_cap"],
+        "expedite_per_month": 0,
         "status": latest["status"] if latest else "none",
         "product_id": latest["product_id"] if latest else None,
         "platform": latest["platform"] if latest else None,
