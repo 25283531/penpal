@@ -10,6 +10,12 @@ Round 2 (ChatGPT P2): targeted ON CONFLICT(device_id) DO NOTHING
 instead of INSERT OR IGNORE, so non-device_id constraint errors
 still raise; barrier-synchronised concurrency; first-writer-wins
 birth_date semantics pinned by test.
+
+Round 3 (ChatGPT P2): a start barrier alone does not prove every
+thread observed the device as missing before any INSERT. The
+deterministic test below wraps get_device so all initial lookups
+must return None and rendezvous before any thread may proceed to
+the INSERT; only then are they released together.
 """
 import os
 import sqlite3
@@ -74,6 +80,59 @@ def test_concurrent_get_or_create_same_device():
     assert len(results) == 8
     assert {r["device_id"] for r in results} == {"race-dev-1"}
     assert _device_count("race-dev-1") == 1
+
+
+def test_all_threads_observe_missing_before_insert(monkeypatch):
+    """Deterministic check-then-insert race (ChatGPT round-3 P2).
+
+    Wrap database.get_device: the first N lookups for the target
+    device (one initial existence check per thread) must each
+    observe None and then block on a barrier. No thread can reach
+    its INSERT until every thread has completed that initial
+    lookup, so all N threads are guaranteed to enter the insert
+    path believing the device does not exist -- the exact
+    production interleaving. Later lookups (the post-insert
+    re-read inside get_or_create_device) pass through unwrapped.
+    """
+    n = 8
+    device_id = "race-dev-deterministic"
+    real_get_device = database.get_device
+    initial_barrier = threading.Barrier(n)
+    lock = threading.Lock()
+    state = {"initial_lookups": 0, "observed_missing": 0}
+
+    def gated_get_device(queried_id):
+        if queried_id != device_id:
+            return real_get_device(queried_id)
+        with lock:
+            state["initial_lookups"] += 1
+            is_initial = state["initial_lookups"] <= n
+        if not is_initial:
+            # Post-insert re-read: winner row must be visible.
+            return real_get_device(queried_id)
+        result = real_get_device(queried_id)
+        assert result is None, (
+            "initial lookup must observe the device as missing; "
+            f"got {result!r} -- the race window was not reproduced")
+        with lock:
+            state["observed_missing"] += 1
+        # Hold every thread here until all N initial lookups have
+        # returned None; only then may any thread proceed to INSERT.
+        initial_barrier.wait(timeout=10)
+        return result
+
+    monkeypatch.setattr(database, "get_device", gated_get_device)
+    results, errors = _run_concurrently([
+        lambda: database.get_or_create_device(
+            device_id, birth_date="1990-01-01")
+        for _ in range(n)
+    ])
+
+    assert errors == []
+    assert state["observed_missing"] == n
+    assert len(results) == n
+    assert {r["device_id"] for r in results} == {device_id}
+    assert _device_count(device_id) == 1
 
 
 def test_auth_device_concurrent_post_idempotent():
