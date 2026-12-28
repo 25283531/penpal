@@ -2655,8 +2655,12 @@ def get_or_create_device(
             "age-only registration is no longer accepted"
         )
     with connect() as conn:
+        # OR IGNORE: concurrent first-time registrations of the same
+        # device_id (app double-launch / network retry hitting
+        # /auth/device twice) must be idempotent — the loser returns
+        # the winner's row below instead of a UNIQUE-constraint 500.
         conn.execute(
-            "INSERT INTO devices (device_id, age, minor_mode, plan, emergency_contact,"
+            "INSERT OR IGNORE INTO devices (device_id, age, minor_mode, plan, emergency_contact,"
             " birth_date, token_version, created_at)"
             " VALUES (?, ?, ?, 'free', ?, ?, 0, ?)",
             (
