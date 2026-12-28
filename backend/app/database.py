@@ -2655,10 +2655,22 @@ def get_or_create_device(
             "age-only registration is no longer accepted"
         )
     with connect() as conn:
+        # ON CONFLICT(device_id) DO NOTHING: concurrent first-time
+        # registrations of the same device_id (app double-launch /
+        # network retry hitting /auth/device twice) must be
+        # idempotent — the loser returns the winner's row below
+        # instead of a UNIQUE-constraint 500. Targeted conflict
+        # handling (not OR IGNORE) so any OTHER constraint error
+        # (future CHECK/UNIQUE/NOT NULL) still raises instead of
+        # being silently swallowed as a fake idempotent success.
+        # First writer wins for birth_date/age: later concurrent
+        # callers get the winner's row untouched, same as the
+        # existing-device early return above.
         conn.execute(
             "INSERT INTO devices (device_id, age, minor_mode, plan, emergency_contact,"
             " birth_date, token_version, created_at)"
-            " VALUES (?, ?, ?, 'free', ?, ?, 0, ?)",
+            " VALUES (?, ?, ?, 'free', ?, ?, 0, ?)"
+            " ON CONFLICT(device_id) DO NOTHING",
             (
                 device_id, age, minor_mode,
                 encrypt_text(emergency_contact) if emergency_contact else None,
