@@ -3,11 +3,12 @@
 Slow letters with virtual pen pals (知己 confidants, never lovers):
 a user writes a text-only letter (max 2000 chars) to a character;
 the character replies once, on a schedule — account first letter in about a minute,
-then free every 3 days / member+premium daily (account-level:
-switching pen pals resets neither). One outstanding letter
-per character (turn-taking); daily send cap per user per day (free/
-member 1, premium 5) — reaching the cap blocks further sends that day
-even to a different character.
+then free 3 days / member 1 day / premium first-of-day 12 hours
+(account-level). Unlimited active pen pals; daily caps free 1 /
+member 2 / premium 3, at most 1/day to the same pen pal. In-transit
+letters stay unread until due and never block sending within caps.
+Member archive ticket 1/30 days (hold max 2), premium archive
+unlimited; expedite member 1/month, premium 2/month.
 
 Email registration takes a birth date (strict YYYY-MM-DD) and
 refuses anyone under 18 on the day of registration (age_under_18);
@@ -595,10 +596,8 @@ def _device_plan(device_id: str) -> tuple[dict, dict]:
 
 def _write_eligibility(device_id: str, char: dict, plan: str) -> dict:
     """The ONE server-side write gate, shared by sending a letter
-    and switching the active pen pal (review P1): a switch target
-    must be exactly as writable as a send target, or switching
-    could pause the current pen pal for someone the user cannot
-    actually write to.
+    and the legacy switch endpoint: its target must be exactly as
+    writable as a send target. Active pen pals are unlimited.
 
     Writable means any of: an established contact (communicated,
     permanent), an existing unlock ticket / premium access
@@ -645,7 +644,7 @@ def _require_write_eligible(device_id: str, char: dict, plan: str,
             403, "character_not_in_current_issue",
             "this pen pal is not in the current issue; redeem a past "
             "issue pen pal with points, an invitation milestone, "
-            "member choice, or premium before writing",
+            "a member archive ticket, or premium before writing",
             extra=extra)
     return eligibility
 
@@ -653,8 +652,8 @@ def _require_write_eligible(device_id: str, char: dict, plan: str,
 def _unlock_context(device_id: str) -> dict:
     """Everything the character list / detail needs to explain, per
     pen pal, whether they are open and exactly how they open (P2):
-    points queue (15 tiers cover everyone), referral acceleration,
-    member choice, premium all-open, already-communicated never
+    points queue (covers every non-default pen pal), referral acceleration,
+    member archive tickets, premium all-open, communicated never
     re-locks. One computation per request, shared by all 21 rows."""
     plan = billing.current_tier(device_id)
     tier = tier_for(plan)
@@ -674,14 +673,15 @@ def _unlock_context(device_id: str) -> dict:
         "points": points,
         "referral_count": refs,
         "member_choice_remaining":
-            database.member_choice_remaining(device_id),
+            database.entitlement_state(device_id, plan)["archive_tickets"],
+        "entitlement": database.entitlement_state(device_id, plan),
         "reply_counts": database.reply_counts_by_character(device_id),
         "sent_photos": database.sent_photos_by_character(device_id),
         # Monthly issue: per-character current/grace/archive state
         # from the server clock (unified Asia/Shanghai).
         "issue_status": database.issue_status_by_character(),
-        # Switching: per-character relationship status + who holds
-        # the active slot(s) right now.
+        # Per-character relationship status (active is unlimited;
+        # legacy paused rows reactivate on write).
         "relationships": {
             r["character_id"]: r["status"]
             for r in database.list_relationships(
@@ -705,12 +705,9 @@ def _character_unlock_fields(char: dict, ctx: dict) -> dict:
         source = "communicated"
     else:
         source = None
-    # Member-choice availability must reflect the actual quota
-    # (review round 2): a member with no choice opens left in the
-    # rolling 30 days cannot open now, and an already-open pen pal
-    # needs no choice at all. Premium is never limited by the
-    # member quota (in practice premium has everyone open already,
-    # so `unlocked` is what turns this off there).
+    # Member archive-ticket availability: 1 ticket / 30 days of
+    # membership, hold at most 2; spend 1 for a permanent redeem.
+    # Premium archive is unlimited.
     remaining = ctx.get("member_choice_remaining")
     issue = ctx.get("issue_status", {}).get(cid) or {}
     issue_status = issue.get("issue_status", "unpublished")
@@ -730,9 +727,8 @@ def _character_unlock_fields(char: dict, ctx: dict) -> dict:
             unlocked and not premium_only_unpublished) or (
             issue_status in ("current", "grace")
             and char.get("listing_status") not in ("draft", "retired")))
-    # Choice tickets only redeem archive pen pals: current/grace
-    # listing already grants write access, so offering a choice
-    # there would burn member quota for nothing (review P2).
+    # Tickets only redeem archive pen pals: current/grace listing
+    # already grants writing, so spending there would waste a ticket.
     member_choice_available = bool(
         not unlocked
         and issue_status == "archive"
@@ -740,15 +736,16 @@ def _character_unlock_fields(char: dict, ctx: dict) -> dict:
         and ctx["tier"]["can_choose_open"]
         and (ctx["plan"] == "premium"
              or (remaining is not None and remaining > 0)))
-    queue_index = UNLOCK_ORDER.index(cid) if cid in UNLOCK_ORDER else None
+    queue = database.points_unlock_queue()
+    queue_index = queue.index(cid) if cid in queue else None
     entitled_n = len(ctx["entitled"])
     points_threshold = None
     points_remaining = None
-    if queue_index is not None and queue_index < len(
-            database.POINTS_UNLOCK_THRESHOLDS):
-        # Points tier that would cover this queue position on points
-        # alone (referrals may reach it sooner).
-        points_threshold = database.POINTS_UNLOCK_THRESHOLDS[queue_index]
+    if (queue_index is not None and issue_status == "archive"
+            and not can_write):
+        # Points redeem archive pen pals only; current/grace listing
+        # already grants writing, so no points hint there.
+        points_threshold = database.points_unlock_threshold(queue_index)
         points_remaining = max(0, points_threshold - ctx["points"])
     return {
         "unlocked": unlocked,
@@ -772,13 +769,15 @@ def _character_unlock_fields(char: dict, ctx: dict) -> dict:
             "points_remaining": points_remaining,
             "queue_position": (
                 max(0, queue_index - entitled_n + 1)
-                if queue_index is not None and not unlocked else None),
+                if queue_index is not None and issue_status == "archive"
+                and not can_write else None),
             "member_choice": member_choice_available,
             "member_choice_remaining": remaining,
+            "archive_tickets": remaining,
+            "archive_ticket_cap": database.ARCHIVE_TICKET_CAP,
             "premium_all_open": bool(ctx["tier"]["all_characters_open"]),
             # Archive redeem paths are the existing unlock paths:
-            # points/referral tickets (permanent), member choice
-            # (re-locks uncommunicated after expiry), premium access.
+            # points/referral/member tickets (permanent), premium.
             "archive_redeem": bool(
                 issue_status == "archive" and not can_write),
         },
@@ -895,6 +894,7 @@ def _public_letter(letter: dict, plan: str = "free") -> dict:
         "recipient_country": letter.get("recipient_country"),
         "status": letter["status"],
         "reply_due_at": letter.get("reply_due_at"),
+        "expedited_at": letter.get("expedited_at"),
         "expected_reply_at": exp_reply,
         "delivery_stage": stage,
         "delivery_stage_text": stage_text,
@@ -1795,7 +1795,7 @@ def archive_issues(lang: str | None = None,
 def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
     # Sensitive-phrase gate runs BEFORE every business-rule
     # rejection: if this letter is refused (anonymous, unanswered
-    # letter, daily cap, locked character, slot limit), the error
+    # letter, daily caps, locked character), the error
     # response still carries crisis_resources so help information
     # reaches the user. The dual-model intent adjudication runs
     # only after all business rules pass (below), so a refused
@@ -1837,13 +1837,11 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
         raise ApiError(404, "character_not_found", "character not found", extra=crisis_extra)
     device, tier = _device_plan(device_id)
     # Server-enforced monthly-issue write gate (never client-only),
-    # shared verbatim with the switch endpoint.
+    # shared with the legacy switch endpoint.
     _require_write_eligible(
         device_id, char, device["plan"], extra=crisis_extra)
 
-    # Fast-path business-rule checks (turn-taking first, so a
-    # double-send to the same character gets the specific 409, not
-    # the generic daily-cap 429). These are NOT the enforcement —
+    # Fast-path daily-cap check. This is NOT the enforcement —
     # concurrent requests can all pass them — they exist so an
     # ordinary refusal happens before crisis adjudication (a refused
     # letter's text is never sent to the judges) and with the exact
@@ -1852,22 +1850,21 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
     # every rule and inserts in one BEGIN IMMEDIATE transaction
     # (prelaunch A2); a race loser is rejected there with the same
     # codes.
-    # 1. Turn-taking: one outstanding letter per character.
-    if database.outstanding_letter(device_id, character_id):
+    # Same pen pal: at most 1 letter/day on every tier.
+    if database.count_today_sends_to(device_id, character_id) >= 1:
         raise ApiError(
-            409, "unanswered_letter",
-            "this character has an unanswered letter; wait for the reply before writing again",
-            extra=crisis_extra,
-        )
-    # 2. Daily send cap (per user per day, not per character).
+            429, "character_daily_limit",
+            "at most 1 letter per day to the same pen pal",
+            extra=crisis_extra)
+    # Daily send cap per account across recipients.
     if database.count_today_sends(device_id) >= tier["daily_send_cap"]:
         raise ApiError(
             429, "daily_send_limit",
             f"daily send limit reached ({tier['daily_send_cap']} letter(s) per day for the {device['plan']} plan)",
             extra=crisis_extra,
         )
-    # 3. Relationship must be active or startable within the slot
-    # limit (the atomic send below actually starts/reconnects it).
+    # Relationship must not be past its ended reconnect window
+    # (active pen pals are unlimited; atomic send starts/resumes it).
     rel = database.get_relationship(device_id, character_id)
     if not rel or rel["status"] != "active":
         if (rel and rel["status"] == "ended"
@@ -1877,12 +1874,6 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
                 410, "relationship_expired",
                 "reconnect window (30 days) has passed; "
                 "this relationship is closed to the user",
-                extra=crisis_extra,
-            )
-        if database.active_relationship_count(device_id) >= tier["max_active_characters"]:
-            raise ApiError(
-                409, "active_character_limit",
-                f"active character limit reached ({tier['max_active_characters']}); end a relationship or upgrade first",
                 extra=crisis_extra,
             )
 
@@ -1908,19 +1899,20 @@ def send_letter(body: LetterIn, device_id: str = Depends(get_current_device)):
         now_utc, device["plan"], True)
     due_repeat = now_utc if is_crisis else reply_due_at(
         now_utc, device["plan"], False)
+    due_first_today = now_utc if is_crisis else reply_due_at(
+        now_utc, device["plan"], False, is_first_today=True)
     try:
         letter, is_first = database.create_user_letter_atomically(
             device_id, character_id, body.text.strip(),
             reply_due_at_first=due_first.isoformat(),
             reply_due_at_repeat=due_repeat.isoformat(),
             daily_send_cap=tier["daily_send_cap"],
-            max_active_characters=tier["max_active_characters"],
+            reply_due_at_first_today=due_first_today.isoformat(),
         )
     except database.LetterSendRejected as e:
         status_by_code = {
-            "unanswered_letter": 409,
             "daily_send_limit": 429,
-            "active_character_limit": 409,
+            "character_daily_limit": 429,
             "relationship_expired": 410,
         }
         detail = str(e)
@@ -2095,6 +2087,48 @@ def _claim_process_due_slot(device_id: str) -> int:
             return max(1, math.ceil(cooldown - (now - last)))
         _process_due_last[device_id] = now
         return 0
+
+
+@app.post("/api/v1/letters/{letter_id}/expedite")
+def expedite_letter(letter_id: int,
+                    device_id: str = Depends(get_current_device)):
+    """Expedite one in-transit letter's reply to due-now.
+    Member 1/month, premium 2/month, free none. Crisis replies are
+    already immediate and never consume quota; already-due or
+    already-expedited letters are refused without consuming."""
+    _require_registered(device_id)
+    _device, _tier = _device_plan(device_id)
+    # Historical in-transit letters may have no crisis verdict and
+    # a future due time (predate the due=now crisis path).
+    # Adjudicate fail-closed BEFORE quota is touched: assess_letter
+    # persists the verdict, so database.expedite_letter's in-txn
+    # keyword guard passes only a proven-harmless letter. A crisis
+    # letter is pulled due-now for the template path and refused
+    # without consuming quota.
+    _letter = database.get_letter(device_id, letter_id)
+    if (_letter and _letter.get("direction") == "user"
+            and _letter.get("status") == "in_transit"
+            and crisis.crisis_class(_letter.get("text") or "") != "none"
+            and crisis_intent.assess_letter(_letter)):
+        database.mark_letter_due_now(device_id, letter_id)
+        from . import scheduler as _scheduler
+        _scheduler.wake_scheduler(delay_seconds=0)
+        raise ApiError(
+            409, "crisis_letter_not_expeditable",
+            "crisis replies are already immediate")
+    try:
+        result = database.expedite_letter(
+            device_id, letter_id, _device["plan"])
+    except database.ExpediteRejected as e:
+        status = 404 if e.code == "letter_not_found" else 409
+        if e.code == "expedite_quota_exceeded":
+            status = 429
+        raise ApiError(status, e.code, str(e)) from e
+    from . import scheduler as _scheduler
+    _scheduler.wake_scheduler(delay_seconds=0)
+    letter = database.get_letter(device_id, letter_id)
+    return {**result, "letter": _public_letter(letter, _device["plan"])
+            if letter else None}
 
 
 @app.post("/api/v1/letters/process-due")
@@ -2297,15 +2331,11 @@ def reconnect_relationship(character_id: str, device_id: str = Depends(get_curre
     _require_registered(device_id)
     device, tier = _device_plan(device_id)
     try:
-        rel = database.reconnect_relationship(
-            device_id, character_id, tier["max_active_characters"]
-        )
+        rel = database.reconnect_relationship(device_id, character_id)
     except ValueError as e:
         # Past the 30-day window: user-side gone (410).
         if "30 days" in str(e):
             raise ApiError(410, "relationship_expired", str(e)) from e
-        if "active character limit" in str(e):
-            raise ApiError(409, "active_character_limit", str(e)) from e
         raise ApiError(409, "relationship_not_found", str(e)) from e
     return rel
 
@@ -2313,20 +2343,10 @@ def reconnect_relationship(character_id: str, device_id: str = Depends(get_curre
 @app.post("/api/v1/relationships/{character_id}/switch")
 def switch_relationship(character_id: str,
                         device_id: str = Depends(get_current_device)):
-    """Switch the active pen pal to this character. The pen pal who
-    gives up the slot is PAUSED, never ended: every letter is kept,
-    the paused thread stays readable, an in-transit letter still
-    receives its reply, and switching back is always allowed.
-    Switching does not reset the daily send cap (per account, all
-    recipients) or the reply cadence (only the account's first-ever
-    letter replies in about a minute; later letters to anyone reply
-    free +3 days / member+premium +1 day).
-
-    The target must pass the SAME write-eligibility gate as sending
-    a letter (review P1): archive-locked, never-published (premium
-    included), and retired-without-a-right targets are refused with
-    the send path's 403 BEFORE anyone is paused, so a refused
-    switch never disturbs the current active pen pal."""
+    """Legacy compatibility: activate this pen pal WITHOUT pausing
+    anyone (active pen pals are unlimited on every tier; the app no
+    longer has a switch button). Same write-eligibility gate as
+    sending; daily cap and reply cadence are per account."""
     _require_registered(device_id)
     char = database.get_character(character_id)
     if not char or char.get("listing_status") == "draft":
@@ -2334,8 +2354,7 @@ def switch_relationship(character_id: str,
     device, tier = _device_plan(device_id)
     _require_write_eligible(device_id, char, device["plan"])
     try:
-        result = database.switch_relationship(
-            device_id, character_id, tier["max_active_characters"])
+        result = database.switch_relationship(device_id, character_id)
     except ValueError as e:
         if "30 days" in str(e):
             raise ApiError(410, "relationship_expired", str(e)) from e
@@ -2343,8 +2362,8 @@ def switch_relationship(character_id: str,
     return {
         **result["active"],
         "paused_character_ids": result["paused_character_ids"],
-        "note": "已切换聊友。原来聊友的往来书信全部保留、随时可切回；"
-                "每天发信上限按账号计算（不分收件人），回信节奏不变。",
+        "note": "同时交往人数不限；每天发信上限按账号计算"
+                "（不分收件人），回信节奏不变。",
     }
 
 
@@ -2365,37 +2384,40 @@ def get_unlocks(device_id: str = Depends(get_current_device)):
     return {
         "points": ctx["points"],
         "referral_count": ctx["referral_count"],
-        "points_unlocks": database.points_unlocks(ctx["points"]),
+        "points_unlocks": database.points_unlocks(
+            ctx["points"], len(database.points_unlock_queue())),
         "referral_unlocks": database.referral_unlocks(ctx["referral_count"]),
         "entitled_character_ids": ctx["entitled"],
         "unlocked_character_ids": sorted(ctx["unlocked"]),
         "communicated_character_ids": sorted(ctx["communicated"]),
         "thresholds": {
-            "points": list(database.POINTS_UNLOCK_THRESHOLDS),
+            "points": [database.points_unlock_threshold(i) for i in
+                       range(len(database.points_unlock_queue()))],
             "referrals": [1, 10, 30, 40, 50],
         },
-        # P2 membership unlock benefits — distinct from
-        # max_active_characters (simultaneous relationships).
+        # max_active_characters is null = unlimited (legacy field).
         "plan": ctx["plan"],
         "can_choose_open": tier["can_choose_open"],
         "all_characters_open": tier["all_characters_open"],
         "max_active_characters": tier["max_active_characters"],
+        "daily_send_cap": tier["daily_send_cap"],
+        "archive_tickets": ctx["entitlement"]["archive_tickets"],
+        "archive_ticket_cap": database.ARCHIVE_TICKET_CAP,
+        "expedite_per_month": tier["expedite_per_month"],
+        "expedite_used": ctx["entitlement"]["expedite_used"],
+        "expedite_remaining": max(
+            0, tier["expedite_per_month"]
+            - ctx["entitlement"]["expedite_used"]),
     }
 
 
 @app.post("/api/v1/unlocks/{character_id}/open")
 def open_character(character_id: str,
                    device_id: str = Depends(get_current_device)):
-    """Member early-open by choice (P2): a member (or premium) may
-    open a locked pen pal immediately instead of waiting for the
-    points queue. Member choice opens are capped per rolling
-    30 days and re-lock after expiry unless written to — one
-    month of member must not permanently buy out the roster
-    (review 2026-12-21 P1). Free accounts get the explicit
-    member_required_for_early_open code — their paths are points
-    (15 tiers cover everyone) and referrals. Opening is the
-    communication right only; how many relationships run at once
-    is still max_active_characters."""
+    """Redeem a past-issue pen pal. Member spends 1 archive ticket
+    (accrues 1/30 days, hold max 2) for a PERMANENT redeem; premium
+    archive is unlimited. Free paths: points/referrals. Current/grace
+    listing already grants writing and consumes no ticket."""
     _require_registered(device_id)
     char = database.get_character(character_id)
     if not char or char.get("listing_status") == "draft":
@@ -2443,15 +2465,13 @@ def open_character(character_id: str,
             "early opening a pen pal by choice needs a membership; "
             "points and referrals also open pen pals")
     if plan == "member":
-        # Quota check + grant in one BEGIN IMMEDIATE transaction:
-        # concurrent opens cannot exceed the 30-day cap.
-        remaining = database.grant_member_choice_unlock(
+        remaining = database.spend_archive_ticket(
             device_id, character_id)
         if remaining is None:
             raise ApiError(
                 403, "member_choice_quota_exceeded",
-                "member early-open quota for this period is used up; "
-                "points and referrals also open pen pals")
+                "no archive ticket available (1 per 30 days, hold "
+                "at most 2); points and referrals also redeem")
     else:
         # Premium normally has the whole roster open, so this is
         # only reachable for a theoretically still-locked pen pal.
@@ -2531,10 +2551,18 @@ def membership_status(device_id: str = Depends(get_current_device)):
         "max_active_characters": tier["max_active_characters"],
         "daily_send_cap": tier["daily_send_cap"],
         "reply_interval_days": tier["reply_interval_days"],
-        # P2: opening pen pals early (member choice / premium all)
-        # is a separate benefit from max_active_characters.
+        # max_active_characters null = unlimited active pen pals.
         "can_choose_open": tier["can_choose_open"],
-        "member_choice_remaining":
-            database.member_choice_remaining(device_id),
+        "member_choice_remaining": database.entitlement_state(
+            device_id, ent["tier"])["archive_tickets"],
+        "archive_tickets": database.entitlement_state(
+            device_id, ent["tier"])["archive_tickets"],
+        "archive_ticket_cap": database.ARCHIVE_TICKET_CAP,
+        "expedite_per_month": tier["expedite_per_month"],
+        "expedite_used": database.entitlement_state(
+            device_id, ent["tier"])["expedite_used"],
+        "expedite_remaining": max(
+            0, tier["expedite_per_month"] - database.entitlement_state(
+                device_id, ent["tier"])["expedite_used"]),
         "all_characters_open": tier["all_characters_open"],
     }

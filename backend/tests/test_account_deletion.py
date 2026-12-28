@@ -93,6 +93,11 @@ def _seed_account_data(device_id: str, email: str) -> dict:
             " VALUES (?, 'google', 'member_monthly', 'member', ?,"
             " 'active', ?, ?)", (device_id, f"hash-{device_id}", now, now))
         conn.execute(
+            "INSERT INTO entitlement_state (device_id, archive_tickets,"
+            " ticket_anchor_at, expedite_month, expedite_used,"
+            " updated_at) VALUES (?, 1, ?, '2026-12', 1, ?)",
+            (device_id, now, now))
+        conn.execute(
             "INSERT INTO referrals (inviter_device_id, referred_device_id,"
             " successful, created_at) VALUES (?, ?, 1, ?)",
             (device_id, f"referred-{device_id}", now))

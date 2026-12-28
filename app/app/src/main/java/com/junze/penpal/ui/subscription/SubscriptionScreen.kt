@@ -139,7 +139,7 @@ private fun Context.findActivity(): Activity? {
 
 /**
  * Subscription page: two tiers (member = daily replies; premium =
- * daily replies + 5 pen pals + 5 letters a day), monthly / yearly
+ * 12h first reply + archive all open + 3 letters a day + expedite 2/month), monthly / yearly
  * each. Prices come only from Play ProductDetails formatted price —
  * when Play returns nothing (products not created yet, no Play
  * account, sideloaded build) the row shows a placeholder and the
@@ -307,7 +307,7 @@ fun SubscriptionScreen(
                 )
             }
 
-            // ---- Premium: daily replies + 5 pen pals + 5 letters/day ----
+            // ---- Premium: 12h first reply + archive all open + 3 letters/day + expedite 2/month ----
             item {
                 TierCard(
                     titleRes = R.string.sub_plan_premium,

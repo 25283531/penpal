@@ -63,7 +63,7 @@ def _archive_all_issues():
             " grace_until = '2020-02-08T00:00:00+08:00'")
 
 
-def test_member_choice_quota_3_per_30d():
+def test_member_archive_ticket_one_initial():
     _archive_all_issues()
     tok, device_id = _registered("r1-quota@example.com")
     _subscribe(device_id, "member")
@@ -71,11 +71,10 @@ def test_member_choice_quota_3_per_30d():
         "/api/v1/characters", headers=_auth(tok)).json()
         if not c["unlocked"]]
     assert len(locked) >= 4
-    for char in locked[:3]:
-        r = client.post(f"/api/v1/unlocks/{char['id']}/open",
-                        headers=_auth(tok))
-        assert r.status_code == 200, r.text
-    r = client.post(f"/api/v1/unlocks/{locked[3]['id']}/open",
+    r = client.post(f"/api/v1/unlocks/{locked[0]['id']}/open",
+                    headers=_auth(tok))
+    assert r.status_code == 200, r.text
+    r = client.post(f"/api/v1/unlocks/{locked[1]['id']}/open",
                     headers=_auth(tok))
     assert r.status_code == 403
     assert r.json()["code"] == "member_choice_quota_exceeded"

@@ -256,7 +256,7 @@ def test_archive_redeem_points_ticket_is_permanent():
     assert _send(tok, "US02").status_code == 201
 
 
-def test_archive_redeem_member_choice_relocks_uncommunicated():
+def test_archive_redeem_member_ticket_permanent_uncommunicated():
     _archive_setup()
     tok, device_id = _registered()
     _subscribe(device_id, "member")
@@ -267,12 +267,10 @@ def test_archive_redeem_member_choice_relocks_uncommunicated():
     r = client.post("/api/v1/unlocks/US02/open", headers=_auth(tok))
     assert r.status_code == 200, r.text
     assert r.json()["can_write"] is True
-    # Downgrade before writing: the choice re-locks.
+    # Ticket redeem is permanent even after downgrade unwritten.
     _subscribe(device_id, "member", expired=True)
-    assert _char(tok, "US02")["can_write"] is False
-    r = _send(tok, "US02")
-    assert r.status_code == 403
-    assert r.json()["code"] == "character_not_in_current_issue"
+    assert _char(tok, "US02")["can_write"] is True
+    assert _send(tok, "US02").status_code == 201
 
 
 def test_unpublished_cannot_be_redeemed_early():
@@ -283,7 +281,7 @@ def test_unpublished_cannot_be_redeemed_early():
     r = client.post("/api/v1/unlocks/US02/open", headers=_auth(tok))
     assert r.status_code == 403, r.text
     assert r.json()["code"] == "character_not_in_current_issue"
-    assert database.member_choice_remaining(device_id) == 3
+    assert database.member_choice_remaining(device_id) == 1
     # Premium access is archive access, not early access either:
     # /open is 403 (not the premium all-open 200) and the detail
     # stays locked in detail + list (review P1 x2).
@@ -761,7 +759,7 @@ def test_current_grace_no_choice_ticket_or_quota():
     before = database.member_choice_remaining(device_id)
     r = client.post("/api/v1/unlocks/US02/open", headers=_auth(tok))
     assert r.status_code == 200, r.text
-    assert database.unlock_sources(device_id)["US02"] == "member_choice"
+    assert database.unlock_sources(device_id)["US02"] == "member_ticket"
     assert database.member_choice_remaining(device_id) == before - 1
 
 

@@ -603,78 +603,51 @@ def test_importance_zero_is_not_missing():
     assert memory["importance"] == 0.1  # storage floor, not 0.6
 
 
-def test_member_choice_quota_atomic_and_remaining():
-    """Round 2: concurrent choice opens cannot exceed 3/30d;
-    remaining is exact; re-grant consumes nothing."""
+def test_member_archive_ticket_atomic_spend():
+    """Concurrent spends of the single initial ticket: exactly one
+    succeeds; re-spend on the redeemed pen pal consumes nothing."""
     dev = _dev("quota")
+    assert database.entitlement_state(dev, "member")["archive_tickets"] == 1
     chars = ["UK02", "UK03", "CA02", "CA03", "AU02", "AU03"]
-    results: list = []
-    barrier = threading.Barrier(len(chars))
-
-    def opener(cid):
-        barrier.wait(timeout=10)
-        results.append(database.grant_member_choice_unlock(dev, cid))
-
-    threads = [threading.Thread(target=opener, args=(c,))
-               for c in chars]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=30)
-    granted = [r for r in results if r is not None]
-    assert len(granted) == 3, results
-    assert sorted(granted) == [0, 1, 2]
-    assert database.member_choice_remaining(dev) == 0
-    assert database.member_choice_opens_last_30d(dev) == 3
-    # Already-granted character: no extra quota consumed.
-    opened = [c for c in chars
-              if c in database.unlock_sources(dev)]
-    assert database.grant_member_choice_unlock(dev, opened[0]) == 0
-    assert database.member_choice_opens_last_30d(dev) == 3
-
-
-def test_member_choice_30d_boundary_uses_real_timestamps():
-    """Round 2 C: the rolling-30-day window compares real
-    timestamps (julianday), not ISO strings — a choice open
-    30 days + 5 minutes ago is outside the window even though
-    its 'T'-separated ISO string sorts after the space-separated
-    datetime('now', '-30 days') cutoff on the boundary date.
-    Both the remaining-quota read and the atomic grant use the
-    same boundary."""
-    def seed(dev, modifiers, cids):
+    # Archive pen pals: current/grace listings spend no ticket
+    # (spend rechecks inside its transaction), so move every
+    # published issue into archive for this race, then restore.
+    with database.connect() as conn:
+        saved = [dict(r) for r in conn.execute(
+            "SELECT id, ends_at, grace_until FROM issues")]
+        conn.execute(
+            "UPDATE issues SET ends_at = datetime('now', '-8 days'),"
+            " grace_until = datetime('now', '-1 day')"
+            " WHERE status = 'published'")
+    try:
+        results: list = []
+        barrier = threading.Barrier(len(chars))
+        def opener(cid):
+            barrier.wait(timeout=10)
+            results.append(database.spend_archive_ticket(dev, cid))
+        threads = [threading.Thread(target=opener, args=(c,))
+                   for c in chars]
+        for t in threads: t.start()
+        for t in threads: t.join(timeout=30)
+        assert [r for r in results if r is not None] == [0]
+        assert database.member_choice_remaining(dev) == 0
+    finally:
         with database.connect() as conn:
-            for cid in cids:
+            for row in saved:
                 conn.execute(
-                    "INSERT INTO unlocks (device_id, character_id,"
-                    " source, created_at) VALUES (?, ?,"
-                    " 'member_choice', strftime("
-                    "'%Y-%m-%dT%H:%M:%S+00:00', 'now',"
-                    + ", ".join("?" for _ in modifiers) + "))",
-                    (dev, cid, *modifiers))
+                    "UPDATE issues SET ends_at = ?, grace_until = ?"
+                    " WHERE id = ?",
+                    (row["ends_at"], row["grace_until"], row["id"]))
 
-    # Just inside the window: counts, quota exhausted.
-    dev_in = _dev("quota-in")
-    seed(dev_in, ("-30 days", "+5 minutes"),
-         ["UK02", "UK03", "CA02"])
-    assert database.member_choice_opens_last_30d(dev_in) == 3
-    assert database.member_choice_remaining(dev_in) == 0
-    assert database.grant_member_choice_unlock(dev_in, "CA03") is None
 
-    # Just outside the window: does not count, grant succeeds.
-    dev_out = _dev("quota-out")
-    seed(dev_out, ("-30 days", "-5 minutes"),
-         ["UK02", "UK03", "CA02"])
-    assert database.member_choice_opens_last_30d(dev_out) == 0
-    assert database.member_choice_remaining(dev_out) == 3
-    assert database.grant_member_choice_unlock(dev_out, "CA03") == 2
-    assert database.member_choice_opens_last_30d(dev_out) == 1
-
-    # Mixed ages: only the in-window row counts.
-    dev_mixed = _dev("quota-mixed")
-    seed(dev_mixed, ("-29 days",), ["UK02"])
-    seed(dev_mixed, ("-31 days",), ["UK03"])
-    assert database.member_choice_opens_last_30d(dev_mixed) == 1
-    assert database.member_choice_remaining(dev_mixed) == 2
+def test_member_archive_ticket_accrual_cap():
+    dev = _dev("ticket-accrual")
+    assert database.entitlement_state(dev, "member")["archive_tickets"] == 1
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE entitlement_state SET ticket_anchor_at ="
+            " datetime('now', '-95 days') WHERE device_id = ?", (dev,))
+    assert database.entitlement_state(dev, "member")["archive_tickets"] == 2
 
 
 # ---------- review round 2 A: summary body atomicity + old-summary lineage ----------

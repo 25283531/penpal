@@ -100,8 +100,13 @@ def test_concurrent_sends_free_user_only_one_succeeds():
 
 def test_concurrent_sends_across_characters_daily_cap_holds():
     """10 threads across different default-unlocked characters: the
-    per-user daily cap (free = 1) and slot limit still admit
+    per-user daily cap (free = 1) admits
     exactly one letter in total."""
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE issues SET starts_at = datetime('now', '-1 day'),"
+            " ends_at = datetime('now', '+29 days'),"
+            " grace_until = datetime('now', '+36 days')")
     tok, device_id = _registered("a2-concurrent-multi@example.com")
     chars = ["US01", "UK01", "CA01", "AU01", "SG01", "AI01"]
     barrier = threading.Barrier(10)
@@ -124,9 +129,8 @@ def test_concurrent_sends_across_characters_daily_cap_holds():
 
 
 def test_concurrent_start_relationship_never_500s():
-    """Concurrent starts of the same relationship are idempotent;
-    concurrent starts of different relationships respect the slot
-    limit exactly (one wins, the rest get the slot ValueError)."""
+    """Concurrent starts are idempotent; different relationships
+    all succeed (unlimited active pen pals)."""
     device = "a2-rel-same-device"
     with ThreadPoolExecutor(max_workers=10) as pool:
         rels = list(pool.map(
@@ -141,54 +145,22 @@ def test_concurrent_start_relationship_never_500s():
     device2 = "a2-rel-slot-device"
     chars = ["US01", "UK01", "CA01", "AU01", "SG01",
              "AI01", "US02", "UK02", "CA02", "AU02"]
-
-    def attempt(cid):
-        try:
-            database.start_relationship(device2, cid, 1)
-            return "ok"
-        except ValueError as e:
-            assert "active character limit" in str(e)
-            return "slot"
-
     with ThreadPoolExecutor(max_workers=10) as pool:
-        outcomes = list(pool.map(attempt, chars))
-    assert outcomes.count("ok") == 1, outcomes
-    assert database.active_relationship_count(device2) == 1
+        rels = list(pool.map(
+            lambda cid: database.start_relationship(device2, cid), chars))
+    assert all(r["status"] == "active" for r in rels)
+    assert database.active_relationship_count(device2) == len(chars)
 
 
-def test_one_in_transit_partial_unique_index():
-    """The index scopes to guard=1 rows (letters created through the
-    atomic API send path): a second guarded in-transit letter for
-    the same pair is refused by storage itself."""
+def test_one_in_transit_index_dropped():
+    """Multiple in-transit letters per pair are allowed now; the
+    legacy unique index must be gone after init/migration."""
     with database.connect() as conn:
         row = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'index'"
             " AND name = ?", (database.ONE_IN_TRANSIT_INDEX,)).fetchone()
-    assert row is not None
-    assert "WHERE" in row[0] and "in_transit" in row[0]
-    assert "one_outstanding_guard" in row[0]
-    device = "a2-index-device"
-    letter, _is_first = database.create_user_letter_atomically(
-        device, "US01", "第一封。",
-        reply_due_at_first="2999-01-01", reply_due_at_repeat="2999-01-01",
-        daily_send_cap=5, max_active_characters=5)
-    assert letter["status"] == "in_transit"
-    with database.connect() as conn:
-        with pytest.raises(sqlite3.IntegrityError):
-            conn.execute(
-                "INSERT INTO letters (device_id, character_id, direction,"
-                " text, status, one_outstanding_guard, created_at) VALUES"
-                " (?, 'US01', 'user', 'x', 'in_transit', 1,"
-                "  '2026-01-01 00:00:00')", (device,))
-    # The atomic path itself rejects the second send cleanly (409
-    # code, not an IntegrityError 500).
-    with pytest.raises(database.LetterSendRejected) as excinfo:
-        database.create_user_letter_atomically(
-            device, "US01", "第二封。",
-            reply_due_at_first="2999-01-01",
-            reply_due_at_repeat="2999-01-01",
-            daily_send_cap=5, max_active_characters=5)
-    assert excinfo.value.code == "unanswered_letter"
+    assert row is None
+    assert database._drop_one_in_transit_index() is True
 
 
 def test_index_creation_tolerates_legacy_duplicates(tmp_path, monkeypatch):

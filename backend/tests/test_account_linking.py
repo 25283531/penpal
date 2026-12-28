@@ -314,7 +314,7 @@ def test_reply_context_uses_display_name_or_falls_back_to_you():
     # and the stored reply (mocked LLM) contains it.
     _seed_legacy_anon("ctx-anon-002")  # legacy data only; reply needs a send
     tok, reg_device = _registered_via_migration("ctx2@example.com", "星野", "ctx-anon-002")
-    assert _send(tok, "US01", "你好，我最近在想要不要换工作。").status_code == 409  # legacy letter outstanding
+    assert _send(tok, "US01", "你好，我最近在想要不要换工作。").status_code == 429  # same pen pal 1/day
     captured: dict = {}
 
     def _fake_generate(char, user_letter, context=None, **_kw):
@@ -373,17 +373,15 @@ def test_anonymous_login_point_not_awarded():
 
 # ---------- task 2 (from the earlier round): list returns in-transit ----------
 
-def test_list_letters_returns_in_transit_and_matches_409():
+def test_list_letters_returns_in_transit_and_same_day_cap():
     r = _register("in-transit@example.com", display_name="在途")
     tok = r.json()["token"]
     r = _send(tok, "US01", "你好，第一封。")
     assert r.status_code == 201, r.text
     letter_id = r.json()["id"]
-    # the 409 (outstanding letter) and the list agree under one token:
-    # the same letter the 409 complains about IS in GET /letters.
     r = _send(tok, "US01", "再写一封。")
-    assert r.status_code == 409
-    assert r.json()["code"] == "unanswered_letter"
+    assert r.status_code == 429
+    assert r.json()["code"] == "character_daily_limit"
     letters = client.get("/api/v1/letters", headers=_auth(tok)).json()
     assert [l["id"] for l in letters] == [letter_id]
     assert letters[0]["status"] == "in_transit"

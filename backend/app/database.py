@@ -152,6 +152,9 @@ def _letters_table_sql(name: str = "letters") -> str:
     -- atomic API send path; the one-in-transit partial unique index
     -- is scoped to these rows (see _ensure_one_in_transit_index).
     one_outstanding_guard INTEGER NOT NULL DEFAULT 0,
+    expedited_at TEXT,
+    processing_lease_until TEXT,
+    processing_lease_token TEXT,
     created_at TEXT NOT NULL,
     replied_at TEXT,
     UNIQUE (id, device_id, character_id)
@@ -605,6 +608,15 @@ CREATE TABLE IF NOT EXISTS issue_characters (
 );
 CREATE INDEX IF NOT EXISTS idx_issue_characters_character
     ON issue_characters (character_id);
+CREATE TABLE IF NOT EXISTS entitlement_state (
+    device_id TEXT PRIMARY KEY,
+    archive_tickets INTEGER NOT NULL DEFAULT 0,
+    ticket_anchor_at TEXT,
+    ticket_anchor_last_seen_at TEXT,
+    expedite_month TEXT,
+    expedite_used INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS referrals (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     inviter_device_id TEXT NOT NULL,
@@ -792,6 +804,14 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     original_transaction_id TEXT,
     status TEXT NOT NULL,
     expires_at TEXT,
+    -- Start of the CURRENT continuous coverage segment for this
+    -- row: set on first subscribe, kept across continuous
+    -- renewals, reset when the same row resubscribes after a
+    -- lapse (same purchase token / original transaction). The
+    -- archive-ticket anchor is bounded by it so an unobserved
+    -- lapse cannot bank tickets. NULL on pre-column rows means
+    -- "segment start unknown, fall back to created_at".
+    period_started_at TEXT,
     auto_renew INTEGER NOT NULL DEFAULT 0,
     -- Last applied Apple Server Notification (idempotency/ordering):
     -- redeliveries of the same UUID are dropped and notifications
@@ -1090,55 +1110,29 @@ def init_db() -> None:
     # down (or before this entry point existed) must not leave
     # derived memories deletion_pending forever.
     reevaluate_deletion_pending_memories()
-    # Last: earlier migrations may rebuild the letters table (which
-    # drops its indexes), so the one-in-transit index is (re)created
-    # only once the final table shape is in place.
-    _ensure_one_in_transit_index()
+    # Last: drop the legacy one-in-transit unique index. Users may
+    # send daily while earlier letters are still in transit/unread;
+    # only the per-account daily cap limits sending.
+    _drop_one_in_transit_index()
 
 
 ONE_IN_TRANSIT_INDEX = "idx_letters_one_in_transit_per_character"
 
 
-def _ensure_one_in_transit_index() -> bool:
-    """Partial unique index: at most one in-transit user letter per
-    (device, character) — the turn-taking rule as a storage-level
-    backstop behind create_user_letter_atomically's BEGIN IMMEDIATE
-    checks (prelaunch A2).
-
-    The index is scoped to one_outstanding_guard = 1 rows, i.e.
-    letters created through the atomic API send path. Scoping is
-    what makes it migration-safe: a legacy database may already
-    hold duplicate in-transit letters for one pair (the pre-A2 send
-    path checked and inserted in separate transactions, so
-    concurrent sends could create them; internal history seeding
-    does the same). A literal index over every in-transit row would
-    fail to create on such a database — and forcing it through by
-    deleting/rewriting user letters is not acceptable. Legacy rows
-    carry guard = 0, so the index always creates; the atomic send
-    transaction's outstanding check covers ALL in-transit rows
-    (guarded or not), so a legacy outstanding letter still blocks
-    the next send, and every letter the API creates from now on is
-    index-enforced as well.
-
-    Creation failure for any other reason must NOT crash startup:
-    it is logged and skipped, and the atomic send transaction
-    remains the enforcement. Returns True when the index exists
-    after the call."""
+def _drop_one_in_transit_index() -> bool:
+    """Remove the legacy turn-taking index (see init_db)."""
     try:
         with connect() as conn:
-            conn.execute(
-                f"CREATE UNIQUE INDEX IF NOT EXISTS {ONE_IN_TRANSIT_INDEX}"
-                " ON letters (device_id, character_id)"
-                " WHERE direction = 'user' AND status = 'in_transit'"
-                " AND one_outstanding_guard = 1")
-    except (sqlite3.IntegrityError, sqlite3.OperationalError):
-        logger.warning(
-            "could not create %s; continuing without it — the atomic"
-            " send transaction still enforces one outstanding letter"
-            " and the daily cap",
-            ONE_IN_TRANSIT_INDEX, exc_info=True)
+            conn.execute(f"DROP INDEX IF EXISTS {ONE_IN_TRANSIT_INDEX}")
+    except sqlite3.OperationalError:
+        logger.warning("could not drop %s", ONE_IN_TRANSIT_INDEX,
+                       exc_info=True)
         return False
     return True
+
+
+# Back-compat alias for old tests/tools; now drops the index.
+_ensure_one_in_transit_index = _drop_one_in_transit_index
 
 
 def _recover_tombstones() -> dict:
@@ -1170,6 +1164,9 @@ def _migrate_columns() -> None:
             ("cadence_gap_days_snapshot", "INTEGER"),
             ("one_outstanding_guard", "INTEGER NOT NULL DEFAULT 0"),
             ("is_account_first", "INTEGER NOT NULL DEFAULT 0"),
+            ("expedited_at", "TEXT"),
+            ("processing_lease_until", "TEXT"),
+            ("processing_lease_token", "TEXT"),
         ],
         "characters": [
             ("interaction_personality", "TEXT"),
@@ -1231,9 +1228,13 @@ def _migrate_columns() -> None:
         "issue_characters": [
             ("is_carryover", "INTEGER NOT NULL DEFAULT 0"),
         ],
+        "entitlement_state": [
+            ("ticket_anchor_last_seen_at", "TEXT"),
+        ],
         "subscriptions": [
             ("last_notification_uuid", "TEXT"),
             ("last_notification_signed_date", "INTEGER"),
+            ("period_started_at", "TEXT"),
         ],
     }
     with connect() as conn:
@@ -2100,6 +2101,19 @@ def _today() -> str:
     return date.today().isoformat()
 
 
+def _parse_dt(value):
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        dt = value
+    else:
+        try:
+            dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -2801,6 +2815,50 @@ def _subscription_row(row) -> dict | None:
     return d
 
 
+_ENTITLED_STATUSES = ("active", "grace", "canceled")
+# Renewal timing grace shared with the ticket coverage chain: a
+# resubscribe within this window of the old expiry still counts as
+# continuous coverage.
+_COVERAGE_GRACE = timedelta(days=2)
+
+
+def _period_started_at(existing, *, tier: str, status: str,
+                       expires_at: str | None, now: str) -> str:
+    """Start of the row's current continuous coverage segment.
+
+    Kept across continuous renewals; reset to ``now`` when the same
+    row comes back after a lapse (old expiry beyond the grace
+    window, or an expired/refunded row becoming entitled again) so
+    the archive-ticket coverage chain can see the gap that an
+    in-place row update would otherwise hide. A tier change INTO
+    member also resets it: premium time must not count as member
+    coverage for ticket accrual. Legacy rows (NULL) backfill from
+    created_at on their next continuous write.
+    """
+    prev_period = (dict(existing).get("period_started_at")
+                   or existing["created_at"])
+    if status not in _ENTITLED_STATUSES:
+        return prev_period
+    new_expires = _parse_dt(expires_at)
+    now_dt = _parse_dt(now)
+    if new_expires is None or now_dt is None or new_expires <= now_dt:
+        return prev_period
+    if tier == "member" and existing["tier"] != "member":
+        return now
+    # Expired/refunded rows get NO renewal grace (ChatGPT P2):
+    # resubscribing within 48h of a refund/revocation/expiry is a
+    # new segment, not continuous coverage. This check must come
+    # BEFORE the expiry-grace branch below.
+    if existing["status"] in ("expired", "refunded"):
+        return now
+    prev_expires = _parse_dt(existing["expires_at"])
+    if prev_expires is not None:
+        if prev_expires < now_dt - _COVERAGE_GRACE:
+            return now
+        return prev_period
+    return prev_period
+
+
 def upsert_subscription(
     *, device_id: str, platform: str, product_id: str, tier: str,
     purchase_token_hash: str | None, original_transaction_id: str | None,
@@ -2853,10 +2911,12 @@ def upsert_subscription(
                 " purchase_token_hash = COALESCE(?, purchase_token_hash),"
                 " original_transaction_id ="
                 "   COALESCE(?, original_transaction_id),"
-                " status = ?, expires_at = ?, auto_renew = ?,"
-                " updated_at = ? WHERE id = ?",
+                " status = ?, expires_at = ?, period_started_at = ?,"
+                " auto_renew = ?, updated_at = ? WHERE id = ?",
                 (product_id, tier, purchase_token_hash,
                  original_transaction_id, status, expires_at,
+                 _period_started_at(existing, tier=tier, status=status,
+                                    expires_at=expires_at, now=now),
                  1 if auto_renew else 0, now, existing["id"]),
             )
             row_id = existing["id"]
@@ -2865,11 +2925,11 @@ def upsert_subscription(
                 "INSERT INTO subscriptions (device_id, platform,"
                 " product_id, tier, purchase_token_hash,"
                 " original_transaction_id, status, expires_at,"
-                " auto_renew, created_at, updated_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " period_started_at, auto_renew, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (device_id, platform, product_id, tier,
                  purchase_token_hash, original_transaction_id, status,
-                 expires_at, 1 if auto_renew else 0, now, now),
+                 expires_at, now, 1 if auto_renew else 0, now, now),
             )
             row_id = cur.lastrowid
         row = conn.execute(
@@ -2915,6 +2975,33 @@ def list_subscriptions(device_id: str) -> list[dict]:
     return [_subscription_row(r) for r in rows]
 
 
+def _period_started_case(fields: dict, now: str) -> tuple[str, list]:
+    """SQL twin of _period_started_at for the partial-update paths,
+    where the old row must be judged inside the UPDATE itself (the
+    Apple CAS must not read-then-write). Effective new values fall
+    back to the stored ones; timestamps compare lexicographically
+    as ISO-8601, like the expires_at monotonic guard below."""
+    entitled = ", ".join(f"'{s}'" for s in _ENTITLED_STATUSES)
+    grace_floor = (_parse_dt(now) - _COVERAGE_GRACE).isoformat()
+    sql = (
+        "period_started_at = CASE"
+        f" WHEN COALESCE(?, status) NOT IN ({entitled})"
+        "   THEN COALESCE(period_started_at, created_at)"
+        " WHEN COALESCE(?, expires_at) IS NULL"
+        "   OR COALESCE(?, expires_at) <= ?"
+        "   THEN COALESCE(period_started_at, created_at)"
+        " WHEN COALESCE(?, tier) = 'member' AND tier != 'member'"
+        "   THEN ?"
+        # Expired/refunded first: no 2d renewal grace (Python twin).
+        " WHEN status IN ('expired', 'refunded') THEN ?"
+        " WHEN expires_at IS NOT NULL AND expires_at < ? THEN ?"
+        " ELSE COALESCE(period_started_at, created_at) END")
+    params = [fields.get("status"), fields.get("expires_at"),
+              fields.get("expires_at"), now, fields.get("tier"), now,
+              now, grace_floor, now]
+    return sql, params
+
+
 def _validate_subscription_update(fields: dict) -> None:
     allowed = {"status", "expires_at", "auto_renew", "product_id", "tier",
                "last_notification_uuid", "last_notification_signed_date"}
@@ -2945,8 +3032,12 @@ def update_subscription(subscription_id: int, **fields) -> dict | None:
     for key, value in fields.items():
         sets.append(f"{key} = ?")
         values.append((1 if value else 0) if key == "auto_renew" else value)
+    now = _now_iso()
+    period_sql, period_params = _period_started_case(fields, now)
+    sets.append(period_sql)
+    values.extend(period_params)
     sets.append("updated_at = ?")
-    values.append(_now_iso())
+    values.append(now)
     values.append(subscription_id)
     with connect() as conn:
         conn.execute(
@@ -3016,8 +3107,12 @@ def update_subscription_if_newer_notification(
             sets.append(f"{key} = ?")
             values.append(
                 (1 if value else 0) if key == "auto_renew" else value)
+    now = _now_iso()
+    period_sql, period_params = _period_started_case(fields, now)
+    sets.append(period_sql)
+    values.extend(period_params)
     sets.append("updated_at = ?")
-    values.append(_now_iso())
+    values.append(now)
     values.extend([subscription_id, signed_date])
     with connect() as conn:
         cur = conn.execute(
@@ -3994,14 +4089,8 @@ def _active_relationship_count_conn(conn, device_id: str) -> int:
     ).fetchone()[0]
 
 
-def _slot_limit_error(max_active: int) -> ValueError:
-    return ValueError(
-        f"active character limit reached ({max_active}); "
-        "switch pen pals (pause the current one) or upgrade first")
-
-
 def _reconnect_relationship_conn(conn, device_id: str, character_id: str,
-                                 max_active: int) -> dict:
+                                 max_active: int | None = None) -> dict:
     """Reconnect inside the caller's transaction (see
     reconnect_relationship for the rules)."""
     rel = _relationship_row(conn, device_id, character_id)
@@ -4010,10 +4099,8 @@ def _reconnect_relationship_conn(conn, device_id: str, character_id: str,
     if rel["status"] == "active":
         return rel
     if rel["status"] == "paused":
-        # Paused (switched away) has no reconnect window: switching
-        # back is always allowed, subject only to the slot limit.
-        if _active_relationship_count_conn(conn, device_id) >= max_active:
-            raise _slot_limit_error(max_active)
+        # Legacy paused rows (pre-unlimited rules) reactivate freely;
+        # no tier limits how many pen pals are active at once.
         conn.execute(
             "UPDATE relationships SET status = 'active', updated_at = ?"
             " WHERE device_id = ? AND character_id = ?"
@@ -4025,8 +4112,6 @@ def _reconnect_relationship_conn(conn, device_id: str, character_id: str,
         raise ValueError(
             "reconnect window (30 days) has passed; "
             "this relationship is closed to the user")
-    if _active_relationship_count_conn(conn, device_id) >= max_active:
-        raise _slot_limit_error(max_active)
     conn.execute(
         "UPDATE relationships SET status = 'active', ended_at = NULL,"
         " reconnect_until = NULL, updated_at = ?"
@@ -4037,23 +4122,18 @@ def _reconnect_relationship_conn(conn, device_id: str, character_id: str,
 
 
 def _ensure_relationship_conn(conn, device_id: str, character_id: str,
-                              max_active: int) -> dict:
-    """Make the relationship active inside the caller's transaction:
-    already active -> as-is; ended -> reconnect rules; missing ->
-    slot check + INSERT ... ON CONFLICT DO NOTHING, then re-read.
-    The ON CONFLICT arm means a racing creator can never surface an
-    IntegrityError (500) here — under BEGIN IMMEDIATE writers are
-    serialised anyway, this is the belt to that braces (prelaunch
-    A2: concurrent first sends used to 500 on the relationships PK).
-    Raises ValueError for the slot limit / expired reconnect window."""
+                              max_active: int | None = None) -> dict:
+    """Make the relationship active inside the caller's transaction.
+    Active pen pals are unlimited on every tier (max_active is a
+    legacy ignored parameter); ended still obeys reconnect rules.
+    INSERT ... ON CONFLICT DO NOTHING keeps racing creators from
+    surfacing an IntegrityError."""
     rel = _relationship_row(conn, device_id, character_id)
     if rel and rel["status"] == "active":
         return rel
     if rel and rel["status"] in ("ended", "paused"):
         return _reconnect_relationship_conn(
             conn, device_id, character_id, max_active)
-    if _active_relationship_count_conn(conn, device_id) >= max_active:
-        raise _slot_limit_error(max_active)
     now = _now_iso()
     conn.execute(
         "INSERT INTO relationships (device_id, character_id, status,"
@@ -4093,10 +4173,10 @@ def _immediate_txn(fn):
         conn.close()
 
 
-def start_relationship(device_id: str, character_id: str, max_active: int) -> dict:
-    """Start (or resume) a relationship, atomically. Raises
-    ValueError when the tier's active-slot limit is reached or the
-    reconnect window has passed. Concurrent starts of the same
+def start_relationship(device_id: str, character_id: str, max_active: int | None = None) -> dict:
+    """Start (or resume) a relationship, atomically; unlimited
+    active pen pals. Raises ValueError only when an ended
+    relationship's reconnect window has passed. Concurrent starts of the same
     relationship all succeed idempotently — never an IntegrityError."""
     return _immediate_txn(
         lambda conn: _ensure_relationship_conn(
@@ -4122,9 +4202,9 @@ def end_relationship(device_id: str, character_id: str) -> dict | None:
     return get_relationship(device_id, character_id)
 
 
-def reconnect_relationship(device_id: str, character_id: str, max_active: int) -> dict:
+def reconnect_relationship(device_id: str, character_id: str, max_active: int | None = None) -> dict:
     """Reconnect inside the 30-day window (letters + memories intact),
-    atomically (window + slot checks and the update serialise).
+    atomically (window check and update serialise).
     Past the window the relationship is user-side gone (410 in the API);
     the encrypted server data is retained for legal/audit only."""
     return _immediate_txn(
@@ -4133,50 +4213,15 @@ def reconnect_relationship(device_id: str, character_id: str, max_active: int) -
 
 
 def switch_relationship(device_id: str, character_id: str,
-                        max_active: int) -> dict:
-    """Switch the active pen pal to `character_id`, atomically.
-
-    Switching PAUSES the pen pal(s) that must give up a slot — it
-    never ends a relationship: all letters and memories are kept,
-    the paused thread stays readable, an in-transit letter still
-    gets its reply, and switching back later is always allowed (no
-    30-day window). When a slot is free nobody is paused. When the
-    tier is full, the least-recently-updated active relationships
-    are paused until the target fits. An ended target still obeys
-    the 30-day reconnect window. Returns
-    {"active": row, "paused_character_ids": [...]}.
-    """
+                        max_active: int | None = None) -> dict:
+    """Legacy compatibility endpoint: activate `character_id`
+    WITHOUT pausing anyone. Active pen pals are unlimited now, so
+    there is nothing to switch away from; old clients calling this
+    simply get the target activated. An ended target still obeys
+    the 30-day reconnect window. paused_character_ids is always []."""
     def _switch(conn) -> dict:
-        rel = _relationship_row(conn, device_id, character_id)
-        if rel and rel["status"] == "active":
-            return {"active": rel, "paused_character_ids": []}
-        if rel and rel["status"] == "ended" and (
-                not rel.get("reconnect_until")
-                or rel["reconnect_until"] < _today()):
-            raise ValueError(
-                "reconnect window (30 days) has passed; "
-                "this relationship is closed to the user")
-        actives = conn.execute(
-            "SELECT character_id FROM relationships"
-            " WHERE device_id = ? AND status = 'active'"
-            " ORDER BY updated_at ASC, character_id ASC",
-            (device_id,),
-        ).fetchall()
-        overflow = len(actives) - max(0, max_active - 1)
-        paused = []
-        if overflow > 0:
-            for row in actives[:overflow]:
-                conn.execute(
-                    "UPDATE relationships SET status = 'paused',"
-                    " updated_at = ? WHERE device_id = ?"
-                    " AND character_id = ? AND status = 'active'",
-                    (_now_iso(), device_id, row["character_id"]),
-                )
-                paused.append(row["character_id"])
-        active = _ensure_relationship_conn(
-            conn, device_id, character_id, max_active)
-        return {"active": active, "paused_character_ids": paused}
-
+        active = _ensure_relationship_conn(conn, device_id, character_id)
+        return {"active": active, "paused_character_ids": []}
     return _immediate_txn(_switch)
 
 
@@ -4188,7 +4233,7 @@ LETTER_COLUMNS = (
     " character_read_at,"
     " enclosed_photo, sender_place, sender_country, recipient_place,"
     " recipient_country, cadence_state_snapshot,"
-    " cadence_gap_days_snapshot, created_at, replied_at"
+    " cadence_gap_days_snapshot, expedited_at, created_at, replied_at"
 )
 
 
@@ -4237,10 +4282,8 @@ def _insert_user_letter_conn(conn, device_id: str, character_id: str,
                              is_first: bool, guarded: bool = False,
                              status: str = "in_transit",
                              is_account_first: bool = False) -> int:
-    """Insert one in-transit user letter inside the caller's
-    transaction; returns the new letter id. `guarded` marks the
-    letter as created through the atomic API send path, bringing
-    it under the one-in-transit partial unique index."""
+    """Insert one in-transit user letter; returns its id. `guarded`
+    is a legacy column kept at 0 (no one-in-transit limit)."""
     sender_place, sender_country = _user_place(conn, device_id)
     recipient_place, recipient_country = _character_place(conn, character_id)
     cur = conn.execute(
@@ -4252,7 +4295,7 @@ def _insert_user_letter_conn(conn, device_id: str, character_id: str,
         (device_id, character_id, encrypt_text(text), status, reply_due_at,
          1 if is_first else 0, 1 if is_account_first else 0,
          sender_place, sender_country,
-         recipient_place, recipient_country, 1 if guarded else 0),
+         recipient_place, recipient_country, 0),
     )
     return cur.lastrowid
 
@@ -4290,12 +4333,12 @@ class LetterSendRejected(ValueError):
 def create_user_letter_atomically(
         device_id: str, character_id: str, text: str, *,
         reply_due_at_first: str, reply_due_at_repeat: str,
-        daily_send_cap: int, max_active_characters: int,
+        daily_send_cap: int, max_active_characters: int | None = None,
+        reply_due_at_first_today: str | None = None,
 ) -> tuple[dict, bool]:
     """Send one user letter with every send rule enforced in ONE
-    BEGIN IMMEDIATE transaction (prelaunch A2): outstanding-letter
-    (turn-taking) check, per-user daily cap, relationship
-    start/reconnect (slot limit), is_first determination and the
+    BEGIN IMMEDIATE transaction: per-account daily cap, relationship
+    start/reconnect (unlimited active), is_first determination and the
     letter insert commit or roll back together. Concurrent sends
     serialise on the write lock, so exactly the sends within the
     caps succeed — the old check-then-insert sequence let N
@@ -4304,24 +4347,15 @@ def create_user_letter_atomically(
     `reply_due_at_first` / `reply_due_at_repeat` are precomputed by
     the caller (plan/crisis dependent). The fast first-reply due
     time applies ONLY to the account's first-ever user letter (any
-    recipient): a first letter to a new pen pal after switching
-    uses the repeat cadence (free +3 days / member+premium +1 day),
-    so switching cannot reset the fast reply. The stored is_first
+    recipient): a first letter to another pen pal uses the repeat
+    cadence (free +3 days / member+premium +1 day). Letters sent
+    while earlier ones are in transit stay unread by the character
+    until their own due moment. The stored is_first
     flag still means first letter to THIS character. Returns
     (letter, is_first_to_character).
-    Raises LetterSendRejected (unanswered_letter / daily_send_limit
-    / active_character_limit / relationship_expired)."""
+    Raises LetterSendRejected (daily_send_limit
+    / relationship_expired)."""
     def _send(conn) -> tuple[int, bool]:
-        outstanding = conn.execute(
-            "SELECT 1 FROM letters WHERE device_id = ?"
-            " AND character_id = ? AND direction = 'user'"
-            " AND status = 'in_transit' LIMIT 1",
-            (device_id, character_id)).fetchone()
-        if outstanding:
-            raise LetterSendRejected(
-                "unanswered_letter",
-                "this character has an unanswered letter; "
-                "wait for the reply before writing again")
         sent_today = conn.execute(
             "SELECT COUNT(*) FROM letters WHERE device_id = ?"
             " AND direction = 'user' AND substr(created_at, 1, 10) = ?",
@@ -4331,12 +4365,20 @@ def create_user_letter_atomically(
                 "daily_send_limit",
                 f"daily send limit reached ({daily_send_cap} "
                 "letter(s) per day)")
+        same_today = conn.execute(
+            "SELECT COUNT(*) FROM letters WHERE device_id = ?"
+            " AND character_id = ? AND direction = 'user'"
+            " AND substr(created_at, 1, 10) = ?",
+            (device_id, character_id, _today())).fetchone()[0]
+        if same_today >= 1:
+            raise LetterSendRejected(
+                "character_daily_limit",
+                "at most 1 letter per day to the same pen pal")
         try:
             _ensure_relationship_conn(
                 conn, device_id, character_id, max_active_characters)
         except ValueError as e:
-            code = ("relationship_expired" if "30 days" in str(e)
-                    else "active_character_limit")
+            code = "relationship_expired"
             raise LetterSendRejected(code, str(e)) from e
         is_first = conn.execute(
             "SELECT COUNT(*) FROM letters WHERE device_id = ?"
@@ -4346,21 +4388,13 @@ def create_user_letter_atomically(
             "SELECT COUNT(*) FROM letters WHERE device_id = ?"
             " AND direction = 'user'",
             (device_id,)).fetchone()[0] == 0
-        try:
-            letter_id = _insert_user_letter_conn(
-                conn, device_id, character_id, text,
-                reply_due_at_first if is_account_first
-                else reply_due_at_repeat,
-                is_first, guarded=True,
-                is_account_first=is_account_first)
-        except sqlite3.IntegrityError as e:
-            # The one-in-transit partial unique index fired despite
-            # the checks above (a writer outside this transaction's
-            # lock): that is the turn-taking rejection, never a 500.
-            raise LetterSendRejected(
-                "unanswered_letter",
-                "this character has an unanswered letter; "
-                "wait for the reply before writing again") from e
+        letter_id = _insert_user_letter_conn(
+            conn, device_id, character_id, text,
+            reply_due_at_first if is_account_first else (
+                reply_due_at_first_today
+                if sent_today == 0 and reply_due_at_first_today
+                else reply_due_at_repeat),
+            is_first, is_account_first=is_account_first)
         return letter_id, is_first
 
     letter_id, is_first = _immediate_txn(_send)
@@ -4561,7 +4595,9 @@ def claim_and_create_reply(
     with connect() as conn:
         cur = conn.execute(
             "UPDATE letters SET status = 'replied', replied_at = ?,"
-            " character_read_at = ? WHERE id = ? AND device_id = ?"
+            " character_read_at = ?, processing_lease_until = NULL,"
+            " processing_lease_token = NULL"
+            " WHERE id = ? AND device_id = ?"
             " AND status = 'in_transit'",
             (replied_at, char_read_at, letter_id, device_id),
         )
@@ -4898,8 +4934,8 @@ def list_all_letters(device_id: str) -> list[dict]:
 
 
 def outstanding_letter(device_id: str, character_id: str) -> dict | None:
-    """The user's in-transit letter for this character, if any
-    (turn-taking: one outstanding letter per character)."""
+    """Latest in-transit user letter for this character, if any
+    (informational only; multiple may be in transit unread)."""
     with connect() as conn:
         row = conn.execute(
             f"SELECT {LETTER_COLUMNS} FROM letters"
@@ -4918,6 +4954,15 @@ def count_user_letters(device_id: str, character_id: str) -> int:
             (device_id, character_id),
         ).fetchone()
     return row[0]
+
+
+def count_today_sends_to(device_id: str, character_id: str) -> int:
+    with connect() as conn:
+        return conn.execute(
+            "SELECT COUNT(*) FROM letters WHERE device_id = ?"
+            " AND character_id = ? AND direction = 'user'"
+            " AND substr(created_at, 1, 10) = ?",
+            (device_id, character_id, _today())).fetchone()[0]
 
 
 def count_today_sends(device_id: str, day: str | None = None) -> int:
@@ -7369,6 +7414,375 @@ def events_since(device_id: str, character_id: str, since: str | None) -> dict:
     return {"letters": letters}
 
 
+# ---- archive tickets + expedite quota ----
+
+ARCHIVE_TICKET_CAP = 2
+ARCHIVE_TICKET_PERIOD_DAYS = 30
+
+
+def _entitlement_row(conn, device_id: str) -> dict:
+    conn.execute(
+        "INSERT OR IGNORE INTO entitlement_state"
+        " (device_id, archive_tickets, ticket_anchor_at,"
+        " ticket_anchor_last_seen_at, expedite_month,"
+        " expedite_used, updated_at) VALUES (?, 0, NULL, ?, NULL, 0, ?)",
+        (device_id, _now_iso(), _now_iso()))
+    return dict(conn.execute(
+        "SELECT * FROM entitlement_state WHERE device_id = ?",
+        (device_id,)).fetchone())
+
+
+def _shift_anchor_for_coverage_gap(conn, device_id: str,
+                                   anchor, now, last_seen=None):
+    """No-sighting gap guard: freeze-on-sighting cannot see a lapse
+    nobody observed (member -> lapse 90d with no calls -> resubscribe
+    looks identical to continuous membership in entitlement_state).
+    The subscriptions table can: each row's coverage starts at
+    max(created_at, period_started_at) — period_started_at is the
+    current continuous segment's start, reset when the SAME row
+    resubscribes after a lapse (same token / original transaction
+    updated in place), kept across continuous renewals. Chain those
+    coverage intervals backwards (2d grace); the chain start bounds
+    the anchor. Shift the anchor forward by the uncovered gap,
+    preserving pre-lapse partial progress; continuous coverage
+    shifts nothing. No subscription rows = no evidence of a lapse,
+    anchor unchanged."""
+    if anchor is None:
+        return anchor
+    rows = []
+    for r in conn.execute(
+            "SELECT created_at, expires_at, period_started_at"
+            " FROM subscriptions"
+            " WHERE device_id = ? AND tier = 'member'"
+            # Only entitled rows are coverage evidence: an
+            # expired/refunded/on_hold row must not bridge a gap.
+            " AND status IN ('active', 'grace', 'canceled')",
+            (device_id,)).fetchall():
+        created = _parse_dt(r["created_at"])
+        expires = _parse_dt(r["expires_at"])
+        period = _parse_dt(dict(r).get("period_started_at"))
+        if created is not None and expires is not None:
+            # Coverage start: max(chain row creation, segment start).
+            start = max(created, period) if period else created
+            rows.append((start, expires))
+    current = [c for c, e in rows if e > now]
+    if not current:
+        return anchor
+    start = min(current)
+    # Chain backwards over rows whose coverage reaches the current
+    # start (2d grace for renewal timing): continuous membership.
+    changed = True
+    while changed:
+        changed = False
+        for cov_start, expires in rows:
+            if cov_start < start and expires >= start - _COVERAGE_GRACE:
+                start = cov_start
+                changed = True
+    if anchor >= start:
+        return anchor
+    prev_ends = [e for c, e in rows if e < start - _COVERAGE_GRACE]
+    if prev_ends and anchor <= max(prev_ends):
+        # Anchor predates the lapse: shift by the uncovered gap so
+        # only member time counts, partial progress preserved.
+        return anchor + (start - max(prev_ends))
+    # No prior row ends before the chain start, yet the anchor
+    # predates it: the current row itself was resurrected in place
+    # (period_started_at reset past the anchor), or the anchor sits
+    # inside the gap after freeze sightings. Either way member time
+    # stopped at the last sighting; shift by the time from there to
+    # the coverage start, preserving progress up to last_seen. A
+    # sighting at/after the coverage start means this segment was
+    # already accounted for — never shift twice.
+    freeze_point = max(anchor, last_seen) if last_seen else anchor
+    if freeze_point >= start:
+        return anchor
+    return anchor + (start - freeze_point)
+
+
+def _accrue_archive_tickets(conn, device_id: str, plan: str) -> dict:
+    """Member: +1 archive ticket per 30 days of membership, hold
+    at most 2. Anchor starts at first member sighting; while full
+    the anchor resets so tickets cannot bank beyond the cap.
+    Premium redeems archive unlimited and does not accrue; earned
+    tickets are kept across downgrade. Free does not accrue.
+
+    Non-member time FREEZES accrual (Xiaowei P1): every sighting
+    while free/premium shifts the anchor forward by the time since
+    the last sighting, preserving partial member progress without
+    letting a long downgrade bank tickets on rejoin."""
+    row = _entitlement_row(conn, device_id)
+    now = datetime.now(timezone.utc)
+    anchor = _parse_dt(row.get("ticket_anchor_at"))
+    last_seen = _parse_dt(row.get("ticket_anchor_last_seen_at"))
+    tickets = int(row["archive_tickets"])
+    if plan != "member":
+        if anchor is not None:
+            if last_seen is not None and now > last_seen:
+                anchor = anchor + (now - last_seen)
+            elif last_seen is None:
+                # No sighting baseline (pre-freeze row): restart the
+                # clock rather than bank unknown non-member time.
+                anchor = now
+        conn.execute(
+            "UPDATE entitlement_state SET ticket_anchor_at = ?,"
+            " ticket_anchor_last_seen_at = ?, updated_at = ?"
+            " WHERE device_id = ?",
+            (anchor.isoformat() if anchor else None,
+             now.isoformat(), _now_iso(), device_id))
+        return _entitlement_row(conn, device_id)
+    anchor = _shift_anchor_for_coverage_gap(
+        conn, device_id, anchor, now, last_seen)
+    if anchor is None:
+        # First ticket immediately on becoming a member, then
+        # +1 every 30 days (cap 2).
+        anchor = now
+        tickets = max(tickets, 1)
+    elif tickets >= ARCHIVE_TICKET_CAP:
+        anchor = now
+    else:
+        gained = int((now - anchor).total_seconds()
+                     // (ARCHIVE_TICKET_PERIOD_DAYS * 86400))
+        if gained > 0:
+            tickets = min(ARCHIVE_TICKET_CAP, tickets + gained)
+            anchor = (now if tickets >= ARCHIVE_TICKET_CAP else
+                      anchor + timedelta(
+                          days=ARCHIVE_TICKET_PERIOD_DAYS * gained))
+    conn.execute(
+        "UPDATE entitlement_state SET archive_tickets = ?,"
+        " ticket_anchor_at = ?, ticket_anchor_last_seen_at = ?,"
+        " updated_at = ? WHERE device_id = ?",
+        (tickets, anchor.isoformat(), now.isoformat(),
+         _now_iso(), device_id))
+    return _entitlement_row(conn, device_id)
+
+
+def entitlement_state(device_id: str, plan: str) -> dict:
+    def _read(conn):
+        row = _accrue_archive_tickets(conn, device_id, plan)
+        month = datetime.now(timezone.utc).strftime("%Y-%m")
+        used = int(row["expedite_used"]) if row.get(
+            "expedite_month") == month else 0
+        return {"archive_tickets": int(row["archive_tickets"]),
+                "archive_ticket_cap": ARCHIVE_TICKET_CAP,
+                "expedite_used": used, "expedite_month": month}
+    return _immediate_txn(_read)
+
+
+def _already_open_in_txn(conn, device_id: str, character_id: str) -> bool:
+    """Existing write right for this pen pal, judged INSIDE the
+    caller's write transaction (ChatGPT P1): any stored unlock row
+    (points/referral/member_ticket permanent; member/premium
+    choice while subscribed — spend only runs for members), a
+    ready default seat, established contact, or a current/grace
+    issue listing. Mirrors unlocked_character_ids + the /open
+    route's current/grace arm so a concurrent winner's grant is
+    seen by the loser before any ticket is spent."""
+    if conn.execute(
+            "SELECT 1 FROM unlocks WHERE device_id = ?"
+            " AND character_id = ? LIMIT 1",
+            (device_id, character_id)).fetchone():
+        return True
+    if conn.execute(
+            "SELECT 1 FROM letters WHERE device_id = ?"
+            " AND character_id = ? AND direction = 'user' LIMIT 1",
+            (device_id, character_id)).fetchone():
+        return True
+    char = conn.execute(
+        "SELECT unlocked_by_default,"
+        " COALESCE(listing_status, 'ready') AS listing_status"
+        " FROM characters WHERE id = ?", (character_id,)).fetchone()
+    if char is None:
+        return False
+    if char["unlocked_by_default"] and char["listing_status"] == "ready":
+        return True
+    if char["listing_status"] in ("draft", "retired"):
+        return False
+    now = issue_now()
+    for issue in conn.execute(
+            "SELECT i.starts_at, i.ends_at, i.grace_until"
+            " FROM issues i JOIN issue_characters ic"
+            " ON ic.issue_id = i.id"
+            " WHERE ic.character_id = ? AND i.status = 'published'",
+            (character_id,)).fetchall():
+        phase = issue_phase(dict(issue, status="published"), now)
+        if phase in ("current", "grace"):
+            return True
+    return False
+
+
+def spend_archive_ticket(device_id: str, character_id: str) -> int | None:
+    """Spend 1 member archive ticket for a PERMANENT redeem.
+    Returns tickets left, or None when none available. The
+    already-open check is repeated INSIDE this BEGIN IMMEDIATE
+    transaction: two concurrent opens of the same pen pal both
+    pass the route check, but only the first spends — the second
+    sees the winner's unlock row and spends nothing (and succeeds
+    even with 0 tickets left)."""
+    def _spend(conn):
+        row = _accrue_archive_tickets(conn, device_id, "member")
+        if _already_open_in_txn(conn, device_id, character_id):
+            return int(row["archive_tickets"])
+        if int(row["archive_tickets"]) <= 0:
+            return None
+        conn.execute(
+            "UPDATE entitlement_state SET archive_tickets ="
+            " archive_tickets - 1, updated_at = ? WHERE device_id = ?",
+            (_now_iso(), device_id))
+        conn.execute(
+            "INSERT OR IGNORE INTO unlocks"
+            " (device_id, character_id, source, created_at)"
+            " VALUES (?, ?, 'member_ticket', ?)",
+            (device_id, character_id, _now_iso()))
+        return int(row["archive_tickets"]) - 1
+    return _immediate_txn(_spend)
+
+
+class ExpediteRejected(ValueError):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def expedite_letter(device_id: str, letter_id: int, plan: str) -> dict:
+    """Move one in-transit user letter's reply to due-now, consuming
+    monthly quota atomically. Quota comes from the ONE tier table
+    (membership.tier_for) keyed by the entitled plan — callers do
+    not pass a second quota that could drift. Only the EARLIEST
+    in-transit letter to that pen pal may be expedited, so a later
+    letter never leapfrogs an unread earlier one. Crisis letters
+    are already due-now / templated and never consume quota;
+    account-first and already due/expedited letters are refused
+    without consuming."""
+    from .membership import tier_for
+    quota = int(tier_for(plan)["expedite_per_month"])
+    def _exp(conn):
+        row = conn.execute(
+            "SELECT * FROM letters WHERE id = ? AND device_id = ?"
+            " AND direction = 'user'", (letter_id, device_id)).fetchone()
+        if row is None:
+            raise ExpediteRejected("letter_not_found", "letter not found")
+        if row["status"] != "in_transit":
+            raise ExpediteRejected(
+                "letter_not_in_transit", "letter is not in transit")
+        if row["expedited_at"]:
+            raise ExpediteRejected(
+                "letter_already_expedited", "letter already expedited")
+        earlier = conn.execute(
+            "SELECT 1 FROM letters WHERE device_id = ?"
+            " AND character_id = ? AND direction = 'user'"
+            " AND status = 'in_transit' AND id < ? LIMIT 1",
+            (device_id, row["character_id"], letter_id)).fetchone()
+        if earlier is not None:
+            raise ExpediteRejected(
+                "letter_not_earliest_in_transit",
+                "only the earliest in-transit letter to this pen pal"
+                " can be expedited")
+        due = _parse_dt(row["reply_due_at"])
+        now = datetime.now(timezone.utc)
+        if due is not None and due <= now:
+            raise ExpediteRejected(
+                "letter_already_due", "reply is already due")
+        # Crisis verdicts: never expedite/consume; crisis path is
+        # already immediate and must not be bypassed or charged.
+        verdict = conn.execute(
+            "SELECT verdict FROM crisis_intent_verdicts"
+            " WHERE letter_id = ?", (letter_id,)).fetchone()
+        if verdict and verdict["verdict"] == "crisis":
+            raise ExpediteRejected(
+                "crisis_letter_not_expeditable",
+                "crisis replies are already immediate")
+        # Historical in-transit letters may predate verdicts (and
+        # the due=now crisis fast path): a keyword hit without a
+        # persisted HARMLESS verdict is fail-closed here, so quota
+        # is never burned on a letter the scheduler will template.
+        # The route adjudicates first (assess_letter persists the
+        # verdict), so a genuinely harmless letter arrives with
+        # verdict='harmless' and expedites normally.
+        if not verdict or verdict["verdict"] != "harmless":
+            from . import crisis as _crisis
+            text = decrypt_or_keep(row["text"] or "")
+            if _crisis.crisis_class(text) != "none":
+                raise ExpediteRejected(
+                    "crisis_letter_not_expeditable",
+                    "crisis replies are already immediate")
+        state = _entitlement_row(conn, device_id)
+        month = now.strftime("%Y-%m")
+        used = int(state["expedite_used"]) if state.get(
+            "expedite_month") == month else 0
+        if quota <= 0 or used >= quota:
+            raise ExpediteRejected(
+                "expedite_quota_exceeded",
+                "monthly expedite quota used up")
+        conn.execute(
+            "UPDATE entitlement_state SET expedite_month = ?,"
+            " expedite_used = ?, updated_at = ? WHERE device_id = ?",
+            (month, used + 1, _now_iso(), device_id))
+        conn.execute(
+            "UPDATE letters SET reply_due_at = ?, expedited_at = ?"
+            " WHERE id = ? AND status = 'in_transit'"
+            " AND expedited_at IS NULL",
+            (now.isoformat(), now.isoformat(), letter_id))
+        return {"letter_id": letter_id, "expedite_used": used + 1,
+                "expedite_remaining": quota - used - 1,
+                "reply_due_at": now.isoformat()}
+    return _immediate_txn(_exp)
+
+
+# ---- per-letter processing lease (duplicate-generation guard) ----
+
+PROCESSING_LEASE_SECONDS = 1800
+
+
+def claim_letter_processing(device_id: str, letter_id: int) -> str | None:
+    """Atomically lease one in-transit letter for reply processing.
+
+    Scheduler and manual process-due can both see the same due
+    letter; only the lease winner may adjudicate/generate/review
+    it, so model calls are never duplicated (claim_and_create_reply
+    already prevented duplicate REPLIES, not duplicate generation).
+    Returns the lease token, or None when another processor holds
+    an unexpired lease. A crashed holder's lease expires after
+    PROCESSING_LEASE_SECONDS and the letter becomes claimable
+    again — no letter is stranded."""
+    token = secrets.token_hex(16)
+    now = datetime.now(timezone.utc)
+    until = (now + timedelta(seconds=PROCESSING_LEASE_SECONDS)).isoformat()
+    with connect() as conn:
+        cur = conn.execute(
+            "UPDATE letters SET processing_lease_until = ?,"
+            " processing_lease_token = ?"
+            " WHERE id = ? AND device_id = ? AND direction = 'user'"
+            " AND status = 'in_transit'"
+            " AND (processing_lease_until IS NULL"
+            "      OR processing_lease_until <= ?)",
+            (until, token, letter_id, device_id, now.isoformat()))
+        return token if cur.rowcount else None
+
+
+def release_letter_processing(letter_id: int, token: str) -> None:
+    """Release a processing lease (token-matched: never clear a
+    successor's lease after expiry + reclaim)."""
+    with connect() as conn:
+        conn.execute(
+            "UPDATE letters SET processing_lease_until = NULL,"
+            " processing_lease_token = NULL"
+            " WHERE id = ? AND processing_lease_token = ?",
+            (letter_id, token))
+
+
+def mark_letter_due_now(device_id: str, letter_id: int) -> bool:
+    """Pull an in-transit letter's reply to due-now without
+    consuming expedite quota (historical crisis letter found at
+    the expedite entry: template path must not wait)."""
+    with connect() as conn:
+        cur = conn.execute(
+            "UPDATE letters SET reply_due_at = ?"
+            " WHERE id = ? AND device_id = ? AND direction = 'user'"
+            " AND status = 'in_transit'",
+            (_now_iso(), letter_id, device_id))
+        return bool(cur.rowcount)
+
+
 # ---- points / unlocks / referrals ----
 
 POINT_RULES = {"write": 1, "read": 1, "login": 1}
@@ -7392,9 +7806,43 @@ def referral_unlocks(referral_count: int) -> int:
     return unlocked
 
 
-def points_unlocks(points: int) -> int:
-    """Points unlocks: one per threshold reached, up to all 15."""
-    return sum(1 for t in POINTS_UNLOCK_THRESHOLDS if points >= t)
+def points_unlock_threshold(index: int) -> int:
+    """Threshold for queue position `index` (0-based). The first 15
+    keep their historical values; admin-added pen pals beyond the
+    seed roster extend the queue at +100 each, so points can redeem
+    every archive pen pal, not only the original 15."""
+    if index < len(POINTS_UNLOCK_THRESHOLDS):
+        return POINTS_UNLOCK_THRESHOLDS[index]
+    return POINTS_UNLOCK_THRESHOLDS[-1] + 100 * (
+        index - len(POINTS_UNLOCK_THRESHOLDS) + 1)
+
+
+def points_unlock_queue() -> list[str]:
+    """All non-default pen pals in points-redeem order: seed queue
+    first, then admin-created pen pals by id. Draft/retired rows are
+    excluded from NEW grants in evaluate_unlocks, but keep their
+    queue position so thresholds never shift under existing users."""
+    with connect() as conn:
+        rows = [r[0] for r in conn.execute(
+            "SELECT id FROM characters"
+            " WHERE COALESCE(unlocked_by_default, 0) = 0 ORDER BY id")]
+    if not rows:
+        return list(UNLOCK_ORDER)
+    queue = [cid for cid in UNLOCK_ORDER if cid in rows]
+    queue += [cid for cid in rows if cid not in queue]
+    return queue
+
+
+def points_unlocks(points: int, queue_len: int | None = None) -> int:
+    """Points unlocks: one per threshold reached."""
+    if queue_len is None:
+        queue_len = len(points_unlock_queue())
+    n = 0
+    while n < queue_len and points >= points_unlock_threshold(n):
+        n += 1
+        if queue_len is not None and n >= queue_len:
+            break
+    return n
 
 
 def points_balance(device_id: str) -> int:
@@ -7574,17 +8022,20 @@ def mark_referral_successful(referred_device_id: str) -> None:
 
 
 def evaluate_unlocks(device_id: str, grant: bool = True) -> list[str]:
-    """Grant unlock rows for newly entitled characters (in UNLOCK_ORDER).
-    Entitlement = points unlocks (15 tiers, covers everyone) +
-    referral unlocks (accelerates the same queue), capped at the 15
-    locked pen pals. Member choice / premium grants live in
+    """Grant unlock rows for newly entitled characters (points queue
+    order). Entitlement = points unlocks + referral unlocks
+    (accelerates the same queue), capped at the queue length.
+    Points/referral tickets are permanent archive redeems: they
+    survive downgrade and retirement (existing ticket), unlike
+    member/premium choice. Member choice / premium grants live in
     grant_member_open / unlocked_character_ids(plan=...)."""
+    queue = points_unlock_queue()
     entitled_n = min(
-        len(UNLOCK_ORDER),
-        points_unlocks(points_balance(device_id))
+        len(queue),
+        points_unlocks(points_balance(device_id), len(queue))
         + referral_unlocks(referral_count(device_id)),
     )
-    entitled = UNLOCK_ORDER[:entitled_n]
+    entitled = queue[:entitled_n]
     if not grant:
         # Read-only evaluation (anonymous devices): compute
         # entitlement without writing unlock rows.
@@ -7633,7 +8084,7 @@ def unlock_sources(device_id: str) -> dict[str, str]:
 # at most this many choice opens per rolling 30 days, and a choice
 # grant only stays open after expiry if the user actually wrote
 # to that pen pal (same never-relock rule as premium).
-MEMBER_CHOICE_OPENS_PER_30D = 3
+MEMBER_CHOICE_OPENS_PER_30D = 2  # legacy name; now ticket cap
 CHOICE_UNLOCK_SOURCES = ("member_choice", "premium_choice")
 
 
@@ -7654,9 +8105,16 @@ def member_choice_opens_last_30d(device_id: str) -> int:
 
 
 def member_choice_remaining(device_id: str) -> int:
-    """Choice opens left in the rolling 30-day window."""
-    return max(0, MEMBER_CHOICE_OPENS_PER_30D
-               - member_choice_opens_last_30d(device_id))
+    """Legacy field: member archive tickets held (accrual settled)."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT tier FROM subscriptions WHERE device_id = ?"
+            " AND status = 'active'"
+            " AND (expires_at IS NULL OR expires_at > ?)"
+            " ORDER BY id DESC LIMIT 1",
+            (device_id, _now_iso())).fetchone()
+    plan = row[0] if row else "free"
+    return entitlement_state(device_id, plan)["archive_tickets"]
 
 
 def grant_member_choice_unlock(device_id: str,

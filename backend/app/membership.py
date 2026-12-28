@@ -6,30 +6,25 @@ Entitlement comes only from a store-verified subscription row
 (app/billing.py + the subscriptions table); there is no free-phase
 flag and no server-side price list to drift from the stores.
 
-Tiers:
-  free     1 active character, 1 letter/day, reply every 3 days
-  member   1 active character, 1 letter/day, reply daily
-  premium  5 active characters, 5 letters/day, reply daily
-
-Unlock benefits (P2, distinct from the simultaneous-active limit):
-  free     pen pals open by points / referrals, in queue order
-  member   may additionally open locked pen pals early, by choice
-           (can_choose_open), at most 3 per rolling 30 days; a
-           choice grant re-locks after expiry unless actually
-           written to (never-relock, same as premium)
-  premium  every pen pal is open (all_characters_open) while premium;
-           anyone actually written to stays open forever after
-Opening a pen pal (communication right) is NOT the same as the
-max_active_characters slot limit (how many relationships run at
-once); the API carries both so the subscription page can say so.
+Tiers (all unlimited active pen pals; same pen pal max 1 letter/day):
+  free     1 letter/day, reply +3 days, points/referral archive redeem
+  member   2 letters/day, reply +1 day, 1 archive ticket / 30 days
+           (hold at most 2; spend 1 to permanently redeem a past-issue
+           pen pal), expedite 1 reply / calendar month
+  premium  3 letters/day, first letter each day replies +12 hours,
+           later letters that day +1 day, archive unlimited,
+           expedite 2 replies / calendar month
+Points/referral tickets and member archive tickets are permanent;
+written-to pen pals never re-lock. Legacy max_active_characters=null.
 
 Reply schedule (slow letters — a reply is never instant): the
 ACCOUNT's first-ever letter replies in about 1 minute;
-every later letter — including a first letter to a different pen
-pal after switching — replies free every 3 days, member/premium
-daily. Switching pen pals therefore cannot reset the fast first
-reply. The daily send cap is likewise per account across all
-recipients (free/member 1/day total, premium 5/day total). The due moment
+every later letter replies free +3 days, member +1 day, premium
+first-of-day +12 hours then +1 day. Daily caps are per account
+(free 1, member 2, premium 3) plus at most 1/day to the same pen pal.
+In-transit letters stay unread until due and never block sending
+within those caps. Expedite (member 1/month, premium 2/month) moves
+one in-transit non-crisis reply to due-now, once per letter. The due moment
 is a full UTC timestamp; generation only happens at/after it, so a
 reply cannot become visible early.
 """
@@ -46,23 +41,26 @@ DELIVERY_STAGES = (
 
 TIERS: dict[str, dict] = {
     "free": {
-        "max_active_characters": 1,
+        "max_active_characters": None,
         "daily_send_cap": 1,
         "reply_interval_days": 3,
+        "expedite_per_month": 0,
         "can_choose_open": False,
         "all_characters_open": False,
     },
     "member": {
-        "max_active_characters": 1,
-        "daily_send_cap": 1,
+        "max_active_characters": None,
+        "daily_send_cap": 2,
         "reply_interval_days": 1,
+        "expedite_per_month": 1,
         "can_choose_open": True,
         "all_characters_open": False,
     },
     "premium": {
-        "max_active_characters": 5,
-        "daily_send_cap": 5,
+        "max_active_characters": None,
+        "daily_send_cap": 3,
         "reply_interval_days": 1,
+        "expedite_per_month": 2,
         "can_choose_open": True,
         "all_characters_open": True,
     },
@@ -89,22 +87,24 @@ def first_reply_delay_seconds() -> int:
         return FIRST_REPLY_DELAY_SECONDS
 
 
-def reply_due_at(sent: datetime, plan: str, is_account_first: bool) -> datetime:
-    """When a reply becomes due (aware UTC datetime). The account's
-    first-ever letter: within ~1 minute. Every later letter
-    (any recipient): free +3 days, member/premium +1 day, measured
-    from the send moment."""
+def reply_due_at(sent: datetime, plan: str, is_account_first: bool,
+                 is_first_today: bool = False) -> datetime:
+    """Account first: ~1 minute. Premium first letter of the day:
+    +12 hours. Otherwise free +3 days, member/premium +1 day."""
     if sent.tzinfo is None:
         sent = sent.replace(tzinfo=timezone.utc)
     if is_account_first:
         return sent + timedelta(seconds=first_reply_delay_seconds())
+    if plan == "premium" and is_first_today:
+        return sent + timedelta(hours=12)
     return sent + timedelta(days=tier_for(plan)["reply_interval_days"])
 
 
-def expected_reply_at(sent: datetime, plan: str, is_account_first: bool) -> datetime:
+def expected_reply_at(sent: datetime, plan: str, is_account_first: bool,
+                      is_first_today: bool = False) -> datetime:
     """Expected reply moment — the same rule as reply_due_at, reused
     here so the API never invents a second schedule."""
-    return reply_due_at(sent, plan, is_account_first)
+    return reply_due_at(sent, plan, is_account_first, is_first_today)
 
 
 def _parse_dt(value) -> datetime | None:

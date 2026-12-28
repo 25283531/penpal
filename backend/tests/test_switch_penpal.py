@@ -153,17 +153,18 @@ def test_account_first_fast_then_switching_does_not_reset():
     assert r.status_code == 429, r.text
     assert r.json()["code"] == "daily_send_limit"
 
-    # Switch to UK01: US01 pauses, letters kept.
+    # Legacy switch endpoint activates UK01 WITHOUT pausing US01:
+    # active pen pals are unlimited.
     r = client.post("/api/v1/relationships/UK01/switch",
                     headers=_auth(tok))
     assert r.status_code == 200, r.text
     assert r.json()["status"] == "active"
-    assert r.json()["paused_character_ids"] == ["US01"]
-    assert database.get_relationship(device_id, "US01")["status"] == "paused"
+    assert r.json()["paused_character_ids"] == []
+    assert database.get_relationship(device_id, "US01")["status"] == "active"
     thread = client.get("/api/v1/letters?character_id=US01",
                         headers=_auth(tok))
     assert thread.status_code == 200
-    assert len(thread.json()) == 1  # preserved while paused
+    assert len(thread.json()) == 1  # preserved
 
     # Next day (backdate yesterday's send): first letter to UK01 is
     # NOT fast — free cadence +3 days, switching reset nothing.
@@ -176,16 +177,15 @@ def test_account_first_fast_then_switching_does_not_reset():
     assert r.json()["is_first"] is True  # first to this character
     assert _due_hours(r.json()) > 48  # but ~3 days, not ~1 minute
 
-    # Switch back to US01 anytime (no 30-day window on paused).
     r = client.post("/api/v1/relationships/US01/switch",
                     headers=_auth(tok))
     assert r.status_code == 200, r.text
-    assert r.json()["paused_character_ids"] == ["UK01"]
+    assert r.json()["paused_character_ids"] == []
     chars = {c["id"]: c for c in
              client.get("/api/v1/characters", headers=_auth(tok)).json()}
     assert chars["US01"]["relationship_status"] == "active"
-    assert chars["UK01"]["relationship_status"] == "paused"
-    assert chars["US01"]["active_character_ids"] == ["US01"]
+    assert chars["UK01"]["relationship_status"] == "active"
+    assert chars["US01"]["active_character_ids"] == ["UK01", "US01"]
 
 
 def test_ari_location_and_no_production_text_in_about():
@@ -366,7 +366,8 @@ def test_switch_allowed_archive_premium_ticket_and_communicated():
             " WHERE id = 'US02'")
     r = _switch(tok3, "US02")
     assert r.status_code == 200, r.text
-    assert r.json()["paused_character_ids"] == ["US01"]
+    assert r.json()["paused_character_ids"] == []
+    assert database.get_relationship(dev3, "US01")["status"] == "active"
 
 
 def test_first_letter_urgent_survives_second_send(monkeypatch):
@@ -597,3 +598,654 @@ def test_account_first_backfill_runs_once():
     database._migrate_columns()
     second = database.get_letter(device_id, ids[1])
     assert second["is_account_first"] == 0
+
+
+def test_unlimited_active_and_premium_daily_rules():
+    tok, device_id = _registered(
+        f"unlimited-{uuid.uuid4().hex[:8]}@example.com")
+    _subscribe_premium(device_id)
+    # Premium: 3/day across recipients, max 1/day to same pen pal.
+    # First letter today (not account-first after backdating below
+    # is covered separately) — here account first is ~1 minute.
+    assert _send(tok, "US01").status_code == 201
+    r = _send(tok, "US01")
+    assert r.status_code == 429
+    assert r.json()["code"] == "character_daily_limit"
+    assert _send(tok, "UK01").status_code == 201
+    assert _send(tok, "CA01").status_code == 201
+    r = _send(tok, "AU01")
+    assert r.status_code == 429
+    assert r.json()["code"] == "daily_send_limit"
+    for cid in ("AU01", "SG01", "AI01", "US02"):
+        assert database.start_relationship(
+            device_id, cid)["status"] == "active"
+    assert database.active_relationship_count(device_id) >= 7
+    status = client.get("/api/v1/membership/status",
+                        headers=_auth(tok)).json()
+    assert status["max_active_characters"] is None
+    assert status["daily_send_cap"] == 3
+    assert status["expedite_per_month"] == 2
+
+
+def test_free_daily_letter_while_previous_in_transit_unread():
+    tok, device_id = _registered(
+        f"intransit-{uuid.uuid4().hex[:8]}@example.com")
+    assert _send(tok, "US01", "第一封。").status_code == 201
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE letters SET created_at = datetime('now', '-1 day')"
+            " WHERE device_id = ?", (device_id,))
+    r = _send(tok, "US01", "第二封，第一封还在路上。")
+    assert r.status_code == 201, r.text
+    assert _due_hours(r.json()) > 48  # free +3 days
+    thread = client.get("/api/v1/letters?character_id=US01",
+                        headers=_auth(tok)).json()
+    assert [x["status"] for x in thread] == ["in_transit", "in_transit"]
+
+
+def test_points_archive_hint_and_admin_character_queue():
+    tok, device_id = _registered(
+        f"points-{uuid.uuid4().hex[:8]}@example.com")
+    _set_issues((-2, _PAST), (0, _CURRENT))
+    body = client.get("/api/v1/characters/US02",
+                      headers=_auth(tok)).json()
+    assert body["issue_status"] == "archive"
+    assert body["open_paths"]["points_threshold"] == 100
+    assert body["open_paths"]["archive_redeem"] is True
+    # Admin-added pen pals join the points queue after the seed 15.
+    database.create_character({
+        "id": "ZZ01", "name": "新笔友", "age": 30,
+        "gender": "女", "occupation": "教师", "writing_style": "平实", "city": "测试市", "country": "CN",
+        "personality": "温和", "life_history": "普通生活。",
+        "boundaries": "知己", "motto": "慢慢来",
+        "name_en": "New", "occupation_en": "Teacher",
+        "city_en": "Test", "personality_en": "Calm",
+        "life_history_en": "Ordinary.", "boundaries_en": "Confidant",
+        "motto_en": "Slowly"})
+    queue = database.points_unlock_queue()
+    assert queue[-1] == "ZZ01"
+    assert database.points_unlock_threshold(len(queue) - 1) == 1700
+    with database.connect() as conn:
+        conn.execute("DELETE FROM characters WHERE id = 'ZZ01'")
+
+
+def test_downgrade_points_permanent_choice_relocks_unwritten():
+    tok, device_id = _registered(
+        f"downgrade-{uuid.uuid4().hex[:8]}@example.com")
+    database.grant_unlock(device_id, "US02", "points_or_referral")
+    database.grant_unlock(device_id, "US03", "member_choice")
+    database.grant_unlock(device_id, "US04", "member_choice")
+    database.create_user_letter(
+        device_id, "US04", "写过了。", "2026-12-27T00:00:00+00:00",
+        True, status="replied")
+    free = database.unlocked_character_ids(device_id, "free")
+    assert "US02" in free       # points ticket permanent
+    assert "US03" not in free   # choice unwritten re-locks
+    assert "US04" in free       # choice written-to permanent
+
+
+def _subscribe_member(device_id):
+    database.upsert_subscription(
+        device_id=device_id, platform="google",
+        product_id="penpal_member_monthly", tier="member",
+        purchase_token_hash=hashlib.sha256(
+            f"member-{device_id}".encode()).hexdigest(),
+        original_transaction_id=None, status="active",
+        expires_at=(datetime.now(timezone.utc)
+                    + timedelta(days=30)).isoformat(),
+        auto_renew=True)
+    assert billing.current_tier(device_id) == "member"
+
+
+def test_member_two_per_day_and_expedite_once_month():
+    tok, device_id = _registered(
+        f"member-{uuid.uuid4().hex[:8]}@example.com")
+    _subscribe_member(device_id)
+    r1 = _send(tok, "US01")
+    assert r1.status_code == 201, r1.text
+    # Account first already due ~1min: expedite refused, no quota burn.
+    r = client.post(f"/api/v1/letters/{r1.json()['id']}/expedite",
+                    headers=_auth(tok))
+    assert r.status_code == 409
+    r2 = _send(tok, "UK01")
+    assert r2.status_code == 201, r2.text
+    assert 20 < _due_hours(r2.json()) < 28  # member +1 day
+    r = _send(tok, "CA01")
+    assert r.status_code == 429
+    assert r.json()["code"] == "daily_send_limit"
+    # Expedite second letter: due now, quota 1/month consumed.
+    r = client.post(f"/api/v1/letters/{r2.json()['id']}/expedite",
+                    headers=_auth(tok))
+    assert r.status_code == 200, r.text
+    assert r.json()["expedite_remaining"] == 0
+    assert r.json()["letter"]["expedited_at"]
+    r = client.post(f"/api/v1/letters/{r2.json()['id']}/expedite",
+                    headers=_auth(tok))
+    assert r.status_code == 409  # already expedited/due, no double burn
+    status = client.get("/api/v1/membership/status",
+                        headers=_auth(tok)).json()
+    assert status["daily_send_cap"] == 2
+    assert status["archive_tickets"] == 1
+    assert status["expedite_remaining"] == 0
+
+
+def test_premium_first_today_12h_and_expedite_two():
+    tok, device_id = _registered(
+        f"prem12-{uuid.uuid4().hex[:8]}@example.com")
+    _subscribe_premium(device_id)
+    # Burn account-first yesterday.
+    assert _send(tok, "US01").status_code == 201
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE letters SET created_at = datetime('now', '-1 day')"
+            " WHERE device_id = ?", (device_id,))
+    r1 = _send(tok, "UK01")
+    assert r1.status_code == 201, r1.text
+    assert 11 < _due_hours(r1.json()) < 13  # premium first today 12h
+    r2 = _send(tok, "CA01")
+    assert 20 < _due_hours(r2.json()) < 28  # later today +1 day
+    for letter in (r1.json(), r2.json()):
+        r = client.post(f"/api/v1/letters/{letter['id']}/expedite",
+                        headers=_auth(tok))
+        assert r.status_code == 200, r.text
+    r3 = _send(tok, "AU01")
+    assert r3.status_code == 201
+    r = client.post(f"/api/v1/letters/{r3.json()['id']}/expedite",
+                    headers=_auth(tok))
+    assert r.status_code == 429
+    assert r.json()["code"] == "expedite_quota_exceeded"
+
+
+def test_archive_ticket_accrual_cap_two():
+    tok, device_id = _registered(
+        f"ticket-{uuid.uuid4().hex[:8]}@example.com")
+    _subscribe_member(device_id)
+    state = database.entitlement_state(device_id, "member")
+    assert state["archive_tickets"] == 1  # first ticket immediate
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE entitlement_state SET ticket_anchor_at = ?"
+            " WHERE device_id = ?",
+            ((datetime.now(timezone.utc)
+              - timedelta(days=95)).isoformat(), device_id))
+    state = database.entitlement_state(device_id, "member")
+    assert state["archive_tickets"] == 2  # cap, no banking beyond
+
+
+def test_archive_ticket_anchor_freezes_while_nonmember():
+    """20 member days + 90 free days must NOT bank a ticket on
+    rejoin; the remaining ~10 member days still count (freeze,
+    not reset). Premium freezes the same way."""
+    tok, device_id = _registered(
+        f"freeze-{uuid.uuid4().hex[:8]}@example.com")
+    _subscribe_member(device_id)
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 1
+    now = datetime.now(timezone.utc)
+    with database.connect() as conn:
+        # Anchor 110d ago, last seen 90d ago: 20d member progress,
+        # then 90d away.
+        conn.execute(
+            "UPDATE entitlement_state SET ticket_anchor_at = ?,"
+            " ticket_anchor_last_seen_at = ? WHERE device_id = ?",
+            ((now - timedelta(days=110)).isoformat(),
+             (now - timedelta(days=90)).isoformat(), device_id))
+    # Sighted as free: anchor shifts +90d, progress frozen at 20d.
+    assert database.entitlement_state(
+        device_id, "free")["archive_tickets"] == 1
+    # Rejoining as member gains nothing from the free gap.
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 1
+    # 11 more member days complete the 30d period (subscription
+    # segment start backdated with the clock, as real passage
+    # would leave it 11d in the past).
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE entitlement_state SET ticket_anchor_at ="
+            " datetime(ticket_anchor_at, '-11 days'),"
+            " ticket_anchor_last_seen_at ="
+            " datetime(ticket_anchor_last_seen_at, '-11 days')"
+            " WHERE device_id = ?", (device_id,))
+        conn.execute(
+            "UPDATE subscriptions SET created_at ="
+            " datetime(created_at, '-11 days'), period_started_at ="
+            " datetime(period_started_at, '-11 days')"
+            " WHERE device_id = ?", (device_id,))
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 2
+
+
+def test_archive_ticket_resubscribe_after_90d_no_banking():
+    """No sighting during the lapse: member, 90d unobserved gap,
+    resubscribe (new subscription row). The uncovered gap must not
+    bank a ticket; pre-lapse partial progress is preserved."""
+    tok, device_id = _registered(
+        f"resub-{uuid.uuid4().hex[:8]}@example.com")
+    _subscribe_member(device_id)
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 1
+    now = datetime.now(timezone.utc)
+    with database.connect() as conn:
+        # Anchor 110d ago, last seen 90d ago (20d member progress),
+        # then nobody sighted the account while it lapsed.
+        conn.execute(
+            "UPDATE entitlement_state SET ticket_anchor_at = ?,"
+            " ticket_anchor_last_seen_at = ? WHERE device_id = ?",
+            ((now - timedelta(days=110)).isoformat(),
+             (now - timedelta(days=90)).isoformat(), device_id))
+        # Old subscription covered until 90d ago; resubscribe is a
+        # new row starting now.
+        conn.execute(
+            "UPDATE subscriptions SET created_at = ?,"
+            " period_started_at = ?, expires_at = ?,"
+            " status = 'expired' WHERE device_id = ?",
+            ((now - timedelta(days=120)).isoformat(),
+             (now - timedelta(days=120)).isoformat(),
+             (now - timedelta(days=90)).isoformat(), device_id))
+    database.upsert_subscription(
+        device_id=device_id, platform="google",
+        product_id="penpal_member_monthly", tier="member",
+        purchase_token_hash=hashlib.sha256(
+            f"resub-{device_id}".encode()).hexdigest(),
+        original_transaction_id=None, status="active",
+        expires_at=(now + timedelta(days=30)).isoformat(),
+        auto_renew=True)
+    # 90d gap banks nothing: still the first ticket only.
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 1
+    # The preserved 20d progress completes after ~10 more member days.
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE entitlement_state SET ticket_anchor_at ="
+            " datetime(ticket_anchor_at, '-11 days')"
+            " WHERE device_id = ?", (device_id,))
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 2
+
+
+def test_archive_ticket_continuous_member_90d_earns_cap():
+    """Continuous membership with no sighting for 90d still accrues
+    to the cap: the subscription row covers the whole span."""
+    tok, device_id = _registered(
+        f"cont-{uuid.uuid4().hex[:8]}@example.com")
+    _subscribe_member(device_id)
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 1
+    now = datetime.now(timezone.utc)
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE entitlement_state SET ticket_anchor_at = ?,"
+            " ticket_anchor_last_seen_at = ? WHERE device_id = ?",
+            ((now - timedelta(days=90)).isoformat(),
+             (now - timedelta(days=90)).isoformat(), device_id))
+        conn.execute(
+            "UPDATE subscriptions SET created_at = ?,"
+            " period_started_at = ? WHERE device_id = ?",
+            ((now - timedelta(days=90)).isoformat(),
+             (now - timedelta(days=90)).isoformat(), device_id))
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 2
+
+
+def test_archive_ticket_same_token_resubscribe_gap90_no_banking():
+    """Same purchase token resubscribing after a 90d unobserved
+    lapse updates the SAME row in place: period_started_at resets
+    to the resubscribe moment so the coverage chain sees the gap.
+    No banking; pre-lapse 20d progress preserved."""
+    tok, device_id = _registered(
+        f"sametok-{uuid.uuid4().hex[:8]}@example.com")
+    _subscribe_member(device_id)
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 1
+    now = datetime.now(timezone.utc)
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE entitlement_state SET ticket_anchor_at = ?,"
+            " ticket_anchor_last_seen_at = ? WHERE device_id = ?",
+            ((now - timedelta(days=110)).isoformat(),
+             (now - timedelta(days=90)).isoformat(), device_id))
+        conn.execute(
+            "UPDATE subscriptions SET created_at = ?,"
+            " period_started_at = ?, expires_at = ?,"
+            " status = 'expired' WHERE device_id = ?",
+            ((now - timedelta(days=120)).isoformat(),
+             (now - timedelta(days=120)).isoformat(),
+             (now - timedelta(days=90)).isoformat(), device_id))
+    # Same token as _subscribe_member: same row resurrected.
+    row = database.upsert_subscription(
+        device_id=device_id, platform="google",
+        product_id="penpal_member_monthly", tier="member",
+        purchase_token_hash=hashlib.sha256(
+            f"member-{device_id}".encode()).hexdigest(),
+        original_transaction_id=None, status="active",
+        expires_at=(now + timedelta(days=30)).isoformat(),
+        auto_renew=True)
+    subs = database.list_subscriptions(device_id)
+    assert len(subs) == 1  # in-place resurrection, no new row
+    period = datetime.fromisoformat(row["period_started_at"])
+    assert period > now - timedelta(days=1)  # segment reset to now
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 1
+    # Idempotent: a second sighting must not shift again / bank.
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 1
+    # Preserved 20d progress completes after ~10 more member days.
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE entitlement_state SET ticket_anchor_at ="
+            " datetime(ticket_anchor_at, '-11 days')"
+            " WHERE device_id = ?", (device_id,))
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 2
+
+
+def test_archive_ticket_continuous_renewal_keeps_period_start():
+    """Continuous renewal of the same token (renewed before expiry)
+    keeps period_started_at at the original segment start, so 90d
+    of continuous membership still accrues to the cap."""
+    tok, device_id = _registered(
+        f"renew-{uuid.uuid4().hex[:8]}@example.com")
+    _subscribe_member(device_id)
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 1
+    now = datetime.now(timezone.utc)
+    segment_start = now - timedelta(days=90)
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE entitlement_state SET ticket_anchor_at = ?,"
+            " ticket_anchor_last_seen_at = ? WHERE device_id = ?",
+            (segment_start.isoformat(), segment_start.isoformat(),
+             device_id))
+        # Subscribed 90d ago, current period still running.
+        conn.execute(
+            "UPDATE subscriptions SET created_at = ?,"
+            " period_started_at = ?, expires_at = ?"
+            " WHERE device_id = ?",
+            (segment_start.isoformat(), segment_start.isoformat(),
+             (now + timedelta(days=1)).isoformat(), device_id))
+    row = database.upsert_subscription(
+        device_id=device_id, platform="google",
+        product_id="penpal_member_monthly", tier="member",
+        purchase_token_hash=hashlib.sha256(
+            f"member-{device_id}".encode()).hexdigest(),
+        original_transaction_id=None, status="active",
+        expires_at=(now + timedelta(days=31)).isoformat(),
+        auto_renew=True)
+    assert row["period_started_at"] == segment_start.isoformat()
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 2
+
+
+def test_archive_ticket_notification_resubscribe_resets_period():
+    """Apple notification CAS resurrecting the same row after a 90d
+    lapse resets period_started_at inside the UPDATE (no
+    read-then-write), so tickets do not bank."""
+    tok, device_id = _registered(
+        f"casresub-{uuid.uuid4().hex[:8]}@example.com")
+    _subscribe_member(device_id)
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 1
+    now = datetime.now(timezone.utc)
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE entitlement_state SET ticket_anchor_at = ?,"
+            " ticket_anchor_last_seen_at = ? WHERE device_id = ?",
+            ((now - timedelta(days=110)).isoformat(),
+             (now - timedelta(days=90)).isoformat(), device_id))
+        conn.execute(
+            "UPDATE subscriptions SET created_at = ?,"
+            " period_started_at = ?, expires_at = ?,"
+            " status = 'expired' WHERE device_id = ?",
+            ((now - timedelta(days=120)).isoformat(),
+             (now - timedelta(days=120)).isoformat(),
+             (now - timedelta(days=90)).isoformat(), device_id))
+    sub = database.list_subscriptions(device_id)[0]
+    row = database.update_subscription_if_newer_notification(
+        sub["id"], 2000, status="active",
+        expires_at=(now + timedelta(days=30)).isoformat(),
+        auto_renew=True, last_notification_uuid="cas-resub-1",
+        last_notification_signed_date=2000)
+    assert row is not None
+    period = datetime.fromisoformat(row["period_started_at"])
+    assert period > now - timedelta(days=1)
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 1
+
+
+def test_expedite_only_earliest_in_transit_same_penpal():
+    tok, device_id = _registered(
+        f"exp-earliest-{uuid.uuid4().hex[:8]}@example.com")
+    _subscribe_member(device_id)
+    assert _send(tok, "UK01").status_code == 201  # burn account-first
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE letters SET created_at = datetime('now', '-2 days')"
+            " WHERE device_id = ?", (device_id,))
+    r1 = _send(tok, "US01")
+    assert r1.status_code == 201, r1.text
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE letters SET created_at = datetime('now', '-1 day')"
+            " WHERE id = ?", (r1.json()["id"],))
+    r2 = _send(tok, "US01")
+    assert r2.status_code == 201, r2.text
+    # Later letter cannot leapfrog the unread earlier one; no burn.
+    r = client.post(f"/api/v1/letters/{r2.json()['id']}/expedite",
+                    headers=_auth(tok))
+    assert r.status_code == 409, r.text
+    assert r.json()["code"] == "letter_not_earliest_in_transit"
+    status = client.get("/api/v1/membership/status",
+                        headers=_auth(tok)).json()
+    assert status["expedite_remaining"] == 1
+    # Earliest expedites fine and consumes the one monthly quota.
+    r = client.post(f"/api/v1/letters/{r1.json()['id']}/expedite",
+                    headers=_auth(tok))
+    assert r.status_code == 200, r.text
+    assert r.json()["expedite_remaining"] == 0
+
+
+def test_archive_ticket_concurrent_open_same_penpal_spends_once():
+    """ChatGPT P1: two concurrent opens of the same archive pen pal
+    spend ONE ticket total; the loser sees the winner's unlock row
+    inside its transaction and succeeds without spending (even
+    when that was the last ticket)."""
+    import threading
+    _set_issues((-2, _PAST), (0, _CURRENT))
+    tok, device_id = _registered(
+        f"ticket-race-{uuid.uuid4().hex[:8]}@example.com")
+    _subscribe_member(device_id)
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 1
+    barrier = threading.Barrier(2)
+    results, errors = [], []
+
+    def spend():
+        try:
+            barrier.wait(timeout=10)
+            results.append(
+                database.spend_archive_ticket(device_id, "US02"))
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+
+    threads = [threading.Thread(target=spend) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    assert not errors
+    assert sorted(results) == [0, 0]  # both succeed, one spend
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 0
+    assert database.unlock_sources(device_id)["US02"] == "member_ticket"
+    # Already-open rights never spend: default seat, communicated,
+    # points/referral row, current-issue listing.
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE entitlement_state SET archive_tickets = 2"
+            " WHERE device_id = ?", (device_id,))
+    assert database.spend_archive_ticket(device_id, "US01") == 2
+    assert database.spend_archive_ticket(device_id, "US05") == 2
+    database.grant_unlock(device_id, "US03", "points_or_referral")
+    assert database.spend_archive_ticket(device_id, "US03") == 2
+
+
+@pytest.mark.parametrize("old_status", ["expired", "refunded"])
+@pytest.mark.parametrize("path", ["upsert", "update", "cas"])
+def test_period_reset_expired_refunded_within_48h(old_status, path):
+    """ChatGPT P2: expired/refunded rows get no 2-day renewal
+    grace — resubscribing 1 day after expiry/refund starts a new
+    coverage segment on all three write paths (Python upsert, SQL
+    partial update, Apple CAS), so tickets do not bank."""
+    tok, device_id = _registered(
+        f"period48-{old_status}-{path}-{uuid.uuid4().hex[:6]}@example.com")
+    _subscribe_member(device_id)
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 1
+    now = datetime.now(timezone.utc)
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE entitlement_state SET ticket_anchor_at = ?,"
+            " ticket_anchor_last_seen_at = ? WHERE device_id = ?",
+            ((now - timedelta(days=110)).isoformat(),
+             (now - timedelta(days=90)).isoformat(), device_id))
+        conn.execute(
+            "UPDATE subscriptions SET created_at = ?,"
+            " period_started_at = ?, expires_at = ?, status = ?"
+            " WHERE device_id = ?",
+            ((now - timedelta(days=120)).isoformat(),
+             (now - timedelta(days=120)).isoformat(),
+             (now - timedelta(days=1)).isoformat(), old_status,
+             device_id))
+    if path == "upsert":
+        row = database.upsert_subscription(
+            device_id=device_id, platform="google",
+            product_id="penpal_member_monthly", tier="member",
+            purchase_token_hash=hashlib.sha256(
+                f"member-{device_id}".encode()).hexdigest(),
+            original_transaction_id=None, status="active",
+            expires_at=(now + timedelta(days=30)).isoformat(),
+            auto_renew=True)
+    elif path == "update":
+        sub = database.list_subscriptions(device_id)[0]
+        row = database.update_subscription(
+            sub["id"], status="active",
+            expires_at=(now + timedelta(days=30)).isoformat(),
+            auto_renew=True)
+    else:
+        sub = database.list_subscriptions(device_id)[0]
+        row = database.update_subscription_if_newer_notification(
+            sub["id"], 4000, status="active",
+            expires_at=(now + timedelta(days=30)).isoformat(),
+            auto_renew=True, last_notification_uuid="period48-1",
+            last_notification_signed_date=4000)
+    assert row is not None
+    period = datetime.fromisoformat(row["period_started_at"])
+    assert period > now - timedelta(days=1), (old_status, path, row)
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 1
+
+
+def test_expedite_historical_crisis_letter_no_quota_burn():
+    """ChatGPT P2: a legacy in-transit crisis letter (no verdict,
+    future due) must not burn expedite quota — the entry
+    adjudicates fail-closed, pulls it due-now for the template
+    path, and refuses. A proven-harmless ambiguous letter (stored
+    verdict) expedites normally."""
+    tok, device_id = _registered(
+        f"exp-crisis-{uuid.uuid4().hex[:8]}@example.com")
+    _subscribe_member(device_id)
+    future = (datetime.now(timezone.utc)
+              + timedelta(days=2)).isoformat()
+    crisis_letter = database.create_user_letter(
+        device_id, "US01", "我不想活了，真的撑不下去了。",
+        future, False, status="in_transit")
+    r = client.post(
+        f"/api/v1/letters/{crisis_letter['id']}/expedite",
+        headers=_auth(tok))
+    assert r.status_code == 409, r.text
+    assert r.json()["code"] == "crisis_letter_not_expeditable"
+    status = client.get("/api/v1/membership/status",
+                        headers=_auth(tok)).json()
+    assert status["expedite_remaining"] == 1  # no quota burned
+    after = database.get_letter(device_id, crisis_letter["id"])
+    assert after["expedited_at"] is None
+    assert datetime.fromisoformat(
+        after["reply_due_at"]) <= datetime.now(timezone.utc)
+    # Direct database call is fail-closed too (ambiguous, no verdict).
+    amb = database.create_user_letter(
+        device_id, "UK01", "新闻里说有人自杀，我很担心他。",
+        future, False, status="in_transit")
+    with pytest.raises(database.ExpediteRejected) as exc:
+        database.expedite_letter(device_id, amb["id"], "member")
+    assert exc.value.code == "crisis_letter_not_expeditable"
+    # Stored harmless verdict: expedites and consumes the quota.
+    with database.connect() as conn:
+        conn.execute(
+            "INSERT INTO crisis_intent_verdicts (letter_id, verdict,"
+            " created_at) VALUES (?, 'harmless', ?)",
+            (amb["id"], database._now_iso()))
+    out = database.expedite_letter(device_id, amb["id"], "member")
+    assert out["expedite_remaining"] == 0
+
+
+def test_processing_lease_prevents_duplicate_generation(monkeypatch):
+    """ChatGPT P2: scheduler + manual process-due racing one due
+    letter generate ONCE — the lease loser queues with
+    processing_lease_held; after the winner finishes the lease is
+    released and an expired lease is reclaimable (crash recovery)."""
+    import threading
+    from app import replies
+    tok, device_id = _registered(
+        f"lease-{uuid.uuid4().hex[:8]}@example.com")
+    r1 = _send(tok, "US01")
+    assert r1.status_code == 201, r1.text
+    letter_id = r1.json()["id"]
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def blocking_generate(char, text, **kwargs):
+        calls.append(1)
+        started.set()
+        assert release.wait(timeout=30)
+        return "收到你的信，很高兴读到。慢慢来，我们一封一封写。"
+
+    monkeypatch.setattr(
+        replies, "generate_reply_text", blocking_generate)
+    outcome = {}
+    winner = threading.Thread(target=lambda: outcome.setdefault(
+        "out", replies.process_due_replies(
+            device_id, day="2999-01-01T00:00:00+00:00")))
+    winner.start()
+    assert started.wait(timeout=30)
+    loser = replies.process_due_replies(
+        device_id, day="2999-01-01T00:00:00+00:00")
+    assert loser["replied"] == 0
+    assert loser["details"][0]["code"] == "processing_lease_held"
+    release.set()
+    winner.join(timeout=30)
+    assert outcome["out"]["replied"] == 1, outcome
+    assert len(calls) == 1  # generated exactly once
+    # Lease released / cleared on reply: nothing held afterwards.
+    with database.connect() as conn:
+        row = conn.execute(
+            "SELECT processing_lease_token FROM letters WHERE id = ?",
+            (letter_id,)).fetchone()
+    assert row["processing_lease_token"] is None
+    # Expired lease (crashed holder) is reclaimable.
+    r2 = database.create_user_letter(
+        device_id, "UK01", "第二封信，慢慢读。",
+        "2026-12-27T00:00:00+00:00", False, status="in_transit")
+    token = database.claim_letter_processing(device_id, r2["id"])
+    assert token
+    assert database.claim_letter_processing(device_id, r2["id"]) is None
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE letters SET processing_lease_until = ? WHERE id = ?",
+            ((datetime.now(timezone.utc)
+              - timedelta(minutes=1)).isoformat(), r2["id"]))
+    token2 = database.claim_letter_processing(device_id, r2["id"])
+    assert token2 and token2 != token
+    database.release_letter_processing(r2["id"], token)  # stale: no-op
+    assert database.claim_letter_processing(device_id, r2["id"]) is None
+    database.release_letter_processing(r2["id"], token2)

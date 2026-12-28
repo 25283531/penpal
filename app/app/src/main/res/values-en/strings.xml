@@ -83,10 +83,10 @@
     <string name="crisis_dialog_title">Please take care of yourself first</string>
     <string name="crisis_dialog_body">We are worried about you. You do not have to carry this alone — the hotlines below are answered by trained people. Please contact someone who can really help, or tell a person you trust.</string>
     <string name="crisis_dialog_ok">I understand</string>
-    <string name="letter_sent_rules">Your first letter gets a reply today; after that, free accounts get a reply every 3 days and members every day. This isn\'t instant messaging — it\'s slow mail, so please be patient.</string>
+    <string name="letter_sent_rules">Account first reply in about a minute; then free 3 days, member 1 day, premium first each day 12 hours (others 1 day). Slow mail — please be patient.</string>
     <string name="letter_sent_reminder">When the reply arrives it will show up in your Letters timeline, and you\'ll get a reminder.</string>
-    <string name="letter_write_intro">Your first letter gets a reply today; after that, free accounts get a reply every 3 days and members every day. This isn\'t instant messaging — it\'s slow mail. You can send at most 1 letter a day.</string>
-    <string name="letter_detail_rule">First reply the same day; after that, free accounts get a reply every 3 days and members every day. This isn\'t instant messaging — it\'s slow mail.</string>
+    <string name="letter_write_intro">Account first reply in about a minute; then free 3 days, member 1 day, premium first each day 12 hours. Daily: free 1, member 2, premium 3; max 1/day to the same pen pal; unlimited pen pals.</string>
+    <string name="letter_detail_rule">Account first in about a minute; then free 3 days, member 1 day, premium first each day 12 hours. Slow mail.</string>
 
     <string name="account_title">Account</string>
     <string name="account_not_logged_in">Not signed in with email (browsing only — writing needs an email account)</string>
@@ -163,11 +163,11 @@
     <string name="me_membership_free">Free</string>
     <string name="me_plan_member">Member</string>
     <string name="me_plan_premium">Premium</string>
-    <string name="me_membership_plan">Free: 1 pen pal · 1 letter a day · account first reply in about a minute, then every 3 days</string>
+    <string name="me_membership_plan">Free: unlimited pen pals · 1 letter a day · account first reply in about a minute, then 3 days</string>
     <string name="me_points">Points</string>
     <string name="me_points_current">Current points: %1$d</string>
     <string name="me_points_loading">Loading points…</string>
-    <string name="me_points_hint">Write +1 · Finish a reply +1 · Daily sign-in +1; points open pen pals tier by tier (from 100, 15 tiers cover everyone), members may open early by choice</string>
+    <string name="me_points_hint">Write +1 · Finish a reply +1 · Daily sign-in +1; points redeem past-issue pen pals (from 100, every non-default pen pal); members earn 1 archive ticket / 30 days (hold max 2, redeem permanent)</string>
     <string name="me_unlocks">Unlock progress</string>
     <string name="me_unlocks_line">Unlocked %1$d (%2$s)</string>
     <string name="me_tag_activity">Activity</string>
@@ -215,8 +215,6 @@
     <string name="notification_permission_text">With notifications on, you\'ll be reminded to read and write at 8am and 8pm every day.</string>
 
     <!-- Localised error messages (see values/strings.xml for the contract). -->
-    <string name="err_unanswered_letter">This pen pal still has an unanswered letter. Wait for the reply before writing again.</string>
-    <string name="err_character_limit">You\'ve reached your active pen pal limit (%1$d). End a relationship or upgrade your membership first.</string>
     <string name="err_daily_limit">You\'ve used up today\'s letter allowance. Please write again tomorrow.</string>
     <string name="err_too_frequent">Too many requests. Please try again in a little while.</string>
     <string name="err_character_locked">This pen pal isn\'t in the current issue. Redeem a past-issue pen pal with points, invitations, member choice or premium.</string>
@@ -273,8 +271,14 @@
     <string name="sub_plan_member">Member</string>
     <string name="sub_plan_premium">Premium</string>
     <string name="sub_expires_at">Valid until %1$s</string>
-    <string name="sub_member_benefits">· Replies arrive daily, no more three-day wait\n· Open any pen pal early, by choice (yours to write to for good)\n· Still 1 pen pal at a time — opening correspondence and simultaneous pen pals are different things</string>
-    <string name="sub_premium_benefits">· Replies arrive daily, no more three-day wait\n· Every pen pal open (anyone you write to stays open)\n· Write to 5 pen pals at the same time\n· Send up to 5 letters a day</string>
+    <string name="sub_member_benefits">· Replies in 1 day
+· 2 letters a day (max 1/day to the same pen pal), unlimited pen pals
+· 1 archive ticket / 30 days (hold max 2, permanent)
+· Expedite 1 reply a month</string>
+    <string name="sub_premium_benefits">· First letter each day replies in 12 hours, others in 1 day
+· 3 letters a day (max 1/day to the same pen pal), unlimited pen pals
+· All past-issue pen pals open (written-to permanent)
+· Expedite 2 replies a month</string>
     <string name="sub_period_monthly">Monthly</string>
     <string name="sub_period_yearly">Yearly</string>
     <string name="sub_price_per_month">%1$s / month</string>
@@ -298,7 +302,7 @@
     <string name="sub_register_first">Subscription benefits are tied to your email account. Please register or sign in first.</string>
     <string name="sub_manage_in_store">You already have a paid subscription. To change your plan, switch between monthly and yearly billing, or cancel, go to subscription management in your app store.</string>
     <string name="me_subscription_entry">Subscription</string>
-    <string name="me_subscription_hint">Daily replies; members open early by choice, premium opens everyone and allows 5 at once</string>
+    <string name="me_subscription_hint">Member: 2/day, 1-day replies, archive ticket 1/30 days, expedite 1/month. Premium: 3/day, first reply 12h, archive all open, expedite 2/month. Unlimited pen pals.</string>
 
     <!-- Memory management (B4): per-pen-pal memories, delete, stop-all. -->
     <string name="me_memory_entry">Memory</string>
@@ -402,19 +406,17 @@
     <string name="me_region_current">Current: %1$s</string>
     <string name="me_region_unset">Not set yet — system region is used</string>
     <string name="err_member_required">Opening early needs a membership; points also open pen pals tier by tier</string>
-    <string name="err_member_choice_quota">Member early-open choices for this period are used up; points also open pen pals tier by tier</string>
+    <string name="err_member_choice_quota">No archive ticket yet: members earn 1 per 30 days, hold max 2; points/invites also redeem</string>
     <string name="err_invalid_region">Region format: two-letter country code, province/state up to 64 characters</string>
     <string name="mailbox_filter_unsent">Unsent</string>
     <string name="mailbox_unsent_empty">No unsent letters. A letter you started will wait here.</string>
     <string name="mailbox_unsent_to">To %1$s · not posted yet</string>
     <string name="mailbox_unsent_continue">Tap to keep writing</string>
-    <string name="character_switch">Switch pen pal</string>
-    <string name="character_switch_back">Switch back to this pen pal</string>
-    <string name="character_switch_title">Switch to %1$s?</string>
-    <string name="character_switch_body">Your current pen pal pauses — never ends: every letter is kept, you can switch back anytime, and a letter already on its way still gets its reply. The daily send limit counts per account, whoever you write to (free/member: 1 a day), and the reply rhythm does not change — only your account\'s first-ever letter replies in about a minute; after that, free every 3 days, members daily. Switching resets neither.</string>
-    <string name="character_switch_confirm">Switch to them</string>
-    <string name="character_switch_cancel">Not yet</string>
-    <string name="character_switch_done">Switched — your earlier letters are all kept</string>
-    <string name="character_paused_note">Paused · letters kept, switch back anytime</string>
     <string name="character_active_note">Current pen pal</string>
+    <string name="letter_expedite">Expedite reply</string>
+    <string name="letter_expedite_hint">Member 1/month, premium 2/month; reply generation starts now. Crisis replies never use quota.</string>
+    <string name="letter_expedite_confirm">Use 1 monthly expedite so this reply starts generating now?</string>
+    <string name="err_character_daily_limit">At most 1 letter a day to the same pen pal — write again tomorrow</string>
+    <string name="err_expedite_quota">Monthly expedite used up (member 1/month, premium 2/month)</string>
+    <string name="err_expedite_not_earliest">Only the earliest in-transit letter to this pen pal can be expedited</string>
 </resources>

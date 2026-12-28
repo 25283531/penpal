@@ -34,9 +34,10 @@ data class Notice(val resId: Int, val args: List<Any> = emptyList())
 
 /** Stable keys for every user-facing error. Each maps to R.string.err_*. */
 enum class ErrorKey {
-    UNANSWERED_LETTER,
-    CHARACTER_LIMIT,
     DAILY_LIMIT,
+    CHARACTER_DAILY_LIMIT,
+    EXPEDITE_QUOTA,
+    EXPEDITE_NOT_EARLIEST,
     TOO_FREQUENT,
     CHARACTER_LOCKED,
     MEMBER_REQUIRED,
@@ -92,9 +93,10 @@ enum class ErrorKey {
 data class ErrorMapping(val key: ErrorKey, val args: List<Any> = emptyList())
 
 fun ErrorKey.resId(): Int = when (this) {
-    ErrorKey.UNANSWERED_LETTER -> R.string.err_unanswered_letter
-    ErrorKey.CHARACTER_LIMIT -> R.string.err_character_limit
     ErrorKey.DAILY_LIMIT -> R.string.err_daily_limit
+    ErrorKey.CHARACTER_DAILY_LIMIT -> R.string.err_character_daily_limit
+    ErrorKey.EXPEDITE_QUOTA -> R.string.err_expedite_quota
+    ErrorKey.EXPEDITE_NOT_EARLIEST -> R.string.err_expedite_not_earliest
     ErrorKey.TOO_FREQUENT -> R.string.err_too_frequent
     ErrorKey.CHARACTER_LOCKED -> R.string.err_character_locked
     ErrorKey.MEMBER_REQUIRED -> R.string.err_member_required
@@ -156,9 +158,10 @@ fun ErrorKey.resId(): Int = when (this) {
  * exists. The same applies to the "该邮箱已注册" detail wording in
  * DETAIL_RULES below. */
 private fun keyForCode(code: String): ErrorKey? = when (code) {
-    "unanswered_letter" -> ErrorKey.UNANSWERED_LETTER
-    "active_character_limit" -> ErrorKey.CHARACTER_LIMIT
     "daily_send_limit" -> ErrorKey.DAILY_LIMIT
+    "character_daily_limit" -> ErrorKey.CHARACTER_DAILY_LIMIT
+    "expedite_quota_exceeded" -> ErrorKey.EXPEDITE_QUOTA
+    "letter_not_earliest_in_transit" -> ErrorKey.EXPEDITE_NOT_EARLIEST
     "rate_limited" -> ErrorKey.TOO_FREQUENT
     "character_locked", "character_not_in_current_issue" -> ErrorKey.CHARACTER_LOCKED
     "member_required_for_early_open" -> ErrorKey.MEMBER_REQUIRED
@@ -221,11 +224,9 @@ private fun keyForCode(code: String): ErrorKey? = when (code) {
  * string — only a key.
  */
 private val DETAIL_RULES: List<Pair<String, ErrorKey>> = listOf(
-    "active character limit reached" to ErrorKey.CHARACTER_LIMIT,
     "reconnect window (30 days) has passed" to ErrorKey.RELATIONSHIP_GONE,
     "this relationship ended more than 30 days ago" to ErrorKey.RELATIONSHIP_GONE,
     "daily send limit reached" to ErrorKey.DAILY_LIMIT,
-    "unanswered letter" to ErrorKey.UNANSWERED_LETTER,
     "character is locked" to ErrorKey.CHARACTER_LOCKED,
     "letter is empty" to ErrorKey.LETTER_EMPTY,
     "must be at most 2000" to ErrorKey.LETTER_TOO_LONG,
@@ -314,22 +315,12 @@ internal fun parseLimitCount(detail: String?): Int {
 fun errorMappingFor(code: String?, status: Int?, detail: String?): ErrorMapping {
     val fromCode = code?.trim()?.takeIf { it.isNotEmpty() }?.let { keyForCode(it) }
     if (fromCode != null) {
-        val args = if (fromCode == ErrorKey.CHARACTER_LIMIT) {
-            listOf(parseLimitCount(detail))
-        } else {
-            emptyList()
-        }
-        return ErrorMapping(fromCode, args)
+return ErrorMapping(fromCode)
     }
     if (!detail.isNullOrBlank()) {
         for ((needle, key) in DETAIL_RULES) {
             if (needle in detail) {
-                val args = if (key == ErrorKey.CHARACTER_LIMIT) {
-                    listOf(parseLimitCount(detail))
-                } else {
-                    emptyList()
-                }
-                return ErrorMapping(key, args)
+return ErrorMapping(key)
             }
         }
     }

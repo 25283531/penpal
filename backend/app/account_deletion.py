@@ -89,6 +89,7 @@ _DEVICE_TABLES = (
     "point_events",
     "unlocks",
     "subscriptions",
+    "entitlement_state",
 )
 
 _EMAIL_TABLES = (

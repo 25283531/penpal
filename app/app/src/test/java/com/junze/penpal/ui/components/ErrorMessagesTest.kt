@@ -18,9 +18,8 @@ import retrofit2.Response
  * for parity by check_strings.py (every ErrorKey must have a string
  * in both files).
  *
- * The two reported bugs are covered first: a 409 with
- * code=unanswered_letter and a 409 with code=active_character_limit
- * must map to their specific keys (never to the raw English detail).
+ * Legacy active-limit / unanswered codes are no longer emitted
+ * (unlimited pen pals; in-transit letters do not block sending).
  */
 class ErrorMessagesTest {
 
@@ -29,53 +28,7 @@ class ErrorMessagesTest {
         return HttpException(Response.error<Any>(status, responseBody))
     }
 
-    // ---- The two reported 409s ----
-
-    @Test
-    fun unansweredLetter_409_byCode() {
-        val e = httpError(
-            409,
-            """{"detail":"this character has an unanswered letter; wait for the reply before writing again","code":"unanswered_letter"}"""
-        )
-        assertEquals(ErrorMapping(ErrorKey.UNANSWERED_LETTER), e.errorMapping())
-    }
-
-    @Test
-    fun unansweredLetter_409_byDetailOnly() {
-        // Older responses may carry no `code`: the detail substring
-        // fallback must still find the specific key.
-        val e = httpError(
-            409,
-            """{"detail":"this character has an unanswered letter; wait for the reply before writing again"}"""
-        )
-        assertEquals(ErrorMapping(ErrorKey.UNANSWERED_LETTER), e.errorMapping())
-    }
-
-    @Test
-    fun activeCharacterLimit_409_byCode_withCount() {
-        val e = httpError(
-            409,
-            """{"detail":"active character limit reached (1); end a relationship or upgrade first","code":"active_character_limit"}"""
-        )
-        assertEquals(
-            ErrorMapping(ErrorKey.CHARACTER_LIMIT, listOf(1)),
-            e.errorMapping()
-        )
-    }
-
-    @Test
-    fun activeCharacterLimit_409_byDetailOnly_withCount() {
-        val e = httpError(
-            409,
-            """{"detail":"active character limit reached (5); end a relationship or upgrade first"}"""
-        )
-        assertEquals(
-            ErrorMapping(ErrorKey.CHARACTER_LIMIT, listOf(5)),
-            e.errorMapping()
-        )
-    }
-
-    // ---- Other letter / account errors ----
+    // ---- Letter / account errors ----
 
     @Test
     fun dailySendLimit_429() {
