@@ -796,13 +796,20 @@ def test_archive_ticket_anchor_freezes_while_nonmember():
     # Rejoining as member gains nothing from the free gap.
     assert database.entitlement_state(
         device_id, "member")["archive_tickets"] == 1
-    # 11 more member days complete the 30d period.
+    # 11 more member days complete the 30d period (subscription
+    # segment start backdated with the clock, as real passage
+    # would leave it 11d in the past).
     with database.connect() as conn:
         conn.execute(
             "UPDATE entitlement_state SET ticket_anchor_at ="
             " datetime(ticket_anchor_at, '-11 days'),"
             " ticket_anchor_last_seen_at ="
             " datetime(ticket_anchor_last_seen_at, '-11 days')"
+            " WHERE device_id = ?", (device_id,))
+        conn.execute(
+            "UPDATE subscriptions SET created_at ="
+            " datetime(created_at, '-11 days'), period_started_at ="
+            " datetime(period_started_at, '-11 days')"
             " WHERE device_id = ?", (device_id,))
     assert database.entitlement_state(
         device_id, "member")["archive_tickets"] == 2
@@ -829,9 +836,11 @@ def test_archive_ticket_resubscribe_after_90d_no_banking():
         # Old subscription covered until 90d ago; resubscribe is a
         # new row starting now.
         conn.execute(
-            "UPDATE subscriptions SET created_at = ?, expires_at = ?,"
+            "UPDATE subscriptions SET created_at = ?,"
+            " period_started_at = ?, expires_at = ?,"
             " status = 'expired' WHERE device_id = ?",
             ((now - timedelta(days=120)).isoformat(),
+             (now - timedelta(days=120)).isoformat(),
              (now - timedelta(days=90)).isoformat(), device_id))
     database.upsert_subscription(
         device_id=device_id, platform="google",
@@ -870,11 +879,137 @@ def test_archive_ticket_continuous_member_90d_earns_cap():
             ((now - timedelta(days=90)).isoformat(),
              (now - timedelta(days=90)).isoformat(), device_id))
         conn.execute(
-            "UPDATE subscriptions SET created_at = ?"
-            " WHERE device_id = ?",
-            ((now - timedelta(days=90)).isoformat(), device_id))
+            "UPDATE subscriptions SET created_at = ?,"
+            " period_started_at = ? WHERE device_id = ?",
+            ((now - timedelta(days=90)).isoformat(),
+             (now - timedelta(days=90)).isoformat(), device_id))
     assert database.entitlement_state(
         device_id, "member")["archive_tickets"] == 2
+
+
+def test_archive_ticket_same_token_resubscribe_gap90_no_banking():
+    """Same purchase token resubscribing after a 90d unobserved
+    lapse updates the SAME row in place: period_started_at resets
+    to the resubscribe moment so the coverage chain sees the gap.
+    No banking; pre-lapse 20d progress preserved."""
+    tok, device_id = _registered(
+        f"sametok-{uuid.uuid4().hex[:8]}@example.com")
+    _subscribe_member(device_id)
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 1
+    now = datetime.now(timezone.utc)
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE entitlement_state SET ticket_anchor_at = ?,"
+            " ticket_anchor_last_seen_at = ? WHERE device_id = ?",
+            ((now - timedelta(days=110)).isoformat(),
+             (now - timedelta(days=90)).isoformat(), device_id))
+        conn.execute(
+            "UPDATE subscriptions SET created_at = ?,"
+            " period_started_at = ?, expires_at = ?,"
+            " status = 'expired' WHERE device_id = ?",
+            ((now - timedelta(days=120)).isoformat(),
+             (now - timedelta(days=120)).isoformat(),
+             (now - timedelta(days=90)).isoformat(), device_id))
+    # Same token as _subscribe_member: same row resurrected.
+    row = database.upsert_subscription(
+        device_id=device_id, platform="google",
+        product_id="penpal_member_monthly", tier="member",
+        purchase_token_hash=hashlib.sha256(
+            f"member-{device_id}".encode()).hexdigest(),
+        original_transaction_id=None, status="active",
+        expires_at=(now + timedelta(days=30)).isoformat(),
+        auto_renew=True)
+    subs = database.list_subscriptions(device_id)
+    assert len(subs) == 1  # in-place resurrection, no new row
+    period = datetime.fromisoformat(row["period_started_at"])
+    assert period > now - timedelta(days=1)  # segment reset to now
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 1
+    # Idempotent: a second sighting must not shift again / bank.
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 1
+    # Preserved 20d progress completes after ~10 more member days.
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE entitlement_state SET ticket_anchor_at ="
+            " datetime(ticket_anchor_at, '-11 days')"
+            " WHERE device_id = ?", (device_id,))
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 2
+
+
+def test_archive_ticket_continuous_renewal_keeps_period_start():
+    """Continuous renewal of the same token (renewed before expiry)
+    keeps period_started_at at the original segment start, so 90d
+    of continuous membership still accrues to the cap."""
+    tok, device_id = _registered(
+        f"renew-{uuid.uuid4().hex[:8]}@example.com")
+    _subscribe_member(device_id)
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 1
+    now = datetime.now(timezone.utc)
+    segment_start = now - timedelta(days=90)
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE entitlement_state SET ticket_anchor_at = ?,"
+            " ticket_anchor_last_seen_at = ? WHERE device_id = ?",
+            (segment_start.isoformat(), segment_start.isoformat(),
+             device_id))
+        # Subscribed 90d ago, current period still running.
+        conn.execute(
+            "UPDATE subscriptions SET created_at = ?,"
+            " period_started_at = ?, expires_at = ?"
+            " WHERE device_id = ?",
+            (segment_start.isoformat(), segment_start.isoformat(),
+             (now + timedelta(days=1)).isoformat(), device_id))
+    row = database.upsert_subscription(
+        device_id=device_id, platform="google",
+        product_id="penpal_member_monthly", tier="member",
+        purchase_token_hash=hashlib.sha256(
+            f"member-{device_id}".encode()).hexdigest(),
+        original_transaction_id=None, status="active",
+        expires_at=(now + timedelta(days=31)).isoformat(),
+        auto_renew=True)
+    assert row["period_started_at"] == segment_start.isoformat()
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 2
+
+
+def test_archive_ticket_notification_resubscribe_resets_period():
+    """Apple notification CAS resurrecting the same row after a 90d
+    lapse resets period_started_at inside the UPDATE (no
+    read-then-write), so tickets do not bank."""
+    tok, device_id = _registered(
+        f"casresub-{uuid.uuid4().hex[:8]}@example.com")
+    _subscribe_member(device_id)
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 1
+    now = datetime.now(timezone.utc)
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE entitlement_state SET ticket_anchor_at = ?,"
+            " ticket_anchor_last_seen_at = ? WHERE device_id = ?",
+            ((now - timedelta(days=110)).isoformat(),
+             (now - timedelta(days=90)).isoformat(), device_id))
+        conn.execute(
+            "UPDATE subscriptions SET created_at = ?,"
+            " period_started_at = ?, expires_at = ?,"
+            " status = 'expired' WHERE device_id = ?",
+            ((now - timedelta(days=120)).isoformat(),
+             (now - timedelta(days=120)).isoformat(),
+             (now - timedelta(days=90)).isoformat(), device_id))
+    sub = database.list_subscriptions(device_id)[0]
+    row = database.update_subscription_if_newer_notification(
+        sub["id"], 2000, status="active",
+        expires_at=(now + timedelta(days=30)).isoformat(),
+        auto_renew=True, last_notification_uuid="cas-resub-1",
+        last_notification_signed_date=2000)
+    assert row is not None
+    period = datetime.fromisoformat(row["period_started_at"])
+    assert period > now - timedelta(days=1)
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 1
 
 
 def test_expedite_only_earliest_in_transit_same_penpal():

@@ -802,6 +802,14 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     original_transaction_id TEXT,
     status TEXT NOT NULL,
     expires_at TEXT,
+    -- Start of the CURRENT continuous coverage segment for this
+    -- row: set on first subscribe, kept across continuous
+    -- renewals, reset when the same row resubscribes after a
+    -- lapse (same purchase token / original transaction). The
+    -- archive-ticket anchor is bounded by it so an unobserved
+    -- lapse cannot bank tickets. NULL on pre-column rows means
+    -- "segment start unknown, fall back to created_at".
+    period_started_at TEXT,
     auto_renew INTEGER NOT NULL DEFAULT 0,
     -- Last applied Apple Server Notification (idempotency/ordering):
     -- redeliveries of the same UUID are dropped and notifications
@@ -1222,6 +1230,7 @@ def _migrate_columns() -> None:
         "subscriptions": [
             ("last_notification_uuid", "TEXT"),
             ("last_notification_signed_date", "INTEGER"),
+            ("period_started_at", "TEXT"),
         ],
     }
     with connect() as conn:
@@ -2802,6 +2811,46 @@ def _subscription_row(row) -> dict | None:
     return d
 
 
+_ENTITLED_STATUSES = ("active", "grace", "canceled")
+# Renewal timing grace shared with the ticket coverage chain: a
+# resubscribe within this window of the old expiry still counts as
+# continuous coverage.
+_COVERAGE_GRACE = timedelta(days=2)
+
+
+def _period_started_at(existing, *, tier: str, status: str,
+                       expires_at: str | None, now: str) -> str:
+    """Start of the row's current continuous coverage segment.
+
+    Kept across continuous renewals; reset to ``now`` when the same
+    row comes back after a lapse (old expiry beyond the grace
+    window, or an expired/refunded row becoming entitled again) so
+    the archive-ticket coverage chain can see the gap that an
+    in-place row update would otherwise hide. A tier change INTO
+    member also resets it: premium time must not count as member
+    coverage for ticket accrual. Legacy rows (NULL) backfill from
+    created_at on their next continuous write.
+    """
+    prev_period = (dict(existing).get("period_started_at")
+                   or existing["created_at"])
+    if status not in _ENTITLED_STATUSES:
+        return prev_period
+    new_expires = _parse_dt(expires_at)
+    now_dt = _parse_dt(now)
+    if new_expires is None or now_dt is None or new_expires <= now_dt:
+        return prev_period
+    if tier == "member" and existing["tier"] != "member":
+        return now
+    prev_expires = _parse_dt(existing["expires_at"])
+    if prev_expires is not None:
+        if prev_expires < now_dt - _COVERAGE_GRACE:
+            return now
+        return prev_period
+    if existing["status"] in ("expired", "refunded"):
+        return now
+    return prev_period
+
+
 def upsert_subscription(
     *, device_id: str, platform: str, product_id: str, tier: str,
     purchase_token_hash: str | None, original_transaction_id: str | None,
@@ -2854,10 +2903,12 @@ def upsert_subscription(
                 " purchase_token_hash = COALESCE(?, purchase_token_hash),"
                 " original_transaction_id ="
                 "   COALESCE(?, original_transaction_id),"
-                " status = ?, expires_at = ?, auto_renew = ?,"
-                " updated_at = ? WHERE id = ?",
+                " status = ?, expires_at = ?, period_started_at = ?,"
+                " auto_renew = ?, updated_at = ? WHERE id = ?",
                 (product_id, tier, purchase_token_hash,
                  original_transaction_id, status, expires_at,
+                 _period_started_at(existing, tier=tier, status=status,
+                                    expires_at=expires_at, now=now),
                  1 if auto_renew else 0, now, existing["id"]),
             )
             row_id = existing["id"]
@@ -2866,11 +2917,11 @@ def upsert_subscription(
                 "INSERT INTO subscriptions (device_id, platform,"
                 " product_id, tier, purchase_token_hash,"
                 " original_transaction_id, status, expires_at,"
-                " auto_renew, created_at, updated_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " period_started_at, auto_renew, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (device_id, platform, product_id, tier,
                  purchase_token_hash, original_transaction_id, status,
-                 expires_at, 1 if auto_renew else 0, now, now),
+                 expires_at, now, 1 if auto_renew else 0, now, now),
             )
             row_id = cur.lastrowid
         row = conn.execute(
@@ -2916,6 +2967,33 @@ def list_subscriptions(device_id: str) -> list[dict]:
     return [_subscription_row(r) for r in rows]
 
 
+def _period_started_case(fields: dict, now: str) -> tuple[str, list]:
+    """SQL twin of _period_started_at for the partial-update paths,
+    where the old row must be judged inside the UPDATE itself (the
+    Apple CAS must not read-then-write). Effective new values fall
+    back to the stored ones; timestamps compare lexicographically
+    as ISO-8601, like the expires_at monotonic guard below."""
+    entitled = ", ".join(f"'{s}'" for s in _ENTITLED_STATUSES)
+    grace_floor = (_parse_dt(now) - _COVERAGE_GRACE).isoformat()
+    sql = (
+        "period_started_at = CASE"
+        f" WHEN COALESCE(?, status) NOT IN ({entitled})"
+        "   THEN COALESCE(period_started_at, created_at)"
+        " WHEN COALESCE(?, expires_at) IS NULL"
+        "   OR COALESCE(?, expires_at) <= ?"
+        "   THEN COALESCE(period_started_at, created_at)"
+        " WHEN COALESCE(?, tier) = 'member' AND tier != 'member'"
+        "   THEN ?"
+        " WHEN expires_at IS NOT NULL AND expires_at < ? THEN ?"
+        " WHEN expires_at IS NULL"
+        "   AND status IN ('expired', 'refunded') THEN ?"
+        " ELSE COALESCE(period_started_at, created_at) END")
+    params = [fields.get("status"), fields.get("expires_at"),
+              fields.get("expires_at"), now, fields.get("tier"), now,
+              grace_floor, now, now]
+    return sql, params
+
+
 def _validate_subscription_update(fields: dict) -> None:
     allowed = {"status", "expires_at", "auto_renew", "product_id", "tier",
                "last_notification_uuid", "last_notification_signed_date"}
@@ -2946,8 +3024,12 @@ def update_subscription(subscription_id: int, **fields) -> dict | None:
     for key, value in fields.items():
         sets.append(f"{key} = ?")
         values.append((1 if value else 0) if key == "auto_renew" else value)
+    now = _now_iso()
+    period_sql, period_params = _period_started_case(fields, now)
+    sets.append(period_sql)
+    values.extend(period_params)
     sets.append("updated_at = ?")
-    values.append(_now_iso())
+    values.append(now)
     values.append(subscription_id)
     with connect() as conn:
         conn.execute(
@@ -3017,8 +3099,12 @@ def update_subscription_if_newer_notification(
             sets.append(f"{key} = ?")
             values.append(
                 (1 if value else 0) if key == "auto_renew" else value)
+    now = _now_iso()
+    period_sql, period_params = _period_started_case(fields, now)
+    sets.append(period_sql)
+    values.extend(period_params)
     sets.append("updated_at = ?")
-    values.append(_now_iso())
+    values.append(now)
     values.extend([subscription_id, signed_date])
     with connect() as conn:
         cur = conn.execute(
@@ -7337,28 +7423,35 @@ def _entitlement_row(conn, device_id: str) -> dict:
 
 
 def _shift_anchor_for_coverage_gap(conn, device_id: str,
-                                   anchor, now):
+                                   anchor, now, last_seen=None):
     """No-sighting gap guard: freeze-on-sighting cannot see a lapse
     nobody observed (member -> lapse 90d with no calls -> resubscribe
     looks identical to continuous membership in entitlement_state).
-    The subscriptions table can: a resubscribe is a NEW row whose
-    coverage starts after the old row expired, while a continuous
-    member's row (renewed in place) covers the whole span. Shift the
-    anchor forward by the uncovered gap, preserving pre-lapse
-    partial progress; continuous coverage shifts nothing. No
-    subscription rows / no prior expired row = no evidence of a
-    lapse, anchor unchanged."""
+    The subscriptions table can: each row's coverage starts at
+    max(created_at, period_started_at) — period_started_at is the
+    current continuous segment's start, reset when the SAME row
+    resubscribes after a lapse (same token / original transaction
+    updated in place), kept across continuous renewals. Chain those
+    coverage intervals backwards (2d grace); the chain start bounds
+    the anchor. Shift the anchor forward by the uncovered gap,
+    preserving pre-lapse partial progress; continuous coverage
+    shifts nothing. No subscription rows = no evidence of a lapse,
+    anchor unchanged."""
     if anchor is None:
         return anchor
     rows = []
     for r in conn.execute(
-            "SELECT created_at, expires_at FROM subscriptions"
+            "SELECT created_at, expires_at, period_started_at"
+            " FROM subscriptions"
             " WHERE device_id = ? AND tier = 'member'",
             (device_id,)).fetchall():
         created = _parse_dt(r["created_at"])
         expires = _parse_dt(r["expires_at"])
+        period = _parse_dt(dict(r).get("period_started_at"))
         if created is not None and expires is not None:
-            rows.append((created, expires))
+            # Coverage start: max(chain row creation, segment start).
+            start = max(created, period) if period else created
+            rows.append((start, expires))
     current = [c for c, e in rows if e > now]
     if not current:
         return anchor
@@ -7368,21 +7461,29 @@ def _shift_anchor_for_coverage_gap(conn, device_id: str,
     changed = True
     while changed:
         changed = False
-        for created, expires in rows:
-            if created < start and expires >= start - timedelta(days=2):
-                start = created
+        for cov_start, expires in rows:
+            if cov_start < start and expires >= start - _COVERAGE_GRACE:
+                start = cov_start
                 changed = True
-    prev_ends = [e for c, e in rows if e < start - timedelta(days=2)]
-    if not prev_ends or anchor >= start:
+    if anchor >= start:
         return anchor
-    prev_end = max(prev_ends)
-    if anchor <= prev_end:
+    prev_ends = [e for c, e in rows if e < start - _COVERAGE_GRACE]
+    if prev_ends and anchor <= max(prev_ends):
         # Anchor predates the lapse: shift by the uncovered gap so
         # only member time counts, partial progress preserved.
-        return anchor + (start - prev_end)
-    # Anchor inside the gap can only be a freeze-shifted anchor
-    # (sightings while non-member already moved it); keep it.
-    return anchor
+        return anchor + (start - max(prev_ends))
+    # No prior row ends before the chain start, yet the anchor
+    # predates it: the current row itself was resurrected in place
+    # (period_started_at reset past the anchor), or the anchor sits
+    # inside the gap after freeze sightings. Either way member time
+    # stopped at the last sighting; shift by the time from there to
+    # the coverage start, preserving progress up to last_seen. A
+    # sighting at/after the coverage start means this segment was
+    # already accounted for — never shift twice.
+    freeze_point = max(anchor, last_seen) if last_seen else anchor
+    if freeze_point >= start:
+        return anchor
+    return anchor + (start - freeze_point)
 
 
 def _accrue_archive_tickets(conn, device_id: str, plan: str) -> dict:
@@ -7416,7 +7517,8 @@ def _accrue_archive_tickets(conn, device_id: str, plan: str) -> dict:
             (anchor.isoformat() if anchor else None,
              now.isoformat(), _now_iso(), device_id))
         return _entitlement_row(conn, device_id)
-    anchor = _shift_anchor_for_coverage_gap(conn, device_id, anchor, now)
+    anchor = _shift_anchor_for_coverage_gap(
+        conn, device_id, anchor, now, last_seen)
     if anchor is None:
         # First ticket immediately on becoming a member, then
         # +1 every 30 days (cap 2).
