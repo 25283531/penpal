@@ -54,6 +54,7 @@ ERROR_CODES: dict[str, str] = {
     "letter_not_in_transit": "letter is not in transit",
     "letter_already_expedited": "letter already expedited",
     "letter_already_due": "reply is already due",
+    "letter_not_earliest_in_transit": "only the earliest in-transit letter to this pen pal can be expedited",
     "crisis_letter_not_expeditable": "crisis replies are already immediate",
     "relationship_not_found": "no such relationship",
     "relationship_expired": "relationship ended >30 days ago / reconnect window passed",

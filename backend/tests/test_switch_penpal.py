@@ -770,3 +770,71 @@ def test_archive_ticket_accrual_cap_two():
               - timedelta(days=95)).isoformat(), device_id))
     state = database.entitlement_state(device_id, "member")
     assert state["archive_tickets"] == 2  # cap, no banking beyond
+
+
+def test_archive_ticket_anchor_freezes_while_nonmember():
+    """20 member days + 90 free days must NOT bank a ticket on
+    rejoin; the remaining ~10 member days still count (freeze,
+    not reset). Premium freezes the same way."""
+    tok, device_id = _registered(
+        f"freeze-{uuid.uuid4().hex[:8]}@example.com")
+    _subscribe_member(device_id)
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 1
+    now = datetime.now(timezone.utc)
+    with database.connect() as conn:
+        # Anchor 110d ago, last seen 90d ago: 20d member progress,
+        # then 90d away.
+        conn.execute(
+            "UPDATE entitlement_state SET ticket_anchor_at = ?,"
+            " ticket_anchor_last_seen_at = ? WHERE device_id = ?",
+            ((now - timedelta(days=110)).isoformat(),
+             (now - timedelta(days=90)).isoformat(), device_id))
+    # Sighted as free: anchor shifts +90d, progress frozen at 20d.
+    assert database.entitlement_state(
+        device_id, "free")["archive_tickets"] == 1
+    # Rejoining as member gains nothing from the free gap.
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 1
+    # 11 more member days complete the 30d period.
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE entitlement_state SET ticket_anchor_at ="
+            " datetime(ticket_anchor_at, '-11 days'),"
+            " ticket_anchor_last_seen_at ="
+            " datetime(ticket_anchor_last_seen_at, '-11 days')"
+            " WHERE device_id = ?", (device_id,))
+    assert database.entitlement_state(
+        device_id, "member")["archive_tickets"] == 2
+
+
+def test_expedite_only_earliest_in_transit_same_penpal():
+    tok, device_id = _registered(
+        f"exp-earliest-{uuid.uuid4().hex[:8]}@example.com")
+    _subscribe_member(device_id)
+    assert _send(tok, "UK01").status_code == 201  # burn account-first
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE letters SET created_at = datetime('now', '-2 days')"
+            " WHERE device_id = ?", (device_id,))
+    r1 = _send(tok, "US01")
+    assert r1.status_code == 201, r1.text
+    with database.connect() as conn:
+        conn.execute(
+            "UPDATE letters SET created_at = datetime('now', '-1 day')"
+            " WHERE id = ?", (r1.json()["id"],))
+    r2 = _send(tok, "US01")
+    assert r2.status_code == 201, r2.text
+    # Later letter cannot leapfrog the unread earlier one; no burn.
+    r = client.post(f"/api/v1/letters/{r2.json()['id']}/expedite",
+                    headers=_auth(tok))
+    assert r.status_code == 409, r.text
+    assert r.json()["code"] == "letter_not_earliest_in_transit"
+    status = client.get("/api/v1/membership/status",
+                        headers=_auth(tok)).json()
+    assert status["expedite_remaining"] == 1
+    # Earliest expedites fine and consumes the one monthly quota.
+    r = client.post(f"/api/v1/letters/{r1.json()['id']}/expedite",
+                    headers=_auth(tok))
+    assert r.status_code == 200, r.text
+    assert r.json()["expedite_remaining"] == 0

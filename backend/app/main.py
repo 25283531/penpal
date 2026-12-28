@@ -2097,11 +2097,10 @@ def expedite_letter(letter_id: int,
     already immediate and never consume quota; already-due or
     already-expedited letters are refused without consuming."""
     _require_registered(device_id)
-    _device, tier = _device_plan(device_id)
+    _device, _tier = _device_plan(device_id)
     try:
         result = database.expedite_letter(
-            device_id, letter_id, _device["plan"],
-            tier["expedite_per_month"])
+            device_id, letter_id, _device["plan"])
     except database.ExpediteRejected as e:
         status = 404 if e.code == "letter_not_found" else 409
         if e.code == "expedite_quota_exceeded":

@@ -610,6 +610,7 @@ CREATE TABLE IF NOT EXISTS entitlement_state (
     device_id TEXT PRIMARY KEY,
     archive_tickets INTEGER NOT NULL DEFAULT 0,
     ticket_anchor_at TEXT,
+    ticket_anchor_last_seen_at TEXT,
     expedite_month TEXT,
     expedite_used INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
@@ -1214,6 +1215,9 @@ def _migrate_columns() -> None:
         ],
         "issue_characters": [
             ("is_carryover", "INTEGER NOT NULL DEFAULT 0"),
+        ],
+        "entitlement_state": [
+            ("ticket_anchor_last_seen_at", "TEXT"),
         ],
         "subscriptions": [
             ("last_notification_uuid", "TEXT"),
@@ -7323,9 +7327,10 @@ ARCHIVE_TICKET_PERIOD_DAYS = 30
 def _entitlement_row(conn, device_id: str) -> dict:
     conn.execute(
         "INSERT OR IGNORE INTO entitlement_state"
-        " (device_id, archive_tickets, ticket_anchor_at, expedite_month,"
-        " expedite_used, updated_at) VALUES (?, 0, NULL, NULL, 0, ?)",
-        (device_id, _now_iso()))
+        " (device_id, archive_tickets, ticket_anchor_at,"
+        " ticket_anchor_last_seen_at, expedite_month,"
+        " expedite_used, updated_at) VALUES (?, 0, NULL, ?, NULL, 0, ?)",
+        (device_id, _now_iso(), _now_iso()))
     return dict(conn.execute(
         "SELECT * FROM entitlement_state WHERE device_id = ?",
         (device_id,)).fetchone())
@@ -7336,13 +7341,32 @@ def _accrue_archive_tickets(conn, device_id: str, plan: str) -> dict:
     at most 2. Anchor starts at first member sighting; while full
     the anchor resets so tickets cannot bank beyond the cap.
     Premium redeems archive unlimited and does not accrue; earned
-    tickets are kept across downgrade. Free does not accrue."""
+    tickets are kept across downgrade. Free does not accrue.
+
+    Non-member time FREEZES accrual (Xiaowei P1): every sighting
+    while free/premium shifts the anchor forward by the time since
+    the last sighting, preserving partial member progress without
+    letting a long downgrade bank tickets on rejoin."""
     row = _entitlement_row(conn, device_id)
     now = datetime.now(timezone.utc)
-    if plan != "member":
-        return row
     anchor = _parse_dt(row.get("ticket_anchor_at"))
+    last_seen = _parse_dt(row.get("ticket_anchor_last_seen_at"))
     tickets = int(row["archive_tickets"])
+    if plan != "member":
+        if anchor is not None:
+            if last_seen is not None and now > last_seen:
+                anchor = anchor + (now - last_seen)
+            elif last_seen is None:
+                # No sighting baseline (pre-freeze row): restart the
+                # clock rather than bank unknown non-member time.
+                anchor = now
+        conn.execute(
+            "UPDATE entitlement_state SET ticket_anchor_at = ?,"
+            " ticket_anchor_last_seen_at = ?, updated_at = ?"
+            " WHERE device_id = ?",
+            (anchor.isoformat() if anchor else None,
+             now.isoformat(), _now_iso(), device_id))
+        return _entitlement_row(conn, device_id)
     if anchor is None:
         # First ticket immediately on becoming a member, then
         # +1 every 30 days (cap 2).
@@ -7360,8 +7384,10 @@ def _accrue_archive_tickets(conn, device_id: str, plan: str) -> dict:
                           days=ARCHIVE_TICKET_PERIOD_DAYS * gained))
     conn.execute(
         "UPDATE entitlement_state SET archive_tickets = ?,"
-        " ticket_anchor_at = ?, updated_at = ? WHERE device_id = ?",
-        (tickets, anchor.isoformat(), _now_iso(), device_id))
+        " ticket_anchor_at = ?, ticket_anchor_last_seen_at = ?,"
+        " updated_at = ? WHERE device_id = ?",
+        (tickets, anchor.isoformat(), now.isoformat(),
+         _now_iso(), device_id))
     return _entitlement_row(conn, device_id)
 
 
@@ -7404,12 +7430,18 @@ class ExpediteRejected(ValueError):
         self.code = code
 
 
-def expedite_letter(device_id: str, letter_id: int, plan: str,
-                    quota: int) -> dict:
+def expedite_letter(device_id: str, letter_id: int, plan: str) -> dict:
     """Move one in-transit user letter's reply to due-now, consuming
-    monthly quota atomically. Crisis letters are already due-now /
-    templated and never consume quota; account-first and already
-    due/expedited letters are refused without consuming."""
+    monthly quota atomically. Quota comes from the ONE tier table
+    (membership.tier_for) keyed by the entitled plan — callers do
+    not pass a second quota that could drift. Only the EARLIEST
+    in-transit letter to that pen pal may be expedited, so a later
+    letter never leapfrogs an unread earlier one. Crisis letters
+    are already due-now / templated and never consume quota;
+    account-first and already due/expedited letters are refused
+    without consuming."""
+    from .membership import tier_for
+    quota = int(tier_for(plan)["expedite_per_month"])
     def _exp(conn):
         row = conn.execute(
             "SELECT * FROM letters WHERE id = ? AND device_id = ?"
@@ -7422,6 +7454,16 @@ def expedite_letter(device_id: str, letter_id: int, plan: str,
         if row["expedited_at"]:
             raise ExpediteRejected(
                 "letter_already_expedited", "letter already expedited")
+        earlier = conn.execute(
+            "SELECT 1 FROM letters WHERE device_id = ?"
+            " AND character_id = ? AND direction = 'user'"
+            " AND status = 'in_transit' AND id < ? LIMIT 1",
+            (device_id, row["character_id"], letter_id)).fetchone()
+        if earlier is not None:
+            raise ExpediteRejected(
+                "letter_not_earliest_in_transit",
+                "only the earliest in-transit letter to this pen pal"
+                " can be expedited")
         due = _parse_dt(row["reply_due_at"])
         now = datetime.now(timezone.utc)
         if due is not None and due <= now:

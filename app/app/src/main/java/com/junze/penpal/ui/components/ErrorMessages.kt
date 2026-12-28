@@ -37,6 +37,7 @@ enum class ErrorKey {
     DAILY_LIMIT,
     CHARACTER_DAILY_LIMIT,
     EXPEDITE_QUOTA,
+    EXPEDITE_NOT_EARLIEST,
     TOO_FREQUENT,
     CHARACTER_LOCKED,
     MEMBER_REQUIRED,
@@ -95,6 +96,7 @@ fun ErrorKey.resId(): Int = when (this) {
     ErrorKey.DAILY_LIMIT -> R.string.err_daily_limit
     ErrorKey.CHARACTER_DAILY_LIMIT -> R.string.err_character_daily_limit
     ErrorKey.EXPEDITE_QUOTA -> R.string.err_expedite_quota
+    ErrorKey.EXPEDITE_NOT_EARLIEST -> R.string.err_expedite_not_earliest
     ErrorKey.TOO_FREQUENT -> R.string.err_too_frequent
     ErrorKey.CHARACTER_LOCKED -> R.string.err_character_locked
     ErrorKey.MEMBER_REQUIRED -> R.string.err_member_required
@@ -159,6 +161,7 @@ private fun keyForCode(code: String): ErrorKey? = when (code) {
     "daily_send_limit" -> ErrorKey.DAILY_LIMIT
     "character_daily_limit" -> ErrorKey.CHARACTER_DAILY_LIMIT
     "expedite_quota_exceeded" -> ErrorKey.EXPEDITE_QUOTA
+    "letter_not_earliest_in_transit" -> ErrorKey.EXPEDITE_NOT_EARLIEST
     "rate_limited" -> ErrorKey.TOO_FREQUENT
     "character_locked", "character_not_in_current_issue" -> ErrorKey.CHARACTER_LOCKED
     "member_required_for_early_open" -> ErrorKey.MEMBER_REQUIRED

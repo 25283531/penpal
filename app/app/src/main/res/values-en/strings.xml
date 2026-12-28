@@ -418,4 +418,5 @@
     <string name="letter_expedite_confirm">Use 1 monthly expedite so this reply starts generating now?</string>
     <string name="err_character_daily_limit">At most 1 letter a day to the same pen pal — write again tomorrow</string>
     <string name="err_expedite_quota">Monthly expedite used up (member 1/month, premium 2/month)</string>
+    <string name="err_expedite_not_earliest">Only the earliest in-transit letter to this pen pal can be expedited</string>
 </resources>

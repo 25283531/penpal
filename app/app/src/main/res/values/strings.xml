@@ -421,4 +421,5 @@
     <string name="letter_expedite_confirm">使用本月 1 次加急额度，让这封信的回信立即开始生成？</string>
     <string name="err_character_daily_limit">同一笔友每天最多寄 1 封，明天再写吧</string>
     <string name="err_expedite_quota">本月加急次数已用完（会员每月 1 次、高级每月 2 次）</string>
+    <string name="err_expedite_not_earliest">只能加急给这位笔友最早的在途信</string>
 </resources>
