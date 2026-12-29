@@ -12,9 +12,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
@@ -46,6 +43,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -825,7 +823,9 @@ fun AccountScreen(
 /**
  * Password input with a show/hide eye toggle, so users can check what
  * they typed (especially password vs. confirm password at register).
- * Visibility is per-field and starts hidden.
+ * Visibility is per-field and starts hidden. Eye icons are bundled
+ * vector drawables: material-icons-core (transitive via material3)
+ * has no Visibility icon, and the extended set is not worth its size.
  */
 @Composable
 private fun PasswordField(
@@ -846,8 +846,10 @@ private fun PasswordField(
         trailingIcon = {
             IconButton(onClick = { visible = !visible }) {
                 Icon(
-                    imageVector = if (visible) Icons.Filled.VisibilityOff
-                    else Icons.Filled.Visibility,
+                    painter = painterResource(
+                        if (visible) R.drawable.ic_visibility_off
+                        else R.drawable.ic_visibility
+                    ),
                     contentDescription = stringResource(
                         if (visible) R.string.account_password_hide
                         else R.string.account_password_show
