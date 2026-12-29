@@ -535,6 +535,16 @@ data class PointsDto(
     val events: List<PointEventDto>? = null
 )
 
+data class InviteDto(
+    val code: String? = null,
+    val link: String? = null,
+    val referralCount: Int? = null,
+    val referralUnlocks: Int? = null,
+    val milestones: List<Int>? = null
+)
+
+data class InviteRedeemRequest(val code: String)
+
 data class UnlocksDto(
     val points: Int? = null,
     val referralCount: Int? = null,
@@ -831,6 +841,15 @@ interface ApiService {
      * permanent once written to, re-locks unwritten after expiry).
      * Free accounts get 403
      * member_required_for_early_open. Returns the character. */
+    @GET("invite")
+    suspend fun getInvite(@Header("Authorization") token: String): InviteDto
+
+    @POST("invite/redeem")
+    suspend fun redeemInvite(
+        @Header("Authorization") token: String,
+        @Body request: InviteRedeemRequest
+    ): InviteDto
+
     @POST("unlocks/{character_id}/open")
     suspend fun openCharacter(
         @Header("Authorization") token: String,

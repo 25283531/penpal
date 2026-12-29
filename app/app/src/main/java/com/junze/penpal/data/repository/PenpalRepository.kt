@@ -34,6 +34,8 @@ import com.junze.penpal.data.api.RegisterRequest
 import com.junze.penpal.data.api.ResetPasswordRequest
 import com.junze.penpal.data.api.SendCodeRequest
 import com.junze.penpal.data.api.SendLetterRequest
+import com.junze.penpal.data.api.InviteDto
+import com.junze.penpal.data.api.InviteRedeemRequest
 import com.junze.penpal.data.api.UnlocksDto
 import com.junze.penpal.data.api.UnreadCountDto
 import com.junze.penpal.data.api.OpenPathsDto
@@ -504,6 +506,14 @@ class PenpalRepository(
 
     suspend fun getUnlocks(): Result<UnlocksDto> =
         withAuth { api, header -> api.getUnlocks(header) }
+
+    /** My shareable invite code/link + referral progress. */
+    suspend fun getInvite(): Result<InviteDto> =
+        withAuth { api, header -> api.getInvite(header) }
+
+    /** Redeem someone's invite code (new account, before first letter). */
+    suspend fun redeemInvite(code: String): Result<InviteDto> =
+        withAuth { api, header -> api.redeemInvite(header, InviteRedeemRequest(code.trim())) }
 
     /** Member early-open by choice (P2): opens one locked pen pal
      * now and refreshes the cached character row. */

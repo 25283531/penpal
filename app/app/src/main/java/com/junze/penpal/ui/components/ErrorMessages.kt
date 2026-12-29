@@ -74,6 +74,10 @@ enum class ErrorKey {
     NOT_AI_REPLY,
     INVALID_DATE,
     SELF_REFERRAL,
+    INVITE_CODE_NOT_FOUND,
+    REFERRAL_ALREADY_RECORDED,
+    REFERRAL_NOT_ELIGIBLE,
+    REFERRAL_DAILY_LIMIT,
     AGE_INVALID,
     AGE_UNDER_18,
     BIRTH_DATE_REQUIRED,
@@ -133,6 +137,10 @@ fun ErrorKey.resId(): Int = when (this) {
     ErrorKey.NOT_AI_REPLY -> R.string.err_not_ai_reply
     ErrorKey.INVALID_DATE -> R.string.err_invalid_date
     ErrorKey.SELF_REFERRAL -> R.string.err_self_referral
+    ErrorKey.INVITE_CODE_NOT_FOUND -> R.string.err_invite_code_not_found
+    ErrorKey.REFERRAL_ALREADY_RECORDED -> R.string.err_referral_already_recorded
+    ErrorKey.REFERRAL_NOT_ELIGIBLE -> R.string.err_referral_not_eligible
+    ErrorKey.REFERRAL_DAILY_LIMIT -> R.string.err_referral_daily_limit
     ErrorKey.AGE_INVALID -> R.string.err_age_invalid
     ErrorKey.AGE_UNDER_18 -> R.string.err_age_under_18
     ErrorKey.BIRTH_DATE_REQUIRED -> R.string.err_birth_date_required
@@ -201,6 +209,10 @@ private fun keyForCode(code: String): ErrorKey? = when (code) {
     "not_ai_reply" -> ErrorKey.NOT_AI_REPLY
     "invalid_date" -> ErrorKey.INVALID_DATE
     "self_referral" -> ErrorKey.SELF_REFERRAL
+    "invite_code_not_found" -> ErrorKey.INVITE_CODE_NOT_FOUND
+    "referral_already_recorded" -> ErrorKey.REFERRAL_ALREADY_RECORDED
+    "referral_not_eligible" -> ErrorKey.REFERRAL_NOT_ELIGIBLE
+    "referral_daily_limit" -> ErrorKey.REFERRAL_DAILY_LIMIT
     "age_required", "age_invalid", "underage_refused" -> ErrorKey.AGE_INVALID
     "age_under_18", "under_18" -> ErrorKey.AGE_UNDER_18
     "birth_date_required" -> ErrorKey.BIRTH_DATE_REQUIRED

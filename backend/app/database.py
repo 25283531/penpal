@@ -624,6 +624,14 @@ CREATE TABLE IF NOT EXISTS referrals (
     successful INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
+-- Shareable invite code per account. The code only attributes a
+-- referral (no auth power), so it is stored readable for re-display
+-- and sharing; rotate_invite_code revokes the old one.
+CREATE TABLE IF NOT EXISTS invite_codes (
+    device_id TEXT PRIMARY KEY,
+    code TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -8012,6 +8020,81 @@ def record_referral(inviter_device_id: str, referred_device_id: str) -> dict:
         return dict(row)
 
     return _immediate_txn(_record)
+
+
+_INVITE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # no 0/O/1/I/L
+
+
+def _new_invite_code() -> str:
+    import secrets as _secrets
+    raw = "".join(_secrets.choice(_INVITE_ALPHABET) for _ in range(8))
+    return f"SF-{raw[:4]}-{raw[4:]}"
+
+
+def get_or_create_invite_code(device_id: str) -> str:
+    """The account's stable shareable invite code (created on first
+    ask). Concurrent first asks serialise on the PK; losers read the
+    winner's code."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT code FROM invite_codes WHERE device_id = ?",
+            (device_id,)).fetchone()
+        if row:
+            return row[0]
+    for _ in range(5):  # code collision retry (UNIQUE code)
+        code = _new_invite_code()
+        try:
+            with connect() as conn:
+                conn.execute(
+                    "INSERT INTO invite_codes (device_id, code, created_at)"
+                    " VALUES (?, ?, ?)"
+                    " ON CONFLICT(device_id) DO NOTHING",
+                    (device_id, code, _now_iso()))
+                row = conn.execute(
+                    "SELECT code FROM invite_codes WHERE device_id = ?",
+                    (device_id,)).fetchone()
+            return row[0]
+        except sqlite3.IntegrityError:
+            continue
+    raise RuntimeError("could not allocate invite code")
+
+
+def rotate_invite_code(device_id: str) -> str:
+    """Revoke the current code and issue a fresh one."""
+    for _ in range(5):
+        code = _new_invite_code()
+        try:
+            with connect() as conn:
+                conn.execute(
+                    "INSERT INTO invite_codes (device_id, code, created_at)"
+                    " VALUES (?, ?, ?)"
+                    " ON CONFLICT(device_id) DO UPDATE SET"
+                    " code = excluded.code, created_at = excluded.created_at",
+                    (device_id, code, _now_iso()))
+            return code
+        except sqlite3.IntegrityError:
+            continue
+    raise RuntimeError("could not allocate invite code")
+
+
+def redeem_invite_code(code: str, referred_device_id: str) -> dict:
+    """A new account redeems someone's invite code. Normalises case /
+    separators, resolves the inviter, then the existing referral
+    rules apply unchanged (no self-referral, not already bound, no
+    letter written yet, inviter daily cap). Unknown code raises
+    ReferralRejected('invite_code_not_found'). The inviter id is
+    never returned."""
+    normalised = code.strip().upper().replace(" ", "")
+    if normalised and not normalised.startswith("SF-"):
+        normalised = "SF-" + normalised
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT device_id FROM invite_codes WHERE code = ?",
+            (normalised,)).fetchone()
+    if row is None:
+        raise ReferralRejected(
+            "invite_code_not_found", "invite code not found")
+    return record_referral(row[0], referred_device_id)
 
 
 def mark_referral_successful(referred_device_id: str) -> None:
