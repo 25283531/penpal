@@ -262,7 +262,7 @@ private fun MainScaffold(app: PenpalApp, onLanguageChange: (String) -> Unit) {
     // dialogs overlay whichever tab is open.
     val selfUpdate = rememberSelfUpdateHandle(app)
     val appLanguage by app.settings.language.collectAsState(
-        initial = LocaleHelper.readStoredLanguage(this)
+        initial = LocaleHelper.readStoredLanguage(app)
     )
 
     // Whether an email account is registered: gates all write entries
