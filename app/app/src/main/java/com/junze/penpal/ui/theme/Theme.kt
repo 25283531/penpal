@@ -12,7 +12,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextIndent
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -149,17 +149,20 @@ object PenpalSpacing {
 }
 
 /**
- * Letter body: serif, roomy leading, first-line indent. Used for the
- * read-letter page (per paragraph) and the write-letter editor, so
- * writing and reading share one sheet of paper.
+ * Letter body: serif, left-aligned, natural leading, no first-line
+ * indent (the indent made short English lines look centred like a
+ * title — user screenshot 2026-12-29). Paragraph spacing comes from
+ * blank lines / spacers, not indentation. Used for the read-letter
+ * page (per paragraph) and the write-letter editor, so writing and
+ * reading share one sheet of paper.
  */
 val LetterBodyStyle = TextStyle(
     fontFamily = FontFamily.Serif,
     fontWeight = FontWeight.Normal,
     fontSize = 16.sp,
-    lineHeight = 30.sp,
-    letterSpacing = 0.4.sp,
-    textIndent = TextIndent(firstLine = 32.sp)
+    lineHeight = 26.sp,
+    letterSpacing = 0.2.sp,
+    textAlign = TextAlign.Start
 )
 
 private val AppTypography = Typography(

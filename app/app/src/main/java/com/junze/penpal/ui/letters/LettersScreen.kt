@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -1998,6 +1999,7 @@ fun WriteLetterScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
                             .padding(PenpalSpacing.card)
                     ) {
                         Row(
@@ -2028,7 +2030,7 @@ fun WriteLetterScreen(
                         Spacer(modifier = Modifier.height(6.dp))
                         PaperRule()
                         Spacer(modifier = Modifier.height(10.dp))
-                        Box(modifier = Modifier.weight(1f)) {
+                        Box(modifier = Modifier.fillMaxWidth()) {
                             if (text.isEmpty()) {
                                 Text(
                                     text = stringResource(R.string.letter_hint),
@@ -2048,11 +2050,18 @@ fun WriteLetterScreen(
                                 cursorBrush = androidx.compose.ui.graphics.SolidColor(
                                     MaterialTheme.colorScheme.primary
                                 ),
-                                modifier = Modifier.fillMaxSize()
+                                // Grows with the letter inside the
+                                // scrolling sheet; min height keeps a
+                                // comfortable tap target when empty.
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 260.dp)
                             )
                         }
-                        // Signature block, bottom right, in the
-                        // user's own hand; editable.
+                        Spacer(modifier = Modifier.height(PenpalSpacing.item))
+                        // Signature block after the body (scrolls with
+                        // the sheet, never pinned over clipped text),
+                        // right-aligned in the user's own hand; editable.
                         Column(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalAlignment = Alignment.End
