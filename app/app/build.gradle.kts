@@ -92,8 +92,32 @@ android {
         }
     }
 
+    // Play upload signing, env-gated: only configured when the CI
+    // release workflow provides all four ANDROID_* env vars (from
+    // GitHub secrets). No passwords in the repo; local/debug and
+    // unsigned CI bundle builds are unaffected when unset.
+    val ksPath = System.getenv("ANDROID_KEYSTORE_PATH")
+    val ksPassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+    val ksAlias = System.getenv("ANDROID_KEY_ALIAS")
+    val ksKeyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+    val hasReleaseSigning = listOf(ksPath, ksPassword, ksAlias, ksKeyPassword)
+        .all { !it.isNullOrBlank() }
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(ksPath!!)
+                storePassword = ksPassword
+                keyAlias = ksAlias
+                keyPassword = ksKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
