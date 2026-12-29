@@ -843,8 +843,9 @@ fun StampAvatar(character: CharacterDto, size: androidx.compose.ui.unit.Dp) {
 fun PenPalStatusStamp(
     character: CharacterDto,
     modifier: Modifier = Modifier,
-    /** Watermark mode: translucent stamp overlaid on the name,
-     * taking no layout width (user call, 2026-12-29). */
+    /** Card mode: small translucent stamp anchored in the blank
+     * strip above the name (top-right of the card), never over
+     * the name text itself (user call, 2026-12-29). */
     watermark: Boolean = false
 ) {
     val res = when {
@@ -864,14 +865,23 @@ fun PenPalStatusStamp(
     Text(
         text = stringResource(res),
         softWrap = false,
-        style = MaterialTheme.typography.labelMedium,
+        style = if (watermark) {
+            MaterialTheme.typography.labelSmall.copy(
+                fontSize = 10.sp, lineHeight = 12.sp
+            )
+        } else {
+            MaterialTheme.typography.labelMedium
+        },
         fontWeight = FontWeight.Bold,
         color = color,
         modifier = modifier
             .alpha(if (watermark) 0.55f else 1f)
-            .rotate(-2f)
+            .rotate(if (watermark) -8f else -2f)
             .border(BorderStroke(1.2.dp, color), RoundedCornerShape(2.dp))
-            .padding(horizontal = 6.dp, vertical = 2.dp)
+            .padding(
+                horizontal = if (watermark) 5.dp else 6.dp,
+                vertical = if (watermark) 1.dp else 2.dp
+            )
     )
 }
 
@@ -948,27 +958,32 @@ fun CharacterCard(
                 )
             }
             Column(modifier = Modifier.weight(1f)) {
-                // Status stamp is a translucent watermark overlaid
-                // on the name row: it takes no layout width, so a
-                // long English name never wraps around it.
-                Box(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = character.name,
-                            style = MaterialTheme.typography.titleMedium
-                        )
-                        if (character.isAiPersonaCharacter) {
-                            AiPersonaBadge()
-                        }
-                    }
+                // Status stamp sits in its own blank strip above
+                // the name, anchored top-right and tilted like a
+                // postmark. It never overlays the name text, so
+                // long names stay fully legible in both languages.
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(24.dp)
+                ) {
                     PenPalStatusStamp(
                         character = character,
                         watermark = true,
                         modifier = Modifier.align(Alignment.CenterEnd)
                     )
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = character.name,
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    if (character.isAiPersonaCharacter) {
+                        AiPersonaBadge()
+                    }
                 }
                 Spacer(modifier = Modifier.height(3.dp))
                 Text(
