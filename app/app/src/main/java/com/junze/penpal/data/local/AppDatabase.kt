@@ -54,7 +54,14 @@ data class CharacterEntity(
     val isNewInIssue: Boolean? = null,
     val isResident: Boolean? = null,
     val communicated: Boolean? = null,
-    val canWrite: Boolean? = null
+    val canWrite: Boolean? = null,
+    // English profile fields (dual-field cache): language switch
+    // renders from cache, no refetch needed.
+    val occupationEn: String? = null,
+    val cityEn: String? = null,
+    val personalityEn: String? = null,
+    val hobbiesEn: String? = null, // joined with "\n"
+    val topicsEn: String? = null // joined with "\n"
 )
 
 @Entity(tableName = "letters")
@@ -147,7 +154,7 @@ interface LetterDao {
 // user_read_at / character_read_at / expected_reply_at /
 // delivery_stage(_text). Pre-release app: destructive migration is fine
 // (the cache is rebuilt from the server on next refresh).
-@Database(entities = [CharacterEntity::class, LetterEntity::class], version = 6, exportSchema = false)
+@Database(entities = [CharacterEntity::class, LetterEntity::class], version = 7, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun characterDao(): CharacterDao
     abstract fun letterDao(): LetterDao
@@ -172,6 +179,22 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        // v6 -> v7: English profile cache columns (nullable).
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE characters ADD COLUMN occupationEn TEXT")
+                db.execSQL(
+                    "ALTER TABLE characters ADD COLUMN cityEn TEXT")
+                db.execSQL(
+                    "ALTER TABLE characters ADD COLUMN personalityEn TEXT")
+                db.execSQL(
+                    "ALTER TABLE characters ADD COLUMN hobbiesEn TEXT")
+                db.execSQL(
+                    "ALTER TABLE characters ADD COLUMN topicsEn TEXT")
+            }
+        }
+
         @Volatile
         private var instance: AppDatabase? = null
 
@@ -181,7 +204,7 @@ abstract class AppDatabase : RoomDatabase() {
                     context.applicationContext,
                     AppDatabase::class.java,
                     "penpal.db"
-                ).addMigrations(MIGRATION_5_6)
+                ).addMigrations(MIGRATION_5_6, MIGRATION_6_7)
                     .fallbackToDestructiveMigration()
                     .build().also { instance = it }
             }

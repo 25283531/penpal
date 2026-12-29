@@ -41,8 +41,19 @@ class PrivacyViewModel(
     }
 
     fun refresh() {
+        // UI language: LocaleHelper.apply() keeps Locale.getDefault()
+        // in sync with the in-app choice (system locale by default).
+        val lang = if (java.util.Locale.getDefault().language == "zh") "zh" else "en"
         viewModelScope.launch {
-            repository.getPrivacy().onSuccess { _text.value = it.text }
+            repository.getPrivacy(lang).onSuccess { dto ->
+                // Only accept the remote text when the server confirms
+                // it returned the requested language. An older server
+                // ignores ?lang= and returns Chinese with no lang
+                // field; showing that in the English UI is the bug
+                // being fixed, so fall back to the bundled copy
+                // (res/raw-en in English) instead.
+                if (dto.lang == lang) _text.value = dto.text
+            }
         }
     }
 }
@@ -59,8 +70,8 @@ fun PrivacyScreen(
 ) {
     val remoteText by viewModel.text.collectAsState()
     val context = LocalContext.current
-    // The bundled fallback is Chinese-only (same text as the server);
-    // translating the legal policy text is out of scope for this change.
+    // Bundled fallback follows the UI language: res/raw (Chinese) or
+    // res/raw-en (English), same text as the server summary.
     val fallbackText = stringResource(R.string.privacy_load_failed)
     val bundledText = remember {
         try {

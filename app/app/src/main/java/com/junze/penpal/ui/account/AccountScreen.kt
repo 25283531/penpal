@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
@@ -18,6 +19,8 @@ import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -40,8 +43,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -53,6 +59,9 @@ import com.junze.penpal.ui.components.Notice
 import com.junze.penpal.ui.components.isValidDisplayName
 import com.junze.penpal.ui.components.userNotice
 import com.junze.penpal.ui.theme.PenpalSpacing
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneOffset
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -60,9 +69,6 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import java.time.Instant
-import java.time.LocalDate
-import java.time.ZoneOffset
 
 // Public: AccountViewModel exposes StateFlow<AuthMode> and setMode(AuthMode)
 // publicly, so the type itself must be public (was `private`, which broke
@@ -120,6 +126,27 @@ class AccountViewModel(
     private val _loginSuccess = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     val loginSuccess: SharedFlow<Unit> = _loginSuccess
 
+    // Secret form fields live in the ViewModel, not in composition
+    // state: navigating to the privacy policy (or the birth-date
+    // picker flow) removes this screen from the composition, and
+    // plain remember wiped the typed password, leaving the register
+    // button disabled with no visible reason. ViewModel state
+    // survives in-app navigation but is never written to
+    // saved-instance state or disk. Cleared on auth success/logout.
+    var password by mutableStateOf("")
+    var confirmPassword by mutableStateOf("")
+    var code by mutableStateOf("")
+    var newPassword by mutableStateOf("")
+    var currentPassword by mutableStateOf("")
+
+    private fun clearSecrets() {
+        password = ""
+        confirmPassword = ""
+        code = ""
+        newPassword = ""
+        currentPassword = ""
+    }
+
     fun dismissRegisterSuccess() {
         _justRegistered.value = false
     }
@@ -142,7 +169,7 @@ class AccountViewModel(
         viewModelScope.launch {
             _busy.value = true
             repository.loginEmail(email.trim(), password)
-                .onSuccess { _loginSuccess.tryEmit(Unit) }
+                .onSuccess { clearSecrets(); _loginSuccess.tryEmit(Unit) }
                 .onFailure { _notice.value = it.userNotice() }
             _busy.value = false
         }
@@ -191,6 +218,7 @@ class AccountViewModel(
                             // saveAccountSession already stored it: the user IS
                             // logged in now — no second login call, no re-typing
                             // the password. Show the success state with exits.
+                            clearSecrets()
                             _justRegistered.value = true
                             _notice.value = null
                         }
@@ -247,6 +275,7 @@ class AccountViewModel(
             _busy.value = true
             repository.resetPassword(email.trim(), code.trim(), newPassword)
                 .onSuccess {
+                    clearSecrets()
                     _notice.value = Notice(R.string.account_reset_done)
                     _mode.value = AuthMode.LOGIN
                 }
@@ -259,7 +288,7 @@ class AccountViewModel(
         viewModelScope.launch {
             _busy.value = true
             repository.changePassword(current, new)
-                .onSuccess { _notice.value = Notice(R.string.account_password_changed) }
+                .onSuccess { clearSecrets(); _notice.value = Notice(R.string.account_password_changed) }
                 .onFailure { _notice.value = it.userNotice() }
             _busy.value = false
         }
@@ -270,6 +299,7 @@ class AccountViewModel(
             _busy.value = true
             repository.logout()
                 .onSuccess {
+                    clearSecrets()
                     _justRegistered.value = false
                     _notice.value = Notice(R.string.account_logged_out)
                 }
@@ -326,20 +356,24 @@ fun AccountScreen(
     // returning from the policy wiped everything the user had typed.
     // rememberSaveable state is held by the navigation back-stack entry
     // (and survives rotation / process death), so the form comes back
-    // exactly as left. Passwords are deliberately excluded — they stay
-    // in plain remember and must be re-typed after leaving the screen,
-    // rather than being written into saved-instance state.
+    // exactly as left. Passwords are deliberately excluded from
+    // rememberSaveable — they live in the ViewModel instead, so they
+    // survive in-app navigation without being written into
+    // saved-instance state.
     var email by rememberSaveable { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
-    var confirmPassword by remember { mutableStateOf("") }
+    // Secrets are ViewModel state (see AccountViewModel): they survive
+    // the trip to the privacy policy / date picker and back, without
+    // ever entering saved-instance state.
+    val password = viewModel.password
+    val confirmPassword = viewModel.confirmPassword
     var birthDateText by rememberSaveable { mutableStateOf("") }
     var showBirthDatePicker by remember { mutableStateOf(false) }
     var displayName by rememberSaveable { mutableStateOf("") }
     var captchaText by rememberSaveable { mutableStateOf("") }
     var privacyChecked by rememberSaveable { mutableStateOf(false) }
-    var code by remember { mutableStateOf("") }
-    var newPassword by remember { mutableStateOf("") }
-    var currentPassword by remember { mutableStateOf("") }
+    val code = viewModel.code
+    val newPassword = viewModel.newPassword
+    val currentPassword = viewModel.currentPassword
 
     // Prefill the email field once the account is known.
     LaunchedEffect(accountEmail) {
@@ -400,13 +434,10 @@ fun AccountScreen(
                 when (mode) {
                     AuthMode.LOGIN -> {
                         item {
-                            OutlinedTextField(
+                            PasswordField(
                                 value = password,
-                                onValueChange = { password = it },
-                                label = { Text(text = stringResource(R.string.account_password)) },
-                                modifier = Modifier.fillMaxWidth(),
-                                singleLine = true,
-                                visualTransformation = PasswordVisualTransformation()
+                                onValueChange = { viewModel.password = it },
+                                labelRes = R.string.account_password
                             )
                         }
                         item {
@@ -449,23 +480,17 @@ fun AccountScreen(
                             )
                         }
                         item {
-                            OutlinedTextField(
+                            PasswordField(
                                 value = password,
-                                onValueChange = { password = it },
-                                label = { Text(text = stringResource(R.string.account_password_hint)) },
-                                modifier = Modifier.fillMaxWidth(),
-                                singleLine = true,
-                                visualTransformation = PasswordVisualTransformation()
+                                onValueChange = { viewModel.password = it },
+                                labelRes = R.string.account_password_hint
                             )
                         }
                         item {
-                            OutlinedTextField(
+                            PasswordField(
                                 value = confirmPassword,
-                                onValueChange = { confirmPassword = it },
-                                label = { Text(text = stringResource(R.string.account_password_confirm)) },
-                                modifier = Modifier.fillMaxWidth(),
-                                singleLine = true,
-                                visualTransformation = PasswordVisualTransformation()
+                                onValueChange = { viewModel.confirmPassword = it },
+                                labelRes = R.string.account_password_confirm
                             )
                         }
                         item {
@@ -643,20 +668,17 @@ fun AccountScreen(
                         item {
                             OutlinedTextField(
                                 value = code,
-                                onValueChange = { code = it },
+                                onValueChange = { viewModel.code = it },
                                 label = { Text(text = stringResource(R.string.account_code)) },
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true
                             )
                         }
                         item {
-                            OutlinedTextField(
+                            PasswordField(
                                 value = newPassword,
-                                onValueChange = { newPassword = it },
-                                label = { Text(text = stringResource(R.string.account_new_password)) },
-                                modifier = Modifier.fillMaxWidth(),
-                                singleLine = true,
-                                visualTransformation = PasswordVisualTransformation()
+                                onValueChange = { viewModel.newPassword = it },
+                                labelRes = R.string.account_new_password
                             )
                         }
                         item {
@@ -729,7 +751,7 @@ fun AccountScreen(
                     item {
                         OutlinedTextField(
                             value = code,
-                            onValueChange = { code = it },
+                            onValueChange = { viewModel.code = it },
                             label = { Text(text = stringResource(R.string.account_code)) },
                             modifier = Modifier.fillMaxWidth(),
                             singleLine = true
@@ -764,23 +786,17 @@ fun AccountScreen(
                         )
                     }
                     item {
-                        OutlinedTextField(
+                        PasswordField(
                             value = currentPassword,
-                            onValueChange = { currentPassword = it },
-                            label = { Text(text = stringResource(R.string.account_current_password)) },
-                            modifier = Modifier.fillMaxWidth(),
-                            singleLine = true,
-                            visualTransformation = PasswordVisualTransformation()
+                            onValueChange = { viewModel.currentPassword = it },
+                            labelRes = R.string.account_current_password
                         )
                     }
                     item {
-                        OutlinedTextField(
+                        PasswordField(
                             value = newPassword,
-                            onValueChange = { newPassword = it },
-                            label = { Text(text = stringResource(R.string.account_new_password)) },
-                            modifier = Modifier.fillMaxWidth(),
-                            singleLine = true,
-                            visualTransformation = PasswordVisualTransformation()
+                            onValueChange = { viewModel.newPassword = it },
+                            labelRes = R.string.account_new_password
                         )
                     }
                     item {
@@ -802,4 +818,44 @@ fun AccountScreen(
             item { Spacer(modifier = Modifier.height(16.dp)) }
         }
     }
+}
+
+/**
+ * Password input with a show/hide eye toggle, so users can check what
+ * they typed (especially password vs. confirm password at register).
+ * Visibility is per-field and starts hidden. Eye icons are bundled
+ * vector drawables: material-icons-core (transitive via material3)
+ * has no Visibility icon, and the extended set is not worth its size.
+ */
+@Composable
+private fun PasswordField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    labelRes: Int
+) {
+    var visible by rememberSaveable { mutableStateOf(false) }
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(text = stringResource(labelRes)) },
+        modifier = Modifier.fillMaxWidth(),
+        singleLine = true,
+        visualTransformation = if (visible) VisualTransformation.None
+        else PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+        trailingIcon = {
+            IconButton(onClick = { visible = !visible }) {
+                Icon(
+                    painter = painterResource(
+                        if (visible) R.drawable.ic_visibility_off
+                        else R.drawable.ic_visibility
+                    ),
+                    contentDescription = stringResource(
+                        if (visible) R.string.account_password_hide
+                        else R.string.account_password_show
+                    )
+                )
+            }
+        }
+    )
 }

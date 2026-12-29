@@ -35,6 +35,17 @@ private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(na
  */
 class SettingsStore(context: Context) {
 
+    // System language at construction (application context, never
+    // wrapped by LocaleHelper): the default before the user picks
+    // a language in-app. zh system -> Chinese, anything else ->
+    // English (the two supported UI languages).
+    private val systemLanguage: String =
+        if (context.resources.configuration.locales[0].language == "zh") {
+            LANGUAGE_DEFAULT
+        } else {
+            LANGUAGE_EN
+        }
+
     private val store = context.applicationContext.dataStore
     private val tokenStore = TokenStore(context.applicationContext)
 
@@ -73,9 +84,13 @@ class SettingsStore(context: Context) {
         prefs[KEY_ANONYMOUS_RETIRED] ?: false
     }
 
-    /** App language: "zh" (default) or "en". Persisted; survives process death. */
+    /**
+     * App language: "zh" or "en". Before the user picks one in-app
+     * it follows the system locale (zh -> Chinese, else English);
+     * an explicit in-app choice is persisted and wins from then on.
+     */
     val language: Flow<String> = store.data.map { prefs ->
-        prefs[KEY_LANGUAGE] ?: LANGUAGE_DEFAULT
+        prefs[KEY_LANGUAGE] ?: systemLanguage
     }
 
     /** Per-character handwriting fonts (P1 §7). Default on; off =

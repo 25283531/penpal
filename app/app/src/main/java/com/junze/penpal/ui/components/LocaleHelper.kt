@@ -9,7 +9,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 
 /**
- * In-app language (Chinese default, English optional).
+ * In-app language (follows the system locale until the user
+ * picks Chinese or English in-app; the explicit choice wins).
  *
  * The language is stored in DataStore ([SettingsStore.language]) and
  * applied two ways, because neither alone covers everything:
@@ -55,9 +56,11 @@ object LocaleHelper {
     }
 
     /**
-     * Synchronous read of the stored language, for attachBaseContext
-     * (no coroutine scope exists yet). Falls back to Chinese on any
-     * failure — the default language must never crash startup.
+     * Synchronous read of the effective language, for
+     * attachBaseContext (no coroutine scope exists yet): the stored
+     * in-app choice, or the system locale when none was made.
+     * Falls back to the system locale on any failure — the default
+     * language must never crash startup.
      */
     fun readStoredLanguage(context: Context): String {
         return try {
@@ -65,7 +68,15 @@ object LocaleHelper {
                 SettingsStore(context.applicationContext).language.first()
             }
         } catch (_: Exception) {
-            LANGUAGE_ZH
+            systemLanguage(context)
         }
     }
+
+    /** zh system -> Chinese, anything else -> English. */
+    fun systemLanguage(context: Context): String =
+        if (context.resources.configuration.locales[0].language == "zh") {
+            LANGUAGE_ZH
+        } else {
+            LANGUAGE_EN
+        }
 }

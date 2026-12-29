@@ -75,6 +75,7 @@
     <string name="letter_read_mine_unread">我读信：未读</string>
     <string name="letter_read_mine">我读信：%1$s</string>
     <string name="letter_read_theirs_notyet">对方读信：尚未读信</string>
+    <string name="letter_read_theirs_read">对方读信：已读，正在回信</string>
     <string name="letter_read_theirs">对方读信：%1$s</string>
     <string name="letter_reply_today">预计今天回信</string>
     <string name="letter_reply_expected">预计 %1$s 回信</string>
@@ -102,6 +103,8 @@
     <string name="account_password">密码</string>
     <string name="account_password_hint">密码（至少 8 位）</string>
     <string name="account_password_confirm">确认密码</string>
+    <string name="account_password_show">显示密码</string>
+    <string name="account_password_hide">隐藏密码</string>
     <string name="account_birth_date">出生日期</string>
     <string name="account_birth_date_placeholder">YYYY-MM-DD</string>
     <string name="account_birth_date_format_hint">格式：YYYY-MM-DD，例如 1990-05-20</string>
@@ -363,6 +366,15 @@
     <string name="envelope_seal_initial">S</string>
     <string name="envelope_expected_arrival">预计 %1$s 到达</string>
     <string name="envelope_expected_today">预计今天到达</string>
+    <string name="delivery_posted">你的信已投进邮箱，信封还带着你的温度，正在等邮差来取。</string>
+    <string name="delivery_collected">邮差已经收走了你的信，它正揣着你的心事，离开这条街。</string>
+    <string name="delivery_in_transit">你的信正赶往%1$s，穿过山川与灯火，去见%2$s。</string>
+    <string name="delivery_in_transit_generic">你的信正在路上，穿过山川与灯火。</string>
+    <string name="delivery_out_for_delivery">你的信快到了，%1$s的信箱就在眼前，只差最后一段路。</string>
+    <string name="delivery_out_for_delivery_generic">你的信快到了，信箱就在眼前，只差最后一段路。</string>
+    <string name="delivery_replying">%1$s已经读完了你的信，正在灯下，一字一句给你回信。</string>
+    <string name="delivery_replying_generic">对方已经读完了你的信，正在灯下，一字一句给你回信。</string>
+    <string name="delivery_delivered">回信已送达，正在等你拆开，慢慢读。</string>
     <string name="stamp_slow">SLOW</string>
     <string name="letter_from_place">寄自 %1$s</string>
     <string name="letter_to_place">寄往 %1$s</string>

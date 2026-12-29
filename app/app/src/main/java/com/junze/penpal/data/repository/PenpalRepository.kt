@@ -413,8 +413,8 @@ class PenpalRepository(
     suspend fun dailyLogin(): Result<DailyLoginResponse> =
         withAuth { api, header -> api.dailyLogin(header) }
 
-    suspend fun getPrivacy(): Result<PrivacyDto> = runCatching {
-        apiClient.service().getPrivacy()
+    suspend fun getPrivacy(lang: String): Result<PrivacyDto> = runCatching {
+        apiClient.service().getPrivacy(lang)
     }
 
     // ---------- Characters ----------
@@ -611,7 +611,12 @@ class PenpalRepository(
         isNewInIssue = isNewInIssue,
         isResident = isResident,
         communicated = communicated,
-        canWrite = canWrite
+        canWrite = canWrite,
+        occupationEn = occupationEn,
+        cityEn = cityEn,
+        personalityEn = personalityEn,
+        hobbiesEn = hobbiesEn?.joinToString("\n"),
+        topicsEn = topicsEn?.joinToString("\n")
     )
 
     private fun CharacterEntity.toDto(): CharacterDto {
@@ -657,6 +662,11 @@ class PenpalRepository(
             isResident = isResident,
             communicated = communicated,
             canWrite = canWrite,
+            occupationEn = occupationEn,
+            cityEn = cityEn,
+            personalityEn = personalityEn,
+            hobbiesEn = hobbiesEn?.split("\n")?.filter { it.isNotBlank() },
+            topicsEn = topicsEn?.split("\n")?.filter { it.isNotBlank() },
             openPaths = openPathsJson?.let { json ->
                 runCatching {
                     cacheGson.fromJson(json, OpenPathsDto::class.java)

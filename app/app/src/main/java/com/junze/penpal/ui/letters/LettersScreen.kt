@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -51,6 +52,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.draw.rotate
@@ -89,6 +91,8 @@ import com.junze.penpal.ui.components.Postmark
 import com.junze.penpal.ui.components.RuledPaper
 import com.junze.penpal.ui.components.countryCodeForCharacterId
 import com.junze.penpal.ui.components.currentUserRegionLabel
+import com.junze.penpal.ui.components.deliveryStageText
+import com.junze.penpal.ui.components.localizedPlaceLabel
 import com.junze.penpal.ui.components.expectedArrivalText
 import com.junze.penpal.ui.components.expectedReplyText
 import com.junze.penpal.ui.components.formatDateShanghai
@@ -655,6 +659,42 @@ fun displayGender(gender: String?): String? = when (gender?.trim()?.lowercase())
     else -> gender?.takeIf { it.isNotBlank() }
 }
 
+/**
+ * Profile fields in the UI language. The backend sends dual fields
+ * (Chinese primary + *_en); English mode picks *_en so a cached
+ * character never shows Chinese occupation/city/hobbies, and a
+ * language switch needs no refetch. Missing *_en (old backend /
+ * untranslated import) falls back to the primary field.
+ */
+val CharacterDto.displayOccupation: String?
+    get() = if (Locale.getDefault().language == Locale.ENGLISH.language) {
+        occupationEn?.takeIf { it.isNotBlank() } ?: occupation
+    } else occupation
+
+val CharacterDto.displayCity: String?
+    get() = if (Locale.getDefault().language == Locale.ENGLISH.language) {
+        cityEn?.takeIf { it.isNotBlank() } ?: city
+    } else city
+
+val CharacterDto.displayPersonality: String?
+    get() = if (Locale.getDefault().language == Locale.ENGLISH.language) {
+        personalityEn?.takeIf { it.isNotBlank() } ?: personality
+    } else personality
+
+val CharacterDto.displayHobbies: List<String>?
+    get() = if (Locale.getDefault().language == Locale.ENGLISH.language) {
+        hobbiesEn?.takeIf { it.isNotEmpty() } ?: hobbies
+    } else hobbies
+
+val CharacterDto.displayTopics: List<String>?
+    get() = if (Locale.getDefault().language == Locale.ENGLISH.language) {
+        topicsEn?.takeIf { it.isNotEmpty() } ?: topics
+    } else topics
+
+/** List separator in the UI language. */
+fun listSeparator(): String =
+    if (Locale.getDefault().language == Locale.ENGLISH.language) ", " else "、"
+
 /** Ari (AI01), the explicitly-AI confidant, vs the fictional humans. */
 val CharacterDto.isAiPersonaCharacter: Boolean
     get() = isAiPersona == true
@@ -801,7 +841,14 @@ fun StampAvatar(character: CharacterDto, size: androidx.compose.ui.unit.Dp) {
  * 补寄期, which outrank 往期. Falls back to the plain can-write stamp
  * on an old backend (no issueStatus). */
 @Composable
-fun PenPalStatusStamp(character: CharacterDto, modifier: Modifier = Modifier) {
+fun PenPalStatusStamp(
+    character: CharacterDto,
+    modifier: Modifier = Modifier,
+    /** Card mode: small translucent stamp anchored in the blank
+     * strip above the name (top-right of the card), never over
+     * the name text itself (user call, 2026-12-29). */
+    watermark: Boolean = false
+) {
     val res = when {
         character.communicated == true -> R.string.issue_communicated
         character.issueStatus == "current" -> R.string.issue_current
@@ -818,13 +865,23 @@ fun PenPalStatusStamp(character: CharacterDto, modifier: Modifier = Modifier) {
     }
     Text(
         text = stringResource(res),
-        style = MaterialTheme.typography.labelMedium,
+        softWrap = false,
+        style = if (watermark) {
+            MaterialTheme.typography.labelSmall.copy(
+                fontSize = 10.sp, lineHeight = 12.sp
+            )
+        } else {
+            MaterialTheme.typography.labelMedium
+        },
         fontWeight = FontWeight.Bold,
         color = color,
         modifier = modifier
-            .rotate(-2f)
+            .alpha(if (watermark) 0.55f else 1f)
             .border(BorderStroke(1.2.dp, color), RoundedCornerShape(2.dp))
-            .padding(horizontal = 6.dp, vertical = 2.dp)
+            .padding(
+                horizontal = if (watermark) 5.dp else 6.dp,
+                vertical = if (watermark) 1.dp else 2.dp
+            )
     )
 }
 
@@ -839,11 +896,11 @@ fun PenPalStatusStamp(canWrite: Boolean, modifier: Modifier = Modifier) {
         text = stringResource(
             if (canWrite) R.string.penpals_can_write else R.string.penpals_not_yet
         ),
+        softWrap = false,
         style = MaterialTheme.typography.labelMedium,
         fontWeight = FontWeight.Bold,
         color = color,
         modifier = modifier
-            .rotate(-2f)
             .border(BorderStroke(1.2.dp, color), RoundedCornerShape(2.dp))
             .padding(horizontal = 6.dp, vertical = 2.dp)
     )
@@ -872,7 +929,15 @@ fun CharacterCard(
             .padding(vertical = 12.dp)
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            // Fixed width: the AI label under the avatar is long in
+            // English ("AI-generated · Fictional character"); left
+            // wrap-content it widens this column and squeezes the
+            // text column into a narrow strip. The label wraps
+            // inside 92dp instead.
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.width(92.dp)
+            ) {
                 StampAvatar(character = character, size = 64.dp)
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
@@ -892,28 +957,43 @@ fun CharacterCard(
                 )
             }
             Column(modifier = Modifier.weight(1f)) {
+                // Status stamp sits in its own blank strip above
+                // the name, anchored top-right, horizontal (tilt
+                // clipped its top edge — user screenshot). Margins
+                // inside the strip keep it fully visible; it never
+                // overlays the name text, so long names stay fully
+                // legible in both languages.
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(26.dp)
+                        .padding(top = 2.dp, end = 2.dp)
+                ) {
+                    PenPalStatusStamp(
+                        character = character,
+                        watermark = true,
+                        modifier = Modifier.align(Alignment.CenterEnd)
+                    )
+                }
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
                         text = character.name,
-                        style = MaterialTheme.typography.titleMedium,
-                        modifier = Modifier.weight(1f, fill = false)
+                        style = MaterialTheme.typography.titleMedium
                     )
                     if (character.isAiPersonaCharacter) {
                         AiPersonaBadge()
                     }
-                    Spacer(modifier = Modifier.weight(1f))
-                    PenPalStatusStamp(character = character)
                 }
                 Spacer(modifier = Modifier.height(3.dp))
                 Text(
                     text = listOfNotNull(
                         displayGender(character.gender),
                         character.age?.let { stringResource(R.string.character_age, it) },
-                        character.occupation,
-                        character.city
+                        character.displayOccupation,
+                        character.displayCity
                     ).joinToString(" · "),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -931,12 +1011,12 @@ fun CharacterCard(
                         maxLines = 2
                     )
                 }
-                if (!character.hobbies.isNullOrEmpty()) {
+                if (!character.displayHobbies.isNullOrEmpty()) {
                     Spacer(modifier = Modifier.height(3.dp))
                     Text(
                         text = stringResource(
                             R.string.character_hobbies,
-                            character.hobbies!!.joinToString("、")
+                            character.displayHobbies!!.joinToString(listSeparator())
                         ),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1285,7 +1365,13 @@ fun CharacterDetailScreen(
             item {
                 Column {
                     Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        // Fixed width, same reason as the list card:
+                        // the long English AI label must wrap here,
+                        // not widen the column and squeeze the text.
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.width(116.dp)
+                        ) {
                             StampAvatar(character = current, size = 104.dp)
                             Spacer(modifier = Modifier.height(5.dp))
                             Text(
@@ -1325,8 +1411,8 @@ fun CharacterDetailScreen(
                                     current.age?.let {
                                         stringResource(R.string.character_age, it)
                                     },
-                                    current.occupation,
-                                    current.city
+                                    current.displayOccupation,
+                                    current.displayCity
                                 ).joinToString(" · "),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1378,22 +1464,22 @@ fun CharacterDetailScreen(
                         style = MaterialTheme.typography.titleMedium,
                         letterSpacing = 2.sp
                     )
-                    current.personality?.takeIf { it.isNotBlank() }?.let {
+                    current.displayPersonality?.takeIf { it.isNotBlank() }?.let {
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(text = it, style = MaterialTheme.typography.bodyLarge)
                     }
-                    if (!current.hobbies.isNullOrEmpty()) {
+                    if (!current.displayHobbies.isNullOrEmpty()) {
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
                             text = stringResource(
                                 R.string.character_hobbies,
-                                current.hobbies!!.joinToString("、")
+                                current.displayHobbies!!.joinToString(listSeparator())
                             ),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    if (!current.topics.isNullOrEmpty()) {
+                    if (!current.displayTopics.isNullOrEmpty()) {
                         Spacer(modifier = Modifier.height(14.dp))
                         Text(
                             text = stringResource(R.string.character_topics_title),
@@ -1402,7 +1488,7 @@ fun CharacterDetailScreen(
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = current.topics!!.joinToString("、"),
+                            text = current.displayTopics!!.joinToString(listSeparator()),
                             style = MaterialTheme.typography.bodyLarge
                         )
                     }
@@ -1558,7 +1644,7 @@ fun LetterRow(letter: LetterDto, onClick: () -> Unit) {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            letter.deliveryStageText?.takeIf { it.isNotBlank() }?.let { stage ->
+            deliveryStageText(letter).takeIf { it.isNotBlank() }?.let { stage ->
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
                     text = stage,
@@ -1820,7 +1906,7 @@ fun WriteLetterScreen(
         PostingAnimation(
             characterId = characterId,
             characterName = character?.name ?: characterId,
-            characterCity = character?.city,
+            characterCity = character?.displayCity,
             reduceMotion = reduceMotion,
             failed = postFailed,
             skipped = skipped && sentLetter == null,
@@ -1913,6 +1999,7 @@ fun WriteLetterScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
                             .padding(PenpalSpacing.card)
                     ) {
                         Row(
@@ -1925,7 +2012,7 @@ fun WriteLetterScreen(
                                     R.string.letter_write_to,
                                     listOfNotNull(
                                         character?.name,
-                                        character?.city?.takeIf { it.isNotBlank() }
+                                        character?.displayCity?.takeIf { it.isNotBlank() }
                                     ).joinToString(" · ").ifBlank { characterId }
                                 ),
                                 style = MaterialTheme.typography.bodyMedium,
@@ -1943,7 +2030,7 @@ fun WriteLetterScreen(
                         Spacer(modifier = Modifier.height(6.dp))
                         PaperRule()
                         Spacer(modifier = Modifier.height(10.dp))
-                        Box(modifier = Modifier.weight(1f)) {
+                        Box(modifier = Modifier.fillMaxWidth()) {
                             if (text.isEmpty()) {
                                 Text(
                                     text = stringResource(R.string.letter_hint),
@@ -1963,11 +2050,18 @@ fun WriteLetterScreen(
                                 cursorBrush = androidx.compose.ui.graphics.SolidColor(
                                     MaterialTheme.colorScheme.primary
                                 ),
-                                modifier = Modifier.fillMaxSize()
+                                // Grows with the letter inside the
+                                // scrolling sheet; min height keeps a
+                                // comfortable tap target when empty.
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 260.dp)
                             )
                         }
-                        // Signature block, bottom right, in the
-                        // user's own hand; editable.
+                        Spacer(modifier = Modifier.height(PenpalSpacing.item))
+                        // Signature block after the body (scrolls with
+                        // the sheet, never pinned over clipped text),
+                        // right-aligned in the user's own hand; editable.
                         Column(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalAlignment = Alignment.End
@@ -2219,7 +2313,7 @@ fun LetterDetailScreen(
         }
         val character = characters.firstOrNull { it.id == current.characterId }
         val characterName = character?.name ?: stringResource(R.string.home_friend_fallback)
-        val city = character?.city?.takeIf { it.isNotBlank() }.orEmpty()
+        val city = character?.displayCity?.takeIf { it.isNotBlank() }.orEmpty()
         val received = current.direction == "ai"
         Column(
             modifier = Modifier
@@ -2277,10 +2371,13 @@ fun LetterDetailScreen(
                             Postmark(
                                 // P2 snapshot first; older letters
                                 // fall back to city / system region.
-                                place = current.senderPlace
-                                    ?.takeIf { it.isNotBlank() }
-                                    ?: if (received) city
-                                    else currentUserRegionLabel(),
+                                place = localizedPlaceLabel(
+                                    current.senderPlace
+                                        ?.takeIf { it.isNotBlank() }
+                                        ?: if (received) city
+                                        else currentUserRegionLabel(),
+                                    characterCity = if (received) city else null
+                                ),
                                 dateRaw = current.createdAt,
                                 bottom = current.senderCountry
                                     ?: if (received) {
@@ -2374,7 +2471,7 @@ fun LetterDetailScreen(
                             Spacer(modifier = Modifier.height(PenpalSpacing.item))
                             PaperRule()
                             Spacer(modifier = Modifier.height(PenpalSpacing.tight))
-                            current.deliveryStageText?.takeIf { it.isNotBlank() }?.let { stage ->
+                            deliveryStageText(current, characterName, city).takeIf { it.isNotBlank() }?.let { stage ->
                                 Text(
                                     text = stage,
                                     style = MaterialTheme.typography.bodyMedium,
@@ -2383,11 +2480,16 @@ fun LetterDetailScreen(
                                 Spacer(modifier = Modifier.height(6.dp))
                             }
                             InTransitRoute(
-                                fromLabel = current.senderPlace
-                                    ?.takeIf { it.isNotBlank() }
-                                    ?: currentUserRegionLabel(),
-                                toLabel = current.recipientPlace
-                                    ?.takeIf { it.isNotBlank() } ?: city,
+                                fromLabel = localizedPlaceLabel(
+                                    current.senderPlace
+                                        ?.takeIf { it.isNotBlank() }
+                                        ?: currentUserRegionLabel()
+                                ),
+                                toLabel = localizedPlaceLabel(
+                                    current.recipientPlace
+                                        ?.takeIf { it.isNotBlank() } ?: city,
+                                    characterCity = city
+                                ),
                                 stage = current.deliveryStage
                             )
                             val arrival = expectedArrivalText(
@@ -2426,7 +2528,7 @@ fun LetterDetailScreen(
                                 )
                             }
                         } else {
-                            current.deliveryStageText?.takeIf { it.isNotBlank() }?.let { stage ->
+                            deliveryStageText(current, characterName, city).takeIf { it.isNotBlank() }?.let { stage ->
                                 Spacer(modifier = Modifier.height(12.dp))
                                 Text(
                                     text = stage,

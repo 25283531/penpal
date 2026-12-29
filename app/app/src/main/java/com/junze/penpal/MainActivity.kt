@@ -83,8 +83,8 @@ class MainActivity : ComponentActivity() {
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { /* best effort */ }
 
     /**
-     * Resources for this Activity resolve in the stored app language
-     * (Chinese default). The language is read synchronously here because
+     * Resources for this Activity resolve in the effective app
+     * language (stored choice, else system locale). Read synchronously because
      * no coroutine scope exists yet in attachBaseContext.
      */
     override fun attachBaseContext(newBase: Context) {
@@ -261,7 +261,9 @@ private fun MainScaffold(app: PenpalApp, onLanguageChange: (String) -> Unit) {
     // entering Home, the manual check lives on the Me page, and the
     // dialogs overlay whichever tab is open.
     val selfUpdate = rememberSelfUpdateHandle(app)
-    val appLanguage by app.settings.language.collectAsState(initial = "zh")
+    val appLanguage by app.settings.language.collectAsState(
+        initial = LocaleHelper.readStoredLanguage(app)
+    )
 
     // Whether an email account is registered: gates all write entries
     // (anonymous browsing is read-only). Null = not loaded yet.

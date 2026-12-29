@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from app import database  # noqa: E402
 from app.main import app  # noqa: E402
-from app.membership import delivery_stage  # noqa: E402
+from app.membership import delivery_stage, delivery_stage_text_en  # noqa: E402
 
 database.init_db()  # TestClient without a context manager skips lifespan
 client = TestClient(app)
@@ -197,6 +197,7 @@ def test_expected_reply_first_same_day_then_free_plus_3():
     assert letter["expected_reply_at"] == letter["reply_due_at"]
     assert letter["delivery_stage"] in {"posted", "replying"}  # delay 0 in tests
     assert letter["delivery_stage_text"]
+    assert letter["delivery_stage_text_en"]
     assert letter["user_read_at"] is None and letter["character_read_at"] is None
 
     _reply_via_process_due(tok)
@@ -292,3 +293,16 @@ def test_character_read_at_never_future_or_before_sent():
     # minute-granularity: character_read_at is truncated to the minute
     assert sent.replace(second=0, microsecond=0) <= read <= replied
     assert read <= datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def test_delivery_stage_text_en_has_no_chinese():
+    import re
+    for stage in ("posted", "collected", "in_transit",
+                  "out_for_delivery", "replying", "delivered"):
+        text = delivery_stage_text_en(
+            stage, city="Denver, Colorado, USA", name="James Carter")
+        assert text and not re.search(r"[\u4e00-\u9fff]", text), (stage, text)
+    assert "Denver" in delivery_stage_text_en(
+        "in_transit", city="Denver, Colorado, USA", name="James Carter")
+    assert "James Carter" in delivery_stage_text_en(
+        "replying", name="James Carter")

@@ -226,7 +226,10 @@ data class VerifyResponse(
 data class PrivacyDto(
     val version: String? = null,
     val updatedAt: String? = null,
-    val text: String
+    val text: String,
+    /** Language the server actually returned ("zh"/"en"); null on
+     *  older servers that ignore ?lang= and always return Chinese. */
+    val lang: String? = null
 )
 
 // ---------- Characters (exists in M0) ----------
@@ -273,6 +276,19 @@ data class CharacterDto(
     val age: Int? = null,
     val gender: String? = null,
     val occupation: String? = null,
+    /** English profile fields (backend dual-field): the UI picks
+     * these in English mode so cached characters switch language
+     * instantly, without a refetch. Null on an old backend. */
+    @SerializedName("occupation_en")
+    val occupationEn: String? = null,
+    @SerializedName("city_en")
+    val cityEn: String? = null,
+    @SerializedName("personality_en")
+    val personalityEn: String? = null,
+    @SerializedName("hobbies_en")
+    val hobbiesEn: List<String>? = null,
+    @SerializedName("topics_en")
+    val topicsEn: List<String>? = null,
     val appearance: String? = null,
     val personality: String? = null,
     val hobbies: List<String>? = null,
@@ -763,7 +779,7 @@ interface ApiService {
     // ---- Privacy (public; no auth header) ----
 
     @GET("privacy")
-    suspend fun getPrivacy(): PrivacyDto
+    suspend fun getPrivacy(@Query("lang") lang: String): PrivacyDto
 
     // ---- Characters ----
 

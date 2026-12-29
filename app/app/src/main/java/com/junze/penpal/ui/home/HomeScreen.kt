@@ -55,6 +55,7 @@ import com.junze.penpal.ui.components.expectedArrivalText
 import com.junze.penpal.ui.components.formatDateShanghai
 import com.junze.penpal.ui.components.isInTransit
 import com.junze.penpal.ui.components.PaperCard
+import com.junze.penpal.ui.letters.displayCity
 import com.junze.penpal.ui.components.Notice
 import com.junze.penpal.ui.components.SessionExpiredException
 import com.junze.penpal.ui.components.formatDateTimeShanghai
@@ -220,8 +221,19 @@ fun letterReadLine(letter: LetterDto): String {
         else stringResource(R.string.letter_read_mine, formatDateTimeShanghai(readAt))
     } else {
         val readAt = letter.characterReadAt
-        if (readAt.isNullOrBlank()) stringResource(R.string.letter_read_theirs_notyet)
-        else stringResource(R.string.letter_read_theirs, formatDateTimeShanghai(readAt))
+        when {
+            !readAt.isNullOrBlank() ->
+                stringResource(R.string.letter_read_theirs, formatDateTimeShanghai(readAt))
+            // Stage already says "has read your letter and is writing
+            // back" (replying/delivered are time-derived; the exact
+            // character_read_at is only stamped when the reply is
+            // claimed). The meta line must not contradict it with
+            // "not read yet" — say read, without inventing a time.
+            letter.deliveryStage == "replying" ||
+                letter.deliveryStage == "delivered" ->
+                stringResource(R.string.letter_read_theirs_read)
+            else -> stringResource(R.string.letter_read_theirs_notyet)
+        }
     }
 }
 
@@ -595,7 +607,7 @@ private fun EnvelopeRow(
     EnvelopeCard(
         letter = letter,
         characterName = name,
-        characterCity = character?.city,
+        characterCity = character?.displayCity,
         userDisplayName = displayName,
         metaLine = meta,
         onClick = onClick
