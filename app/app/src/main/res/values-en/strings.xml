@@ -102,6 +102,8 @@
     <string name="account_password">Password</string>
     <string name="account_password_hint">Password (at least 8 characters)</string>
     <string name="account_password_confirm">Confirm password</string>
+    <string name="account_password_show">Show password</string>
+    <string name="account_password_hide">Hide password</string>
     <string name="account_birth_date">Date of birth</string>
     <string name="account_birth_date_placeholder">YYYY-MM-DD</string>
     <string name="account_birth_date_format_hint">Format: YYYY-MM-DD, e.g. 1990-05-20</string>

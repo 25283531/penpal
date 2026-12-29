@@ -413,8 +413,8 @@ class PenpalRepository(
     suspend fun dailyLogin(): Result<DailyLoginResponse> =
         withAuth { api, header -> api.dailyLogin(header) }
 
-    suspend fun getPrivacy(): Result<PrivacyDto> = runCatching {
-        apiClient.service().getPrivacy()
+    suspend fun getPrivacy(lang: String): Result<PrivacyDto> = runCatching {
+        apiClient.service().getPrivacy(lang)
     }
 
     // ---------- Characters ----------

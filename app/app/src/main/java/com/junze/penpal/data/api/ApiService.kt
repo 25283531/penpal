@@ -226,7 +226,10 @@ data class VerifyResponse(
 data class PrivacyDto(
     val version: String? = null,
     val updatedAt: String? = null,
-    val text: String
+    val text: String,
+    /** Language the server actually returned ("zh"/"en"); null on
+     *  older servers that ignore ?lang= and always return Chinese. */
+    val lang: String? = null
 )
 
 // ---------- Characters (exists in M0) ----------
@@ -776,7 +779,7 @@ interface ApiService {
     // ---- Privacy (public; no auth header) ----
 
     @GET("privacy")
-    suspend fun getPrivacy(): PrivacyDto
+    suspend fun getPrivacy(@Query("lang") lang: String): PrivacyDto
 
     // ---- Characters ----
 

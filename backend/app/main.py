@@ -1491,8 +1491,16 @@ def auth_reset_password(body: ResetPasswordIn):
 # (app/account_deletion.py); the privacy wording matches that.
 
 @app.get("/api/v1/privacy")
-def privacy_json():
-    return {"text": email_auth.PRIVACY_TEXT, "updated_at": email_auth.PRIVACY_UPDATED_AT}
+def privacy_json(lang: str = "zh"):
+    # lang=en returns the English summary; anything else keeps the
+    # Chinese default older clients expect. `lang` is echoed so the
+    # app can tell a language-aware server from an older one and fall
+    # back to its bundled copy instead of showing the wrong language.
+    if lang == "en":
+        return {"text": email_auth.PRIVACY_TEXT_EN,
+                "updated_at": email_auth.PRIVACY_UPDATED_AT, "lang": "en"}
+    return {"text": email_auth.PRIVACY_TEXT,
+            "updated_at": email_auth.PRIVACY_UPDATED_AT, "lang": "zh"}
 
 
 @app.get("/privacy", include_in_schema=False)

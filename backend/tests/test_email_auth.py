@@ -421,6 +421,25 @@ def test_privacy_endpoints():
     assert "support@slowfriend.app" in text
     assert "未成年人" in text and "2 小时" in text
     assert body["updated_at"]
+    assert body["lang"] == "zh"
+
+    # English summary: same clauses, no Chinese body text, lang echoed
+    r = client.get("/api/v1/privacy", params={"lang": "en"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    text = body["text"]
+    assert body["lang"] == "en"
+    assert "AI-generated virtual characters" in text
+    assert "18 or older" in text and "Minors must not use" in text
+    assert "6,000" in text and "support@slowfriend.app" in text
+    assert "deleted" in text and "delete-account" in text
+    assert "minimal deletion marker" in text
+    assert "隐私" not in text and "删号" not in text
+    # Bundled English copy in the app must be identical to the server's
+    import pathlib
+    raw_en = (pathlib.Path(__file__).resolve().parents[2]
+              / "app/app/src/main/res/raw-en/privacy_policy.txt")
+    assert raw_en.read_text(encoding="utf-8").rstrip("\n") == text
 
     r = client.get("/privacy")
     assert r.status_code == 200, r.text

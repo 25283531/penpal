@@ -102,6 +102,8 @@
     <string name="account_password">密码</string>
     <string name="account_password_hint">密码（至少 8 位）</string>
     <string name="account_password_confirm">确认密码</string>
+    <string name="account_password_show">显示密码</string>
+    <string name="account_password_hide">隐藏密码</string>
     <string name="account_birth_date">出生日期</string>
     <string name="account_birth_date_placeholder">YYYY-MM-DD</string>
     <string name="account_birth_date_format_hint">格式：YYYY-MM-DD，例如 1990-05-20</string>
