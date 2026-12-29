@@ -826,6 +826,7 @@ def _public_character_for(char: dict, ctx: dict,
         out["hobbies"] = []
         out["hobbies_en"] = []
         out["topics"] = []
+        out["topics_en"] = []
     return out
 
 

@@ -18,7 +18,7 @@ so an accidental rewrite during seeding is caught:
   boundaries_en, interaction_personality_en, life_history_en).
 - id: the dossier section heading itself.
 
-That is all 35 seed fields; test_seed_field_coverage_is_complete
+That is all 36 seed fields; test_seed_field_coverage_is_complete
 fails if the seed ever grows a field that is not asserted here.
 Uncovered seed fields: none. (Dossier prose that is not a seed
 field — 习惯 sentences, 性格摩擦, photo-prompt pointers — is not
@@ -63,7 +63,7 @@ APPENDIX_PLAIN_FIELDS = (
 APPENDIX_JSON_FIELDS = (
     "age", "hobbies", "topics", "region_weights", "photo_url",
     "photos", "candid_photos", "is_ai", "is_ai_persona",
-    "unlocked_by_default", "hobbies_en",
+    "unlocked_by_default", "hobbies_en", "topics_en",
 )
 
 REGION_CODES = {"美国": "US", "英国": "UK", "加拿大": "CA",
@@ -153,7 +153,7 @@ def test_seed_field_coverage_is_complete():
         assert set(char) == covered, (
             f"{char['id']}: uncovered={sorted(set(char) - covered)} "
             f"stale={sorted(covered - set(char))}")
-    assert len(covered) == 35
+    assert len(covered) == 36
 
 
 def test_ari_golden_flags():

@@ -55,6 +55,7 @@ import com.junze.penpal.ui.components.expectedArrivalText
 import com.junze.penpal.ui.components.formatDateShanghai
 import com.junze.penpal.ui.components.isInTransit
 import com.junze.penpal.ui.components.PaperCard
+import com.junze.penpal.ui.letters.displayCity
 import com.junze.penpal.ui.components.Notice
 import com.junze.penpal.ui.components.SessionExpiredException
 import com.junze.penpal.ui.components.formatDateTimeShanghai
@@ -595,7 +596,7 @@ private fun EnvelopeRow(
     EnvelopeCard(
         letter = letter,
         characterName = name,
-        characterCity = character?.city,
+        characterCity = character?.displayCity,
         userDisplayName = displayName,
         metaLine = meta,
         onClick = onClick

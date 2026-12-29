@@ -655,6 +655,42 @@ fun displayGender(gender: String?): String? = when (gender?.trim()?.lowercase())
     else -> gender?.takeIf { it.isNotBlank() }
 }
 
+/**
+ * Profile fields in the UI language. The backend sends dual fields
+ * (Chinese primary + *_en); English mode picks *_en so a cached
+ * character never shows Chinese occupation/city/hobbies, and a
+ * language switch needs no refetch. Missing *_en (old backend /
+ * untranslated import) falls back to the primary field.
+ */
+val CharacterDto.displayOccupation: String?
+    get() = if (Locale.getDefault().language == Locale.ENGLISH.language) {
+        occupationEn?.takeIf { it.isNotBlank() } ?: occupation
+    } else occupation
+
+val CharacterDto.displayCity: String?
+    get() = if (Locale.getDefault().language == Locale.ENGLISH.language) {
+        cityEn?.takeIf { it.isNotBlank() } ?: city
+    } else city
+
+val CharacterDto.displayPersonality: String?
+    get() = if (Locale.getDefault().language == Locale.ENGLISH.language) {
+        personalityEn?.takeIf { it.isNotBlank() } ?: personality
+    } else personality
+
+val CharacterDto.displayHobbies: List<String>?
+    get() = if (Locale.getDefault().language == Locale.ENGLISH.language) {
+        hobbiesEn?.takeIf { it.isNotEmpty() } ?: hobbies
+    } else hobbies
+
+val CharacterDto.displayTopics: List<String>?
+    get() = if (Locale.getDefault().language == Locale.ENGLISH.language) {
+        topicsEn?.takeIf { it.isNotEmpty() } ?: topics
+    } else topics
+
+/** List separator in the UI language. */
+fun listSeparator(): String =
+    if (Locale.getDefault().language == Locale.ENGLISH.language) ", " else "、"
+
 /** Ari (AI01), the explicitly-AI confidant, vs the fictional humans. */
 val CharacterDto.isAiPersonaCharacter: Boolean
     get() = isAiPersona == true
@@ -818,6 +854,7 @@ fun PenPalStatusStamp(character: CharacterDto, modifier: Modifier = Modifier) {
     }
     Text(
         text = stringResource(res),
+        softWrap = false,
         style = MaterialTheme.typography.labelMedium,
         fontWeight = FontWeight.Bold,
         color = color,
@@ -839,6 +876,7 @@ fun PenPalStatusStamp(canWrite: Boolean, modifier: Modifier = Modifier) {
         text = stringResource(
             if (canWrite) R.string.penpals_can_write else R.string.penpals_not_yet
         ),
+        softWrap = false,
         style = MaterialTheme.typography.labelMedium,
         fontWeight = FontWeight.Bold,
         color = color,
@@ -872,7 +910,15 @@ fun CharacterCard(
             .padding(vertical = 12.dp)
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            // Fixed width: the AI label under the avatar is long in
+            // English ("AI-generated · Fictional character"); left
+            // wrap-content it widens this column and squeezes the
+            // text column into a narrow strip. The label wraps
+            // inside 92dp instead.
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.width(92.dp)
+            ) {
                 StampAvatar(character = character, size = 64.dp)
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
@@ -912,8 +958,8 @@ fun CharacterCard(
                     text = listOfNotNull(
                         displayGender(character.gender),
                         character.age?.let { stringResource(R.string.character_age, it) },
-                        character.occupation,
-                        character.city
+                        character.displayOccupation,
+                        character.displayCity
                     ).joinToString(" · "),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -931,12 +977,12 @@ fun CharacterCard(
                         maxLines = 2
                     )
                 }
-                if (!character.hobbies.isNullOrEmpty()) {
+                if (!character.displayHobbies.isNullOrEmpty()) {
                     Spacer(modifier = Modifier.height(3.dp))
                     Text(
                         text = stringResource(
                             R.string.character_hobbies,
-                            character.hobbies!!.joinToString("、")
+                            character.displayHobbies!!.joinToString(listSeparator())
                         ),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1285,7 +1331,13 @@ fun CharacterDetailScreen(
             item {
                 Column {
                     Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        // Fixed width, same reason as the list card:
+                        // the long English AI label must wrap here,
+                        // not widen the column and squeeze the text.
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.width(116.dp)
+                        ) {
                             StampAvatar(character = current, size = 104.dp)
                             Spacer(modifier = Modifier.height(5.dp))
                             Text(
@@ -1325,8 +1377,8 @@ fun CharacterDetailScreen(
                                     current.age?.let {
                                         stringResource(R.string.character_age, it)
                                     },
-                                    current.occupation,
-                                    current.city
+                                    current.displayOccupation,
+                                    current.displayCity
                                 ).joinToString(" · "),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1378,22 +1430,22 @@ fun CharacterDetailScreen(
                         style = MaterialTheme.typography.titleMedium,
                         letterSpacing = 2.sp
                     )
-                    current.personality?.takeIf { it.isNotBlank() }?.let {
+                    current.displayPersonality?.takeIf { it.isNotBlank() }?.let {
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(text = it, style = MaterialTheme.typography.bodyLarge)
                     }
-                    if (!current.hobbies.isNullOrEmpty()) {
+                    if (!current.displayHobbies.isNullOrEmpty()) {
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
                             text = stringResource(
                                 R.string.character_hobbies,
-                                current.hobbies!!.joinToString("、")
+                                current.displayHobbies!!.joinToString(listSeparator())
                             ),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    if (!current.topics.isNullOrEmpty()) {
+                    if (!current.displayTopics.isNullOrEmpty()) {
                         Spacer(modifier = Modifier.height(14.dp))
                         Text(
                             text = stringResource(R.string.character_topics_title),
@@ -1402,7 +1454,7 @@ fun CharacterDetailScreen(
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = current.topics!!.joinToString("、"),
+                            text = current.displayTopics!!.joinToString(listSeparator()),
                             style = MaterialTheme.typography.bodyLarge
                         )
                     }
@@ -1820,7 +1872,7 @@ fun WriteLetterScreen(
         PostingAnimation(
             characterId = characterId,
             characterName = character?.name ?: characterId,
-            characterCity = character?.city,
+            characterCity = character?.displayCity,
             reduceMotion = reduceMotion,
             failed = postFailed,
             skipped = skipped && sentLetter == null,
@@ -1925,7 +1977,7 @@ fun WriteLetterScreen(
                                     R.string.letter_write_to,
                                     listOfNotNull(
                                         character?.name,
-                                        character?.city?.takeIf { it.isNotBlank() }
+                                        character?.displayCity?.takeIf { it.isNotBlank() }
                                     ).joinToString(" · ").ifBlank { characterId }
                                 ),
                                 style = MaterialTheme.typography.bodyMedium,
@@ -2219,7 +2271,7 @@ fun LetterDetailScreen(
         }
         val character = characters.firstOrNull { it.id == current.characterId }
         val characterName = character?.name ?: stringResource(R.string.home_friend_fallback)
-        val city = character?.city?.takeIf { it.isNotBlank() }.orEmpty()
+        val city = character?.displayCity?.takeIf { it.isNotBlank() }.orEmpty()
         val received = current.direction == "ai"
         Column(
             modifier = Modifier
