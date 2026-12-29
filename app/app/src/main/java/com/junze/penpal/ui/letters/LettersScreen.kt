@@ -876,7 +876,6 @@ fun PenPalStatusStamp(
         color = color,
         modifier = modifier
             .alpha(if (watermark) 0.55f else 1f)
-            .rotate(if (watermark) -8f else -2f)
             .border(BorderStroke(1.2.dp, color), RoundedCornerShape(2.dp))
             .padding(
                 horizontal = if (watermark) 5.dp else 6.dp,
@@ -901,7 +900,6 @@ fun PenPalStatusStamp(canWrite: Boolean, modifier: Modifier = Modifier) {
         fontWeight = FontWeight.Bold,
         color = color,
         modifier = modifier
-            .rotate(-2f)
             .border(BorderStroke(1.2.dp, color), RoundedCornerShape(2.dp))
             .padding(horizontal = 6.dp, vertical = 2.dp)
     )
@@ -959,13 +957,16 @@ fun CharacterCard(
             }
             Column(modifier = Modifier.weight(1f)) {
                 // Status stamp sits in its own blank strip above
-                // the name, anchored top-right and tilted like a
-                // postmark. It never overlays the name text, so
-                // long names stay fully legible in both languages.
+                // the name, anchored top-right, horizontal (tilt
+                // clipped its top edge — user screenshot). Margins
+                // inside the strip keep it fully visible; it never
+                // overlays the name text, so long names stay fully
+                // legible in both languages.
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(24.dp)
+                        .height(26.dp)
+                        .padding(top = 2.dp, end = 2.dp)
                 ) {
                     PenPalStatusStamp(
                         character = character,
