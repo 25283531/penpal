@@ -75,6 +75,7 @@
     <string name="letter_read_mine_unread">我读信：未读</string>
     <string name="letter_read_mine">我读信：%1$s</string>
     <string name="letter_read_theirs_notyet">对方读信：尚未读信</string>
+    <string name="letter_read_theirs_read">对方读信：已读，正在回信</string>
     <string name="letter_read_theirs">对方读信：%1$s</string>
     <string name="letter_reply_today">预计今天回信</string>
     <string name="letter_reply_expected">预计 %1$s 回信</string>

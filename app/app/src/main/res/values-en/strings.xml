@@ -75,6 +75,7 @@
     <string name="letter_read_mine_unread">I read it: unread</string>
     <string name="letter_read_mine">I read it: %1$s</string>
     <string name="letter_read_theirs_notyet">They read it: not read yet</string>
+    <string name="letter_read_theirs_read">They read it: read, writing back</string>
     <string name="letter_read_theirs">They read it: %1$s</string>
     <string name="letter_reply_today">Reply expected today</string>
     <string name="letter_reply_expected">Reply expected on %1$s</string>

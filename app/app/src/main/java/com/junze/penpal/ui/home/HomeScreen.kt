@@ -221,8 +221,19 @@ fun letterReadLine(letter: LetterDto): String {
         else stringResource(R.string.letter_read_mine, formatDateTimeShanghai(readAt))
     } else {
         val readAt = letter.characterReadAt
-        if (readAt.isNullOrBlank()) stringResource(R.string.letter_read_theirs_notyet)
-        else stringResource(R.string.letter_read_theirs, formatDateTimeShanghai(readAt))
+        when {
+            !readAt.isNullOrBlank() ->
+                stringResource(R.string.letter_read_theirs, formatDateTimeShanghai(readAt))
+            // Stage already says "has read your letter and is writing
+            // back" (replying/delivered are time-derived; the exact
+            // character_read_at is only stamped when the reply is
+            // claimed). The meta line must not contradict it with
+            // "not read yet" — say read, without inventing a time.
+            letter.deliveryStage == "replying" ||
+                letter.deliveryStage == "delivered" ->
+                stringResource(R.string.letter_read_theirs_read)
+            else -> stringResource(R.string.letter_read_theirs_notyet)
+        }
     }
 }
 
