@@ -360,6 +360,15 @@
     <string name="envelope_seal_initial">S</string>
     <string name="envelope_expected_arrival">Expected to arrive %1$s</string>
     <string name="envelope_expected_today">Expected to arrive today</string>
+    <string name="delivery_posted">Your letter is in the mailbox, still warm from your hand, waiting for the carrier.</string>
+    <string name="delivery_collected">The carrier has collected your letter; it is leaving this street, carrying your thoughts.</string>
+    <string name="delivery_in_transit">Your letter is on its way to %1$s, across mountains and city lights, to find %2$s.</string>
+    <string name="delivery_in_transit_generic">Your letter is on its way, across mountains and city lights.</string>
+    <string name="delivery_out_for_delivery">Your letter is almost there — %1$s\'s mailbox is in sight, just the last stretch to go.</string>
+    <string name="delivery_out_for_delivery_generic">Your letter is almost there — the mailbox is in sight, just the last stretch to go.</string>
+    <string name="delivery_replying">%1$s has read your letter and is writing back by lamplight, word by word.</string>
+    <string name="delivery_replying_generic">Your pen pal has read your letter and is writing back by lamplight, word by word.</string>
+    <string name="delivery_delivered">The reply has arrived, waiting for you to open it and read slowly.</string>
     <string name="stamp_slow">SLOW</string>
     <string name="letter_from_place">From %1$s</string>
     <string name="letter_to_place">To %1$s</string>

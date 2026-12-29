@@ -59,6 +59,33 @@ class EnvelopeTest {
     }
 
     @Test
+    fun placeLabelLocalizesSnapshots() {
+        val before = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.ENGLISH)
+            // User province snapshot maps to English.
+            assertEquals("Henan", localizedPlaceLabel("河南省"))
+            assertEquals("Guangdong", localizedPlaceLabel("广东"))
+            // Character side uses its localized city, not the
+            // Chinese snapshot.
+            assertEquals(
+                "Denver, Colorado, USA",
+                localizedPlaceLabel(
+                    "美国科罗拉多州丹佛",
+                    characterCity = "Denver, Colorado, USA"
+                )
+            )
+            // Unmappable Chinese place renders blank, never leaks.
+            assertEquals("", localizedPlaceLabel("美国科罗拉多州丹佛"))
+            assertEquals("Henan", localizedPlaceLabel("Henan"))
+            Locale.setDefault(Locale.SIMPLIFIED_CHINESE)
+            assertEquals("河南省", localizedPlaceLabel("河南省"))
+        } finally {
+            Locale.setDefault(before)
+        }
+    }
+
+    @Test
     fun postmarkTiltIsStableAndBounded() {
         assertEquals(postmarkTilt(42), postmarkTilt(42))
         for (id in 1..200) {

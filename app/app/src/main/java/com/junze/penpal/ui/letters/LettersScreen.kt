@@ -51,6 +51,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.draw.rotate
@@ -89,6 +90,8 @@ import com.junze.penpal.ui.components.Postmark
 import com.junze.penpal.ui.components.RuledPaper
 import com.junze.penpal.ui.components.countryCodeForCharacterId
 import com.junze.penpal.ui.components.currentUserRegionLabel
+import com.junze.penpal.ui.components.deliveryStageText
+import com.junze.penpal.ui.components.localizedPlaceLabel
 import com.junze.penpal.ui.components.expectedArrivalText
 import com.junze.penpal.ui.components.expectedReplyText
 import com.junze.penpal.ui.components.formatDateShanghai
@@ -837,7 +840,13 @@ fun StampAvatar(character: CharacterDto, size: androidx.compose.ui.unit.Dp) {
  * 补寄期, which outrank 往期. Falls back to the plain can-write stamp
  * on an old backend (no issueStatus). */
 @Composable
-fun PenPalStatusStamp(character: CharacterDto, modifier: Modifier = Modifier) {
+fun PenPalStatusStamp(
+    character: CharacterDto,
+    modifier: Modifier = Modifier,
+    /** Watermark mode: translucent stamp overlaid on the name,
+     * taking no layout width (user call, 2026-12-29). */
+    watermark: Boolean = false
+) {
     val res = when {
         character.communicated == true -> R.string.issue_communicated
         character.issueStatus == "current" -> R.string.issue_current
@@ -859,6 +868,7 @@ fun PenPalStatusStamp(character: CharacterDto, modifier: Modifier = Modifier) {
         fontWeight = FontWeight.Bold,
         color = color,
         modifier = modifier
+            .alpha(if (watermark) 0.55f else 1f)
             .rotate(-2f)
             .border(BorderStroke(1.2.dp, color), RoundedCornerShape(2.dp))
             .padding(horizontal = 6.dp, vertical = 2.dp)
@@ -938,20 +948,27 @@ fun CharacterCard(
                 )
             }
             Column(modifier = Modifier.weight(1f)) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = character.name,
-                        style = MaterialTheme.typography.titleMedium,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-                    if (character.isAiPersonaCharacter) {
-                        AiPersonaBadge()
+                // Status stamp is a translucent watermark overlaid
+                // on the name row: it takes no layout width, so a
+                // long English name never wraps around it.
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = character.name,
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        if (character.isAiPersonaCharacter) {
+                            AiPersonaBadge()
+                        }
                     }
-                    Spacer(modifier = Modifier.weight(1f))
-                    PenPalStatusStamp(character = character)
+                    PenPalStatusStamp(
+                        character = character,
+                        watermark = true,
+                        modifier = Modifier.align(Alignment.CenterEnd)
+                    )
                 }
                 Spacer(modifier = Modifier.height(3.dp))
                 Text(
@@ -1610,7 +1627,7 @@ fun LetterRow(letter: LetterDto, onClick: () -> Unit) {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            letter.deliveryStageText?.takeIf { it.isNotBlank() }?.let { stage ->
+            deliveryStageText(letter).takeIf { it.isNotBlank() }?.let { stage ->
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
                     text = stage,
@@ -2329,10 +2346,13 @@ fun LetterDetailScreen(
                             Postmark(
                                 // P2 snapshot first; older letters
                                 // fall back to city / system region.
-                                place = current.senderPlace
-                                    ?.takeIf { it.isNotBlank() }
-                                    ?: if (received) city
-                                    else currentUserRegionLabel(),
+                                place = localizedPlaceLabel(
+                                    current.senderPlace
+                                        ?.takeIf { it.isNotBlank() }
+                                        ?: if (received) city
+                                        else currentUserRegionLabel(),
+                                    characterCity = if (received) city else null
+                                ),
                                 dateRaw = current.createdAt,
                                 bottom = current.senderCountry
                                     ?: if (received) {
@@ -2426,7 +2446,7 @@ fun LetterDetailScreen(
                             Spacer(modifier = Modifier.height(PenpalSpacing.item))
                             PaperRule()
                             Spacer(modifier = Modifier.height(PenpalSpacing.tight))
-                            current.deliveryStageText?.takeIf { it.isNotBlank() }?.let { stage ->
+                            deliveryStageText(current, characterName, city).takeIf { it.isNotBlank() }?.let { stage ->
                                 Text(
                                     text = stage,
                                     style = MaterialTheme.typography.bodyMedium,
@@ -2435,11 +2455,16 @@ fun LetterDetailScreen(
                                 Spacer(modifier = Modifier.height(6.dp))
                             }
                             InTransitRoute(
-                                fromLabel = current.senderPlace
-                                    ?.takeIf { it.isNotBlank() }
-                                    ?: currentUserRegionLabel(),
-                                toLabel = current.recipientPlace
-                                    ?.takeIf { it.isNotBlank() } ?: city,
+                                fromLabel = localizedPlaceLabel(
+                                    current.senderPlace
+                                        ?.takeIf { it.isNotBlank() }
+                                        ?: currentUserRegionLabel()
+                                ),
+                                toLabel = localizedPlaceLabel(
+                                    current.recipientPlace
+                                        ?.takeIf { it.isNotBlank() } ?: city,
+                                    characterCity = city
+                                ),
                                 stage = current.deliveryStage
                             )
                             val arrival = expectedArrivalText(
@@ -2478,7 +2503,7 @@ fun LetterDetailScreen(
                                 )
                             }
                         } else {
-                            current.deliveryStageText?.takeIf { it.isNotBlank() }?.let { stage ->
+                            deliveryStageText(current, characterName, city).takeIf { it.isNotBlank() }?.let { stage ->
                                 Spacer(modifier = Modifier.height(12.dp))
                                 Text(
                                     text = stage,

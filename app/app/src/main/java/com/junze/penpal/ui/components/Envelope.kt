@@ -116,6 +116,89 @@ fun deliveryStageFraction(stage: String?): Float = when (stage) {
     else -> 0.10f
 }
 
+private fun uiIsEnglish(): Boolean =
+    Locale.getDefault().language == Locale.ENGLISH.language
+
+private fun String.containsCjk(): Boolean =
+    any { it in '一'..'鿿' }
+
+/** Chinese province/state names as stored in region snapshots ->
+ * English, for the English UI. Exact names only; nothing invented. */
+private val CN_REGION_EN = mapOf(
+    "北京" to "Beijing", "天津" to "Tianjin", "上海" to "Shanghai",
+    "重庆" to "Chongqing", "河北" to "Hebei", "山西" to "Shanxi",
+    "辽宁" to "Liaoning", "吉林" to "Jilin", "黑龙江" to "Heilongjiang",
+    "江苏" to "Jiangsu", "浙江" to "Zhejiang", "安徽" to "Anhui",
+    "福建" to "Fujian", "江西" to "Jiangxi", "山东" to "Shandong",
+    "河南" to "Henan", "湖北" to "Hubei", "湖南" to "Hunan",
+    "广东" to "Guangdong", "海南" to "Hainan", "四川" to "Sichuan",
+    "贵州" to "Guizhou", "云南" to "Yunnan", "陕西" to "Shaanxi",
+    "甘肃" to "Gansu", "青海" to "Qinghai", "台湾" to "Taiwan",
+    "内蒙古" to "Inner Mongolia", "广西" to "Guangxi",
+    "西藏" to "Tibet", "宁夏" to "Ningxia", "新疆" to "Xinjiang",
+    "香港" to "Hong Kong", "澳门" to "Macau"
+)
+
+/**
+ * Place snapshot label in the UI language. Snapshots were stamped
+ * in Chinese (user province, character city as seeded); in the
+ * English UI the character side uses its localized city and the
+ * user side maps the province name. An unmappable Chinese place
+ * renders blank rather than leaking Chinese or inventing a place.
+ */
+fun localizedPlaceLabel(place: String?, characterCity: String? = null): String {
+    val raw = place?.trim().orEmpty()
+    if (!uiIsEnglish()) return raw
+    val city = characterCity?.trim().orEmpty()
+    if (city.isNotBlank() && !city.containsCjk() &&
+        (raw.isBlank() || raw.containsCjk())
+    ) {
+        return city
+    }
+    if (!raw.containsCjk()) return raw
+    val bare = raw.removeSuffix("省").removeSuffix("市")
+        .removeSuffix("自治区").removeSuffix("特别行政区")
+    return CN_REGION_EN[raw] ?: CN_REGION_EN[bare] ?: ""
+}
+
+/**
+ * Delivery stage line in the UI language, built from the backend
+ * stage code. The backend `delivery_stage_text` is Chinese-only,
+ * so it is only a fallback for unknown stages in the Chinese UI.
+ */
+@Composable
+fun deliveryStageText(
+    letter: LetterDto,
+    characterName: String? = null,
+    characterCity: String? = null
+): String {
+    val name = characterName?.takeIf { it.isNotBlank() }
+    val city = characterCity?.takeIf { it.isNotBlank() }
+    return when (letter.deliveryStage) {
+        "posted" -> stringResource(R.string.delivery_posted)
+        "collected" -> stringResource(R.string.delivery_collected)
+        "in_transit" -> if (city != null && name != null) {
+            stringResource(R.string.delivery_in_transit, city, name)
+        } else {
+            stringResource(R.string.delivery_in_transit_generic)
+        }
+        "out_for_delivery" -> if (name != null) {
+            stringResource(R.string.delivery_out_for_delivery, name)
+        } else {
+            stringResource(R.string.delivery_out_for_delivery_generic)
+        }
+        "replying" -> if (name != null) {
+            stringResource(R.string.delivery_replying, name)
+        } else {
+            stringResource(R.string.delivery_replying_generic)
+        }
+        "delivered" -> stringResource(R.string.delivery_delivered)
+        else -> letter.deliveryStageText
+            ?.takeIf { it.isNotBlank() && !(uiIsEnglish() && it.containsCjk()) }
+            .orEmpty()
+    }
+}
+
 /** Stable per-letter postmark tilt (-6..6 degrees, same every open). */
 fun postmarkTilt(letterId: Int, salt: Int = 0): Float =
     ((abs(letterId * 31 + salt * 17) % 13) - 6).toFloat()
@@ -401,10 +484,18 @@ fun EnvelopeCard(
     val city = characterCity?.takeIf { it.isNotBlank() }.orEmpty()
     // P2 postmark snapshots: sender/recipient places as stamped at
     // send time; older letters fall back to city / system region.
-    val senderPlace = letter.senderPlace?.takeIf { it.isNotBlank() }
-        ?: if (received) city else currentUserRegionLabel()
-    val recipientPlace = letter.recipientPlace?.takeIf { it.isNotBlank() }
-        ?: if (received) currentUserRegionLabel() else city
+    // Character side passes its localized city so English UI never
+    // shows the Chinese snapshot; user side maps its province.
+    val senderPlace = localizedPlaceLabel(
+        letter.senderPlace?.takeIf { it.isNotBlank() }
+            ?: if (received) city else currentUserRegionLabel(),
+        characterCity = if (received) city else null
+    )
+    val recipientPlace = localizedPlaceLabel(
+        letter.recipientPlace?.takeIf { it.isNotBlank() }
+            ?: if (received) currentUserRegionLabel() else city,
+        characterCity = if (received) null else city
+    )
     val userRegion = if (received) recipientPlace else senderPlace
     val countryCode = countryCodeForCharacterId(letter.characterId)
     val addressee = if (received) {
@@ -541,14 +632,15 @@ fun EnvelopeCard(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     if (inTransit) {
-                        letter.deliveryStageText?.takeIf { it.isNotBlank() }?.let { stage ->
-                            Text(
-                                text = stage,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                        }
+                        deliveryStageText(letter, characterName, city)
+                            .takeIf { it.isNotBlank() }?.let { stage ->
+                                Text(
+                                    text = stage,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                            }
                         InTransitRoute(
                             fromLabel = senderPlace,
                             toLabel = recipientPlace.ifBlank { city },

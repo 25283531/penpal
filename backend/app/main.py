@@ -82,7 +82,8 @@ from .errors import (
     validation_exception_handler,
 )
 from .llm import list_llm_providers
-from .membership import delivery_stage, expected_reply_at, reply_due_at, tier_for
+from .membership import (delivery_stage, delivery_stage_text_en,
+                         expected_reply_at, reply_due_at, tier_for)
 from .replies import deliver_crisis_reply, process_due_replies
 
 logger = logging.getLogger(__name__)
@@ -852,7 +853,7 @@ def _public_letter(letter: dict, plan: str = "free") -> dict:
     """
     is_user = letter["direction"] == "user"
     exp_reply = None
-    stage = stage_text = None
+    stage = stage_text = stage_text_en = None
     if is_user:
         if letter.get("reply_due_at"):
             exp_reply = letter["reply_due_at"]
@@ -873,6 +874,11 @@ def _public_letter(letter: dict, plan: str = "free") -> dict:
             letter.get("reply_due_at"),
             letter.get("status") == "replied",
             city=(char or {}).get("city") or "",
+            name=(char or {}).get("name") or "",
+        )
+        stage_text_en = delivery_stage_text_en(
+            stage,
+            city=(char or {}).get("city_en") or "",
             name=(char or {}).get("name") or "",
         )
     enclosed = letter.get("enclosed_photo")
@@ -899,6 +905,7 @@ def _public_letter(letter: dict, plan: str = "free") -> dict:
         "expected_reply_at": exp_reply,
         "delivery_stage": stage,
         "delivery_stage_text": stage_text,
+        "delivery_stage_text_en": stage_text_en,
         "is_first": bool(letter.get("is_first")),
         "ai_generated": bool(letter.get("ai_generated")),
         "ai_label": "AI 生成" if letter.get("ai_generated") else None,

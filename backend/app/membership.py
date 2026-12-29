@@ -194,3 +194,37 @@ def delivery_stage(sent_at, due_at, replied: bool, *, city: str = "",
         who = name or "他"
         text = f"{who}已经读完了你的信，正在灯下，一字一句给你回信。"
     return stage, text
+
+
+def delivery_stage_text_en(stage: str, *, city: str = "",
+                           name: str = "") -> str:
+    """English twin of the delivery_stage poetic line.
+
+    `city` should be the character's English city (city_en); the
+    client also builds this line locally from the stage code, so
+    this field serves other/future clients.
+    """
+    if stage == "delivered":
+        return ("The reply has arrived, waiting for you to open it "
+                "and read slowly.")
+    if stage == "collected":
+        return ("The carrier has collected your letter; it is "
+                "leaving this street, carrying your thoughts.")
+    if stage == "in_transit":
+        if city and name:
+            return (f"Your letter is on its way to {city}, across "
+                    f"mountains and city lights, to find {name}.")
+        return ("Your letter is on its way, across mountains and "
+                "city lights.")
+    if stage == "out_for_delivery":
+        if name:
+            return (f"Your letter is almost there — {name}'s mailbox "
+                    "is in sight, just the last stretch to go.")
+        return ("Your letter is almost there — the mailbox is in "
+                "sight, just the last stretch to go.")
+    if stage == "replying":
+        who = name or "Your pen pal"
+        return (f"{who} has read your letter and is writing back "
+                "by lamplight, word by word.")
+    return ("Your letter is in the mailbox, still warm from your "
+            "hand, waiting for the carrier.")
