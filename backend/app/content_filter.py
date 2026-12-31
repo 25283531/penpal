@@ -373,8 +373,10 @@ def _sub_single_marker(rx: re.Pattern, text: str) -> str:
     genuine two-character italics next to CJK text."""
     def repl(m: re.Match) -> str:
         content = m.group(1)
-        if (len(content) <= 2
-                and all(_is_cjk(ch) for ch in content)
+        formula = ((len(content) <= 2
+                    and all(_is_cjk(ch) for ch in content))
+                   or re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", content))
+        if (formula
                 and (_cjk_neighbour(text, m.start() - 1, -1)
                      or _cjk_neighbour(text, m.end(), 1))):
             return m.group(0)

@@ -398,3 +398,8 @@ def test_revision_draft_markdown_also_cleaned(monkeypatch):
     # Both drafts reached review already cleaned: the correction
     # round reuses the same cleanup call site as the first draft.
     assert reviewed == [first, text]
+
+
+def test_cjk_formula_with_number_not_touched():
+    assert strip_markdown_residue("长*2*高") == "长*2*高"
+    assert strip_markdown_residue("宽*1.5*高") == "宽*1.5*高"
