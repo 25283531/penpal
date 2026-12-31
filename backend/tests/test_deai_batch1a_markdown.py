@@ -93,10 +93,11 @@ def test_cjk_multiplication_not_touched():
 
 
 def test_single_asterisk_with_punctuation_side_still_stripped():
-    # Only ONE side CJK (the other is punctuation / line edge):
-    # that is emphasis, not multiplication.
+    # 3-character content is emphasis, not a formula variable,
+    # even with CJK on one side and punctuation on the other.
     assert strip_markdown_residue("还有*这一句*。") == "还有这一句。"
     assert strip_markdown_residue("*这一句*是重点。") == "这一句是重点。"
+    assert strip_markdown_residue("前*这一句*后") == "前这一句后"
 
 
 def test_heading_indent_up_to_three_spaces():
@@ -106,8 +107,15 @@ def test_heading_indent_up_to_three_spaces():
 
 
 def test_heading_without_space():
+    # Spaceless heading stripping is CJK-only; a spaceless ASCII
+    # "#Title" is a hashtag and stays (second re-review P2).
     assert strip_markdown_residue("#标题\n正文。") == "标题\n正文。"
-    assert strip_markdown_residue("#Hello 世界") == "Hello 世界"
+    assert strip_markdown_residue("##标题") == "标题"
+    assert strip_markdown_residue("#Hello 世界") == "#Hello 世界"
+    assert strip_markdown_residue("#MeToo 运动") == "#MeToo 运动"
+    assert strip_markdown_residue("#Title") == "#Title"
+    # With a separating space it is a heading in any language.
+    assert strip_markdown_residue("# Hello") == "Hello"
     # # followed by a digit is a number, not a heading.
     assert strip_markdown_residue("#1号信箱") == "#1号信箱"
 
@@ -127,8 +135,8 @@ def test_underscore_emphasis_stripped():
 def test_snake_case_not_touched():
     text = "my_file_name 和 other_name 都不变。"
     assert strip_markdown_residue(text) == text
-    # Single _ between CJK chars on both sides: identifier reading
-    # wins, same guard as single *.
+    # Single _ around a <=2-char CJK span next to CJK text:
+    # identifier / formula reading wins, same guard as single *.
     assert strip_markdown_residue("变量_名称_说明") == "变量_名称_说明"
 
 
@@ -185,6 +193,7 @@ def test_idempotent_across_residue_kinds():
         "# 标题 ##\n- **重要**，还有*这一句*。\n\n---\n\n> 引用 `code`",
         "长*宽*高，my_file_name，#1号信箱。",
         "见[这篇文章](https://example.com/a)，用 __强调__ 和 ~~划掉~~。",
+        "#MeToo 运动\n按 长*宽* 计算，__init__ 不动。",
     ]
     for text in samples:
         once = strip_markdown_residue(text)
@@ -209,9 +218,11 @@ def test_bold_wrapping_italic_without_spaces_unwrapped():
     assert strip_markdown_residue("车库长宽是 2*3 米，另一间 4*5 米。") == \
         "车库长宽是 2*3 米，另一间 4*5 米。"
     assert strip_markdown_residue("3 * 4 * 5 = 60") == "3 * 4 * 5 = 60"
-    # Inner single-marker guards still apply inside __…__:
-    # snake_case underscores are not an italic pair.
-    assert strip_markdown_residue("__my_file_name__") == "my_file_name"
+    # Identifier-shaped __…__ is kept whole (second re-review
+    # P2, identifier reading wins) — this supersedes the earlier
+    # "__my_file_name__" -> "my_file_name" expectation.
+    assert strip_markdown_residue("__my_file_name__") == \
+        "__my_file_name__"
 
 
 def test_link_url_with_balanced_parentheses_unwrapped():
@@ -240,6 +251,77 @@ def test_blockquote_before_digit_kept_as_inequality():
     assert strip_markdown_residue("> 引用 3 小时") == "引用 3 小时"
     assert strip_markdown_residue("上文。\n> 3 小时\n> 引用一句") == \
         "上文。\n> 3 小时\n引用一句"
+
+
+# ---- second re-review P2 fixes ----
+
+def test_cjk_multiplication_guard_skips_space_and_fullwidth_punct():
+    # The old both-sides-immediate-CJK guard failed when a space
+    # or full-width punctuation sat between the span and the
+    # neighbouring CJK character. Rule now: content of <=2 CJK
+    # chars + a CJK neighbour on EITHER side (skipping spaces /
+    # full-width punctuation) keeps the markers — formula
+    # reading wins, 宁漏清不误伤.
+    assert strip_markdown_residue("按 长*宽* 计算") == "按 长*宽* 计算"
+    assert strip_markdown_residue("长*宽*，高") == "长*宽*，高"
+    assert strip_markdown_residue("长 *宽* 高") == "长 *宽* 高"
+    assert strip_markdown_residue("长，*宽*，高") == "长，*宽*，高"
+    assert strip_markdown_residue("*宽*，高") == "*宽*，高"
+    # Same guard for single underscores.
+    assert strip_markdown_residue("按 长_宽_ 计算") == "按 长_宽_ 计算"
+    assert strip_markdown_residue("长_宽_，高") == "长_宽_，高"
+    # 3-char content is still emphasis, punctuation side or not.
+    assert strip_markdown_residue("还有*这一句*。") == "还有这一句。"
+    assert strip_markdown_residue("还有_这一句_。") == "还有这一句。"
+    # Non-CJK content next to CJK text is still emphasis.
+    assert strip_markdown_residue("读了*book*。") == "读了book。"
+
+
+def test_short_cjk_italic_next_to_cjk_kept_as_tradeoff():
+    # Accepted leak of the multiplication guard: a genuine
+    # two-character italic adjacent to CJK text is kept, since
+    # it is indistinguishable from a formula variable. With no
+    # CJK neighbour at all it is still stripped.
+    assert strip_markdown_residue("还有*重点*。") == "还有*重点*。"
+    assert strip_markdown_residue("*重点*。") == "重点。"
+    # Inside a double marker the guard does not apply.
+    assert strip_markdown_residue("**这是*重点*内容**") == "这是重点内容"
+
+
+def test_double_underscore_identifier_kept():
+    # Pure ASCII identifier content: identifier reading wins.
+    assert strip_markdown_residue("__init__") == "__init__"
+    assert strip_markdown_residue("__init__() 方法") == "__init__() 方法"
+    assert strip_markdown_residue("__my_file_name__") == \
+        "__my_file_name__"
+    # Accepted leak: an identifier-shaped English word leaks too.
+    assert strip_markdown_residue("__important__") == "__important__"
+    # CJK / non-identifier content is still emphasis.
+    assert strip_markdown_residue("__这本书__") == "这本书"
+    assert strip_markdown_residue("我推荐__这本书__给你。") == \
+        "我推荐这本书给你。"
+    assert strip_markdown_residue("__a-b__") == "a-b"
+    # Asterisk bold has no identifier reading.
+    assert strip_markdown_residue("**init**") == "init"
+
+
+def test_list_marker_indent_capped_at_three_spaces():
+    assert strip_markdown_residue("   - 子项") == "   子项"
+    # 4+ spaces is code-block style, kept verbatim — same cap as
+    # headings / quotes / fences / rules.
+    assert strip_markdown_residue("    - 子项") == "    - 子项"
+    assert strip_markdown_residue("    * 子项") == "    * 子项"
+
+
+def test_strikethrough_needs_boundary():
+    assert strip_markdown_residue("~~划掉~~保留") == "划掉保留"
+    assert strip_markdown_residue("前 ~~gone~~ 后") == "前 gone 后"
+    # Glued to letters/digits on either side: not strikethrough.
+    assert strip_markdown_residue("a~~b~~c") == "a~~b~~c"
+    assert strip_markdown_residue("2~~3~~4") == "2~~3~~4"
+    assert strip_markdown_residue("~~gone~~a") == "~~gone~~a"
+    # Triple tilde is not strikethrough; no partial stripping.
+    assert strip_markdown_residue("~~~划掉~~~") == "~~~划掉~~~"
 
 
 # ---- integration: generate_reply_text cleans every attempt ----
