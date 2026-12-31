@@ -812,7 +812,7 @@ def generate_reply_text(
     `boundary_note` is the §5.2 temporary boundary instruction for
     an explicit/abusive incoming letter.
     """
-    from .content_filter import validate_reply
+    from .content_filter import strip_markdown_residue, validate_reply
     from .semantic_review import ReviewRejected, review_reply
 
     if provider is None and model is None:
@@ -894,6 +894,11 @@ def generate_reply_text(
             timeout=90.0, preferred=provider,
             allow_failover=provider is None, model=model,
             call_budget=call_budget)
+        # De-AI batch 1A: letters are plain text — strip Markdown
+        # residue before every downstream check so the hard filter,
+        # leak guard, semantic review and storage all see the exact
+        # text the user will read.
+        text = strip_markdown_residue(text)
         ok, problems = validate_reply(text, language=lang)
         if not ok:
             messages.append({"role": "assistant", "content": text})

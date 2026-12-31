@@ -227,6 +227,35 @@ def _clean(text: str) -> str:
     return re.sub(r"\s+", "", text)
 
 
+# --- De-AI batch 1A: Markdown residue cleanup ---------------------
+# Letters are plain text; models occasionally leak Markdown emphasis
+# or heading markers (e.g. *84, Charing Cross Road* shown verbatim).
+# Only paired emphasis and line-start heading markers are stripped.
+# Guards against false positives:
+# - emphasis content may not span lines or start/end with a space
+#   (so "3 * 4 * 5" arithmetic spacing is untouched);
+# - the opening marker may not follow a digit/letter and the closing
+#   marker may not precede one (so "2*3 and 4*5" never pairs up);
+# - heading markers need a following space (so "#1" is untouched).
+_MD_BOLD_RE = re.compile(
+    r"(?<![0-9A-Za-z])\*\*([^\s*](?:[^*\n]*[^\s*])?)\*\*(?![0-9A-Za-z])")
+_MD_ITALIC_RE = re.compile(
+    r"(?<![0-9A-Za-z*])\*([^\s*](?:[^*\n]*[^\s*])?)\*(?![0-9A-Za-z*])")
+_MD_HEADING_RE = re.compile(r"^#{1,6}[ \t]+", re.MULTILINE)
+
+
+def strip_markdown_residue(text: str) -> str:
+    """Remove Markdown emphasis/heading residue from a generated
+    letter, leaving plain text. Idempotent; text without markers is
+    returned unchanged."""
+    if not text or ("*" not in text and "#" not in text):
+        return text
+    text = _MD_BOLD_RE.sub(r"\1", text)
+    text = _MD_ITALIC_RE.sub(r"\1", text)
+    text = _MD_HEADING_RE.sub("", text)
+    return text
+
+
 _FIRST_PERSON_EN = re.compile(r"\b(?:I|I'm|I've|I'd|I'll|my|me|mine)\b")
 
 
