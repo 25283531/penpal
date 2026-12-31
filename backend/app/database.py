@@ -155,6 +155,12 @@ def _letters_table_sql(name: str = "letters") -> str:
     expedited_at TEXT,
     processing_lease_until TEXT,
     processing_lease_token TEXT,
+    -- De-AI 1B: generation metadata JSON (prompt_version /
+    -- character_id / letter_round / relationship_stage /
+    -- structure_variant / character_style_version ...). Nullable:
+    -- legacy rows and user letters read NULL. Deliberately NOT in
+    -- LETTER_COLUMNS — internal traceability only, never API output.
+    generation_metadata TEXT,
     created_at TEXT NOT NULL,
     replied_at TEXT,
     UNIQUE (id, device_id, character_id)
@@ -1039,6 +1045,13 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "wallet.site_warn_tokens": "2000000",
     "wallet.site_emergency_tokens": "5000000",
     "wallet.provider_balances_json": "",
+    # De-AI batch 1B style rules (app/deai_style.py): default OFF.
+    # Even when on, only accounts listed in deai.internal_user_ids
+    # (comma-separated device_id and/or bound account email) get
+    # the style rules; everyone else keeps the legacy prompt.
+    # Rollback = set deai.style_enabled back to "0".
+    "deai.style_enabled": "0",
+    "deai.internal_user_ids": "",
 }
 
 SECRET_SETTINGS = {
@@ -1175,6 +1188,7 @@ def _migrate_columns() -> None:
             ("expedited_at", "TEXT"),
             ("processing_lease_until", "TEXT"),
             ("processing_lease_token", "TEXT"),
+            ("generation_metadata", "TEXT"),
         ],
         "characters": [
             ("interaction_personality", "TEXT"),
@@ -4044,7 +4058,22 @@ def character_for_llm(character_id: str, device_id: str) -> dict | None:
     persona = get_persona(device_id, character_id)
     c["_stage"] = persona["relationship_stage"]
     c["_interaction_count"] = persona["interaction_count"]
+    # De-AI 1B: reply_count reaches the generation layer too. It
+    # differs from interaction_count (which only advances on
+    # completed non-crisis exchanges): reply_count is every
+    # delivered AI reply for this pair, crisis templates included.
+    c["_reply_count"] = reply_count_for(device_id, character_id)
     return c
+
+
+def reply_count_for(device_id: str, character_id: str) -> int:
+    """Delivered AI replies for one (device, character) pair."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM letters WHERE device_id = ?"
+            " AND character_id = ? AND direction = 'ai'",
+            (device_id, character_id)).fetchone()
+    return int(row[0]) if row else 0
 
 
 # ---- relationships ----
@@ -4549,7 +4578,8 @@ def _pick_enclosed_photo(conn, device_id: str, character_id: str,
 
 def _insert_reply_letter(conn, device_id: str, character_id: str, text: str,
                          enclose_photo: bool = True,
-                         user_letter_text: str | None = None) -> int:
+                         user_letter_text: str | None = None,
+                         generation_metadata: dict | None = None) -> int:
     """Insert an AI reply inside the caller's transaction, enclosing
     a photo when intimacy/content make the moment right (never at a
     fixed reply count) and recording it in
@@ -4570,12 +4600,15 @@ def _insert_reply_letter(conn, device_id: str, character_id: str, text: str,
     cur = conn.execute(
         "INSERT INTO letters (device_id, character_id, direction, text, status,"
         " reply_due_at, is_first, ai_generated, enclosed_photo, sender_place,"
-        " sender_country, recipient_place, recipient_country, created_at)"
-        " VALUES (?, ?, 'ai', ?, 'delivered', NULL, 0, 1, ?, ?, ?, ?, ?,"
+        " sender_country, recipient_place, recipient_country,"
+        " generation_metadata, created_at)"
+        " VALUES (?, ?, 'ai', ?, 'delivered', NULL, 0, 1, ?, ?, ?, ?, ?, ?,"
         " datetime('now'))",
         (device_id, character_id, encrypt_text(text),
          json.dumps(enclosed, ensure_ascii=False) if enclosed else None,
-         sender_place, sender_country, recipient_place, recipient_country),
+         sender_place, sender_country, recipient_place, recipient_country,
+         json.dumps(generation_metadata, ensure_ascii=False)
+         if generation_metadata else None),
     )
     reply_id = cur.lastrowid
     if enclosed:
@@ -4588,15 +4621,19 @@ def _insert_reply_letter(conn, device_id: str, character_id: str, text: str,
     return reply_id
 
 
-def create_reply_letter(device_id: str, character_id: str, text: str) -> dict:
+def create_reply_letter(device_id: str, character_id: str, text: str,
+                        generation_metadata: dict | None = None) -> dict:
     with connect() as conn:
-        letter_id = _insert_reply_letter(conn, device_id, character_id, text)
+        letter_id = _insert_reply_letter(
+            conn, device_id, character_id, text,
+            generation_metadata=generation_metadata)
     return get_letter(device_id, letter_id)
 
 
 def claim_and_create_reply(
     device_id: str, letter_id: int, character_id: str, text: str,
     violation_type: str | None = None,
+    generation_metadata: dict | None = None,
 ) -> dict | None:
     """Claim a user letter and store its reply in ONE transaction.
 
@@ -4633,6 +4670,7 @@ def claim_and_create_reply(
             conn, device_id, character_id, text,
             enclose_photo=violation_type is None,
             user_letter_text=(letter or {}).get("text"),
+            generation_metadata=generation_metadata,
         )
         if violation_type is None:
             # Outbox: persona advancement for this completed

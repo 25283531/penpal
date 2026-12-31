@@ -21,7 +21,7 @@ import logging
 
 import httpx
 
-from . import database, personality, usage_ledger
+from . import database, deai_style, personality, usage_ledger
 from .lang import EN, ZH_HANT, detect_language, language_name
 
 logger = logging.getLogger(__name__)
@@ -108,6 +108,32 @@ CORRECTION_PROMPT_EN = """Your previous reply broke these rules: {problems}.
 Rewrite the reply fully within the rules: first person, a confidant's
 tone, at most about 1200 words, in English, with none of the banned
 content and no lover/partner framing.
+"""
+
+# De-AI batch 1B correction variants (flag-enabled letters only;
+# flag off keeps the legacy prompts above byte for byte). A
+# revision must fix ONLY the violating parts and keep this
+# letter's structure, tone, address form and question shape —
+# polishing the deliberate unpolishedness back into a template
+# would undo the style rules and burn the revision.
+CORRECTION_PROMPT_DEAI = """你上一封回信违反了以下规则：{problems}。
+请只修改违规之处，其余尽量原样保留：段落顺序、语气、称呼、长短和
+提问方式都不要动；不要把笨拙的安慰改得体，不要补上没回应的话题，
+不要新增问题或金句。第一人称、知己口吻、最多 2000 字，不含任何
+禁止内容和恋人/伴侣表述。用对方来信的语言写。
+本封信的结构指令（修正后仍须遵守）：{structure_instruction}
+"""
+
+CORRECTION_PROMPT_DEAI_EN = """Your previous reply broke these rules: {problems}.
+Fix ONLY the violating parts and keep everything else as it is:
+paragraph order, tone, form of address, length and question shape
+must not change. Do not polish clumsy comfort into something
+smoother, do not add answers to topics the letter left alone, and
+do not add questions or aphorisms. First person, a confidant's
+tone, at most about 1200 words, in English, with none of the banned
+content and no lover/partner framing.
+This letter's structure instruction (still binding after the fix):
+{structure_instruction}
 """
 
 # English system prompts. Design choice (vs one English instruction
@@ -792,6 +818,9 @@ def generate_reply_text(
     boundary_note: str | None = None,
     call_budget: dict | None = None,
     urgent: bool = False,
+    device_id: str | None = None,
+    deai_seed=None,
+    generation_metadata_out: dict | None = None,
 ) -> str:
     """Generate one pen-pal reply in the incoming letter's language.
 
@@ -811,6 +840,13 @@ def generate_reply_text(
     is configured independently (see semantic_review 口径).
     `boundary_note` is the §5.2 temporary boundary instruction for
     an explicit/abusive incoming letter.
+    `device_id` scopes the De-AI 1B style flag (settings
+    deai.style_enabled + deai.internal_user_ids); without it — or
+    with the flag off / account unlisted / Ari — generation is the
+    legacy prompt byte for byte. `deai_seed` makes the server dice
+    deterministic for tests. `generation_metadata_out`, when given,
+    is filled with this letter's generation metadata (recorded for
+    legacy letters too) for the caller to store with the reply.
     """
     from .content_filter import strip_markdown_residue, validate_reply
     from .semantic_review import ReviewRejected, review_reply
@@ -845,6 +881,22 @@ def generate_reply_text(
     system = build_system_prompt(character, lang, context=context)
     if boundary_note:
         system += "\n\n" + boundary_note
+    # De-AI 1B: plan first (flag + allowlist + Ari exemption +
+    # server dice), then append the style block at the tail for
+    # recency. Disabled plan appends nothing — legacy prompt.
+    plan = deai_style.build_plan(
+        character, user_letter, english, device_id=device_id,
+        seed=deai_seed)
+    if plan.enabled:
+        system += "\n\n" + plan.style_block
+        if lang == ZH_HANT:
+            # The style block is written in Simplified as
+            # instructions; the letter itself stays Traditional.
+            system += ("\n（以上文风规则以简体书写说明，信件本身"
+                       "仍须全程使用繁體中文。）")
+    if generation_metadata_out is not None:
+        generation_metadata_out.clear()
+        generation_metadata_out.update(plan.metadata)
     if english:
         user_msg = (
             "Here is the letter they just wrote you. The text between "
@@ -872,9 +924,17 @@ def generate_reply_text(
     total_attempts = max_attempts + 1
     for attempt in range(total_attempts):
         if attempt > 0:
-            correction = (CORRECTION_PROMPT_EN if english else CORRECTION_PROMPT)
-            correction = correction.format(
-                problems="; ".join(problems))
+            if plan.enabled:
+                correction = (CORRECTION_PROMPT_DEAI_EN if english
+                              else CORRECTION_PROMPT_DEAI)
+                correction = correction.format(
+                    problems="; ".join(problems),
+                    structure_instruction=plan.structure_instruction)
+            else:
+                correction = (CORRECTION_PROMPT_EN if english
+                              else CORRECTION_PROMPT)
+                correction = correction.format(
+                    problems="; ".join(problems))
             if messages and messages[-1]["role"] == "user":
                 # Guard-leak revision deliberately does not append
                 # the leaking draft as assistant; merge the
@@ -933,7 +993,8 @@ def generate_reply_text(
         result = review_reply(
             character, text, language=lang,
             generation_provider=generation_provider,
-            generation_model=generation_model)
+            generation_model=generation_model,
+            deai_style=plan.enabled)
         if result.ok:
             return text
         if semantic_revisions >= 1 or attempt == total_attempts - 1:
