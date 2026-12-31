@@ -32,11 +32,14 @@ replies.py); the style block still carries an explicit crisis
 exception so a crisis letter that somehow reached generation is
 answered fully and seriously, with no clumsiness/omission games.
 """
+import logging
 import random
 import re
 from dataclasses import dataclass, field
 
 from . import database, personality
+
+logger = logging.getLogger(__name__)
 
 PROMPT_VERSION_LEGACY = "legacy-v1"
 PROMPT_VERSION_DEAI = "deai-1b-v1"
@@ -44,6 +47,17 @@ CHARACTER_STYLE_VERSION = "deai-1b-minmap-v1"
 
 SETTING_ENABLED = "deai.style_enabled"
 SETTING_INTERNAL_IDS = "deai.internal_user_ids"
+
+# Ari (the explicitly labelled AI persona) is exempt from every
+# style rule. Double guard: build_plan checks this set AND the
+# is_ai_persona flag, and _style_block refuses exempt ids again,
+# so no single missed check can style Ari like a human.
+EXEMPT_CHARACTER_IDS = frozenset({"AI01"})
+
+# Accepted truthy spellings for deai.style_enabled (compared
+# after strip().lower(), so " TRUE " / "Yes" work as operators
+# expect; anything else, including "0"/"false"/"off"/"", is off).
+_FLAG_ON_VALUES = frozenset({"1", "true", "on", "yes"})
 
 # Server dice starting values (方案 §二H: calibrate after batch 2
 # measurement). Question switch: 60% pure sharing, no question;
@@ -136,9 +150,16 @@ _STAGE_ADDRESS: dict[str, tuple[str, str]] = {
 
 
 def parse_internal_ids(raw: str | None) -> set[str]:
-    """Allowlist entries, trimmed; emails lower-cased for matching."""
+    """Allowlist entries, trimmed; emails lower-cased for matching.
+
+    device_id entries keep their case: everywhere else in this
+    codebase device_id is an exact, case-sensitive key (SQL
+    equality; entry points only strip() it, never lower-case it),
+    so lower-casing here could match a different account than the
+    one listed. Emails are case-insensitive by convention and are
+    lower-cased on both sides."""
     out = set()
-    for part in (raw or "").replace(";", ",").split(","):
+    for part in str(raw or "").replace(";", ",").split(","):
         item = part.strip()
         if item:
             out.add(item.lower() if "@" in item else item)
@@ -150,23 +171,36 @@ def style_enabled_for(device_id: str | None) -> bool:
 
     Any settings/DB failure reads as OFF: the legacy path is the
     safe default and a broken flag must never change prompts for
-    everyone."""
+    everyone. Flag-on-but-nobody-enabled (empty allowlist or no
+    match) logs at debug so an operator wondering why the grey
+    release "did nothing" can find the reason without the log
+    carrying account identifiers."""
+    device_id = device_id.strip() if isinstance(device_id, str) else ""
     if not device_id:
         return False
     try:
-        if database.get_setting(SETTING_ENABLED, "0") not in (
-                "1", "true", "True", "on"):
+        raw_flag = database.get_setting(SETTING_ENABLED, "0")
+        if str(raw_flag or "").strip().lower() not in _FLAG_ON_VALUES:
             return False
         allowed = parse_internal_ids(
             database.get_setting(SETTING_INTERNAL_IDS, ""))
         if not allowed:
+            logger.debug("deai style flag on but allowlist empty; "
+                         "nobody enabled")
             return False
         if device_id in allowed:
             return True
         user = database.get_user_by_device(device_id)
         email = (user or {}).get("email") or ""
-        return bool(email) and email.strip().lower() in allowed
+        if isinstance(email, str) and email.strip() \
+                and email.strip().lower() in allowed:
+            return True
+        logger.debug("deai style flag on but account not in "
+                     "allowlist; legacy prompt")
+        return False
     except Exception:
+        logger.debug("deai style flag check failed; legacy prompt",
+                     exc_info=True)
         return False
 
 
@@ -186,7 +220,7 @@ def count_topics(user_letter: str) -> int:
     omission is allowed, never required — so a false positive
     merely permits natural merging, and a false negative keeps
     the normal answer-everything behaviour."""
-    text = user_letter or ""
+    text = user_letter if isinstance(user_letter, str) else ""
     questions = text.count("?") + text.count("？")
     paragraphs = [p for p in re.split(r"\n\s*\n", text) if p.strip()]
     return max(questions, len(paragraphs))
@@ -218,19 +252,38 @@ def _voice_anchor(character: dict, english: bool) -> str:
     """Compressed speaking anchor: 2-3 sentences derived from the
     existing personality tags + a short voice excerpt mapped from
     writing_style. The full parameter table never enters the
-    prompt (batch 3 keeps it as a config asset)."""
+    prompt (batch 3 keeps it as a config asset).
+
+    Every lookup is .get() with a default and every value is
+    type-checked: a malformed tag row or writing_style must
+    degrade the anchor, never raise into generation (build_plan
+    also fail-opens around the whole style block)."""
+    character = character if isinstance(character, dict) else {}
     tags = personality.tags_for(character.get("id") or "")
+    if not isinstance(tags, dict):
+        tags = {}
+
+    def tag(key: str, default: str) -> str:
+        value = tags.get(key)
+        return value if isinstance(value, str) and value else default
+
+    def style_text(*keys: str) -> str:
+        for key in keys:
+            value = character.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return ""
+
     if english:
         anchor = (
-            f"Speaking anchor: directness={tags['directness']}, "
-            f"comfort={tags['comfort_style']}, "
-            f"initiative={tags['initiative_style']}, "
-            f"humour={tags['humor_style']}, "
-            f"length={tags['reply_length']}. Sound like this one "
+            f"Speaking anchor: directness={tag('directness', 'balanced')}, "
+            f"comfort={tag('comfort_style', 'accompany')}, "
+            f"initiative={tag('initiative_style', 'moderate')}, "
+            f"humour={tag('humor_style', 'light')}, "
+            f"length={tag('reply_length', 'medium')}. Sound like this one "
             "person, not like a generic good letter.")
-        style = (character.get("writing_style_en")
-                 or character.get("writing_style") or "").strip()
-        excerpt = re.split(r"[.;]", style)[0].strip()[:140]
+        excerpt = re.split(r"[.;]", style_text(
+            "writing_style_en", "writing_style"))[0].strip()[:140]
         if excerpt:
             anchor += (f" Voice sample (rhythm only, do not copy "
                        f"the words): \"{excerpt}\"")
@@ -243,14 +296,20 @@ def _voice_anchor(character: dict, english: bool) -> str:
         "serious": "严肃", "light": "偶尔轻松", "natural": "自然幽默",
         "short": "短", "medium": "中", "long": "长",
     }
-    t = {k: zh_tags.get(v, v) for k, v in tags.items()}
+
+    def zh_tag(key: str, default: str) -> str:
+        value = tag(key, default)
+        return zh_tags.get(value, value)
+
     anchor = (
-        f"说话锚点：表达{t['directness']}、安慰{t['comfort_style']}、"
-        f"主动性{t['initiative_style']}、幽默{t['humor_style']}、"
-        f"信长{t['reply_length']}。像这一个人说话，"
+        f"说话锚点：表达{zh_tag('directness', 'balanced')}、"
+        f"安慰{zh_tag('comfort_style', 'accompany')}、"
+        f"主动性{zh_tag('initiative_style', 'moderate')}、"
+        f"幽默{zh_tag('humor_style', 'light')}、"
+        f"信长{zh_tag('reply_length', 'medium')}。像这一个人说话，"
         "不像一封通用的好信。")
-    style = (character.get("writing_style") or "").strip()
-    excerpt = re.split(r"[；。]", style)[0].strip()[:50]
+    excerpt = re.split(r"[；。]", style_text("writing_style"))[0] \
+        .strip()[:50]
     if excerpt:
         anchor += f"口吻示例（只学节奏，不照抄原句）：「{excerpt}」"
     return anchor
@@ -301,10 +360,19 @@ def _style_block(character: dict, english: bool, stage: str,
     """Bilingual style rules. Negative bans are capped at four;
     everything else is stated as a positive example to imitate
     (粉象效应 — a long ban list feeds the template back)."""
+    character = character if isinstance(character, dict) else {}
+    if character.get("id") in EXEMPT_CHARACTER_IDS:
+        # Second Ari guard (build_plan is the first): never build a
+        # human style block for the AI persona, even if a future
+        # caller reaches here directly. build_plan fail-opens on
+        # this, so generation degrades to legacy instead of dying.
+        raise ValueError("style block requested for exempt character")
     ctype = character_type(character.get("id"))
-    quota = _QUOTA[ctype][0 if not english else 1]
+    quota = _QUOTA.get(ctype, _QUOTA[DEFAULT_CHARACTER_TYPE])[
+        0 if not english else 1]
     address = _STAGE_ADDRESS.get(
-        stage, _STAGE_ADDRESS["初识"])[0 if not english else 1]
+        stage if isinstance(stage, str) else "",
+        _STAGE_ADDRESS["初识"])[0 if not english else 1]
     anchor = _voice_anchor(character, english)
     if english:
         lines = [
@@ -381,6 +449,13 @@ def _style_block(character: dict, english: bool, stage: str,
     return "\n".join(lines)
 
 
+def _safe_int(value, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def basic_metadata(character: dict,
                    prompt_version: str = PROMPT_VERSION_LEGACY,
                    structure_variant: str | None = None,
@@ -391,46 +466,124 @@ def basic_metadata(character: dict,
                    character_type_name: str | None = None) -> dict:
     """Generation metadata recorded for EVERY generated reply,
     flag on or off (legacy letters get the basic fields with
-    structure/style fields null)."""
-    interaction_count = int(character.get("_interaction_count") or 0)
-    reply_count = character.get("_reply_count")
-    letter_round = (int(reply_count) + 1 if reply_count is not None
+    structure/style fields null).
+
+    Tolerates a character dict carrying only ``id`` (the crisis
+    path's fallback shape) and malformed counts: every field is
+    read with .get() and coerced, so metadata construction does
+    not raise on shape alone."""
+    character = character if isinstance(character, dict) else {}
+    interaction_count = _safe_int(character.get("_interaction_count"))
+    reply_count_raw = character.get("_reply_count")
+    reply_count = (None if reply_count_raw is None
+                   else _safe_int(reply_count_raw))
+    letter_round = (reply_count + 1 if reply_count is not None
                     else interaction_count + 1)
+    character_id = character.get("id")
+    stage = character.get("_stage")
     return {
         "prompt_version": prompt_version,
-        "character_id": character.get("id") or "",
+        "character_id": (character_id if isinstance(character_id, str)
+                         else str(character_id or "")),
         "letter_round": letter_round,
-        "relationship_stage": character.get("_stage") or "初识",
+        "relationship_stage": (stage if isinstance(stage, str)
+                               and stage else "初识"),
         "structure_variant": structure_variant,
         "character_style_version": character_style_version,
         "question_mode": question_mode,
         "omission_allowed": bool(omission_allowed),
-        "topic_count": int(topic_count),
+        "topic_count": _safe_int(topic_count),
         "character_type": character_type_name,
         "interaction_count": interaction_count,
-        "reply_count": (int(reply_count)
-                        if reply_count is not None else None),
+        "reply_count": reply_count,
     }
+
+
+def _legacy_plan(character, topic_count: int = 0) -> StylePlan:
+    """Disabled legacy plan; metadata best-effort, never raises."""
+    character = character if isinstance(character, dict) else {}
+    character_id = character.get("id")
+    character_id = (character_id if isinstance(character_id, str)
+                    else str(character_id or ""))
+    stage = character.get("_stage")
+    stage = stage if isinstance(stage, str) and stage else "初识"
+    try:
+        meta = basic_metadata(character, topic_count=topic_count)
+    except Exception:
+        logger.warning("deai basic metadata failed; minimal "
+                       "metadata recorded", exc_info=True)
+        meta = {
+            "prompt_version": PROMPT_VERSION_LEGACY,
+            "character_id": character_id,
+            "letter_round": 1,
+            "relationship_stage": stage,
+            "structure_variant": None,
+            "character_style_version": None,
+            "question_mode": None,
+            "omission_allowed": False,
+            "topic_count": _safe_int(topic_count),
+            "character_type": None,
+            "interaction_count": 0,
+            "reply_count": None,
+        }
+    return StylePlan(
+        enabled=False, character_id=character_id,
+        prompt_version=PROMPT_VERSION_LEGACY,
+        letter_round=_safe_int(meta.get("letter_round"), 1),
+        relationship_stage=stage, topic_count=_safe_int(topic_count),
+        metadata=meta)
 
 
 def build_plan(character: dict, user_letter: str, english: bool,
                device_id: str | None = None,
                enabled_override: bool | None = None,
                seed=None) -> StylePlan:
-    """Decide this letter's style plan.
+    """Decide this letter's style plan. FAIL-OPEN: any error in
+    the style module degrades to the disabled legacy plan
+    (enabled=False, empty style block, legacy prompt version) —
+    a style bug must never block reply generation, flag on or
+    flag off.
 
     ``enabled_override`` exists for tests/internal callers; the
     production path passes ``device_id`` and reads the settings
     flag + allowlist. ``seed`` makes the server dice deterministic
     for tests; production passes None (system randomness).
     Ari is exempt even under an explicit override."""
+    try:
+        return _build_plan(character, user_letter, english,
+                           device_id=device_id,
+                           enabled_override=enabled_override,
+                           seed=seed)
+    except Exception:
+        logger.warning("deai style plan failed; degrading to "
+                       "legacy prompt", exc_info=True)
+        try:
+            topics = count_topics(user_letter)
+        except Exception:
+            topics = 0
+        return _legacy_plan(character, topic_count=topics)
+
+
+def _build_plan(character: dict, user_letter: str, english: bool,
+                device_id: str | None = None,
+                enabled_override: bool | None = None,
+                seed=None) -> StylePlan:
+    character = character if isinstance(character, dict) else {}
     character_id = character.get("id") or ""
-    stage = character.get("_stage") or "初识"
-    interaction_count = int(character.get("_interaction_count") or 0)
-    reply_count = character.get("_reply_count")
-    is_ari = bool(character.get("is_ai_persona")) \
-        or character_id == "AI01"
-    if is_ari:
+    if not isinstance(character_id, str):
+        character_id = str(character_id)
+    stage = character.get("_stage")
+    stage = stage if isinstance(stage, str) and stage else "初识"
+    interaction_count = _safe_int(character.get("_interaction_count"))
+    reply_count_raw = character.get("_reply_count")
+    reply_count = (None if reply_count_raw is None
+                   else _safe_int(reply_count_raw))
+    # Ari double guard, first layer: explicit exempt-id set OR the
+    # AI-persona flag, checked before flag/override so neither can
+    # enable styling for Ari. (_style_block re-checks the id set.)
+    is_exempt = (character_id in EXEMPT_CHARACTER_IDS
+                 or bool(character.get("is_ai_persona")))
+    if is_exempt:
         enabled = False
     elif enabled_override is not None:
         enabled = bool(enabled_override)
@@ -438,13 +591,7 @@ def build_plan(character: dict, user_letter: str, english: bool,
         enabled = style_enabled_for(device_id)
     topics = count_topics(user_letter)
     if not enabled:
-        meta = basic_metadata(character, topic_count=topics)
-        return StylePlan(
-            enabled=False, character_id=character_id,
-            prompt_version=PROMPT_VERSION_LEGACY,
-            letter_round=meta["letter_round"],
-            relationship_stage=stage, topic_count=topics,
-            metadata=meta)
+        return _legacy_plan(character, topic_count=topics)
     rng = random.Random(seed) if seed is not None \
         else random.SystemRandom()
     question_mode = ("none" if rng.random() < QUESTION_NONE_WEIGHT
@@ -457,10 +604,7 @@ def build_plan(character: dict, user_letter: str, english: bool,
     instruction = _structure_instruction(english, question_mode,
                                          omission)
     block = _style_block(character, english, stage,
-                         interaction_count,
-                         int(reply_count)
-                         if reply_count is not None else None,
-                         instruction)
+                         interaction_count, reply_count, instruction)
     meta = basic_metadata(
         character, prompt_version=PROMPT_VERSION_DEAI,
         structure_variant=variant,

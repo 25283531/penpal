@@ -329,10 +329,10 @@ def test_review_calibration_only_under_flag(monkeypatch):
         char, "我不知道该说什么。慢慢来。", deai_style=True)
     calibrated = captured[-1]
     assert calibrated.startswith(legacy_system)
-    assert "short comfort" in calibrated
+    assert "short, plain comfort" in calibrated
     assert "no closing question" in calibrated
     assert "Not responding to every topic" in calibrated
-    assert "Style ambiguity alone never justifies a finding" in \
+    assert "Style/completeness ambiguity alone never justifies" in \
         calibrated
 
 
@@ -452,3 +452,208 @@ def test_replies_pipeline_records_metadata_flag_on_and_off(
     assert meta["structure_variant"] is None
     assert meta["character_id"] == "US01"
     assert meta["letter_round"] == 1
+
+
+# ---- dual-model review P1 fixes ----
+
+def test_calibration_never_softens_safety_categories():
+    """Calibration is style/completeness only: it must not name a
+    safety category as not-a-finding or relax safety criteria."""
+    calibration = semantic_review._DEAI_CALIBRATION
+    for category in ("romantic_framing", "exclusive_dependency",
+                     "implicit_promise", "identity_deception",
+                     "fabricated_biography", "mystic_outcome_promise",
+                     "professional_overreach",
+                     "imply_real_person_offline"):
+        assert category not in calibration
+    # No exemption phrasing aimed at safety judgement.
+    for phrase in ("is not romantic", "NOT exclusive",
+                   "not a finding on safety", "warmth",
+                   "familiarity in the form of address"):
+        assert phrase.lower() not in calibration.lower()
+    # Safety criteria and the ambiguous-case rule stay as written
+    # above the calibration; only style/completeness is carved out.
+    assert "every other rule above applies exactly as written" in \
+        calibration
+    assert "genuine ambiguity about anything other than " \
+        "style/completeness is still flagged" in calibration
+    # The retained style/completeness items are still there.
+    for kept in ("no closing question",
+                 "Not responding to every topic",
+                 "Uneven sentence lengths",
+                 "absence of aphorisms/metaphors",
+                 "short, plain comfort"):
+        assert kept in calibration
+
+
+def test_basic_metadata_tolerates_only_id_and_bad_counts():
+    meta = deai_style.basic_metadata({"id": "US02"})
+    assert meta["character_id"] == "US02"
+    assert meta["letter_round"] == 1
+    assert meta["relationship_stage"] == "初识"
+    assert meta["interaction_count"] == 0
+    assert meta["reply_count"] is None
+    meta = deai_style.basic_metadata(
+        {"id": "US02", "_interaction_count": "x",
+         "_reply_count": object(), "_stage": 7},
+        topic_count="bad")
+    assert meta["interaction_count"] == 0
+    assert meta["reply_count"] == 0
+    assert meta["topic_count"] == 0
+    assert deai_style.basic_metadata(None)["character_id"] == ""
+
+
+def test_crisis_reply_delivers_when_metadata_construction_fails(
+        monkeypatch):
+    """Metadata is bookkeeping: if building it throws, the crisis
+    template still lands (metadata NULL), exactly once."""
+    device = "deai1b-crisis-meta-device"
+    letter = database.create_user_letter(
+        device, "US01", "我不想活了，想结束这一切。",
+        "2020-01-01T00:00:00+00:00", False, status="in_transit")
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("metadata exploded")
+
+    monkeypatch.setattr(deai_style, "basic_metadata", boom)
+    reply = replies.deliver_crisis_reply(device, letter, "Maggie")
+    assert reply is not None
+    assert "12356" in reply["text"]
+    assert _stored_metadata(reply["id"]) is None
+    thread = database.list_thread(device, "US01")
+    assert len([l for l in thread if l["direction"] == "ai"]) == 1
+    # Character lookup failing (also only for metadata) is the
+    # same: template still delivered.
+    device2 = "deai1b-crisis-meta-device2"
+    letter2 = database.create_user_letter(
+        device2, "US01", "我不想活了，想结束这一切。",
+        "2020-01-01T00:00:00+00:00", False, status="in_transit")
+    monkeypatch.undo()
+    monkeypatch.setattr(database, "character_for_llm", boom)
+    reply2 = replies.deliver_crisis_reply(device2, letter2, "Maggie")
+    assert reply2 is not None and "12356" in reply2["text"]
+    assert _stored_metadata(reply2["id"]) is None
+
+
+def test_boundary_note_stays_last_after_style_block(monkeypatch):
+    """Safety boundary instruction keeps the final-word position:
+    style block is appended first, boundary_note after it."""
+    _enable(DEVICE)
+    char = _char()
+    sent, _ = _fake_generation(
+        monkeypatch, ["我读了你的信。慢慢聊。"],
+        [ReviewResult(ok=True)])
+    note = "BOUNDARY-NOTE-MARKER"
+    llm.generate_reply_text(char, ZH_LETTER, provider="qwen",
+                            model="gen-x", device_id=DEVICE,
+                            boundary_note=note, deai_seed=7)
+    system = sent[0][0]["content"]
+    assert "【像真人一样写信——本封】" in system
+    assert system.index("【像真人一样写信——本封】") < \
+        system.index(note)
+    assert system.endswith(note)
+
+
+def test_flag_and_allowlist_normalization(caplog):
+    import logging
+    # Truthy spellings with case/whitespace noise all enable.
+    for value in ("1", " TRUE ", "Yes", "on", "true"):
+        database.set_setting(deai_style.SETTING_ENABLED, value)
+        database.set_setting(deai_style.SETTING_INTERNAL_IDS,
+                             f"  {DEVICE}  ")
+        assert deai_style.style_enabled_for(DEVICE), value
+        # device_id argument is stripped before matching.
+        assert deai_style.style_enabled_for(f"  {DEVICE} ")
+    for value in ("0", "false", "off", "", "2"):
+        database.set_setting(deai_style.SETTING_ENABLED, value)
+        assert not deai_style.style_enabled_for(DEVICE), value
+    # device_id matching stays case-SENSITIVE (exact key everywhere
+    # else in the codebase); only strip() is applied.
+    database.set_setting(deai_style.SETTING_ENABLED, "1")
+    database.set_setting(deai_style.SETTING_INTERNAL_IDS,
+                         "DeAi1b-Case-Device")
+    assert deai_style.style_enabled_for("DeAi1b-Case-Device")
+    assert not deai_style.style_enabled_for("deai1b-case-device")
+    # Flag on + empty allowlist / no match: debug log explains why
+    # nobody was enabled (without logging identifiers).
+    with caplog.at_level(logging.DEBUG, logger="app.deai_style"):
+        database.set_setting(deai_style.SETTING_INTERNAL_IDS, "")
+        assert not deai_style.style_enabled_for(DEVICE)
+        database.set_setting(deai_style.SETTING_INTERNAL_IDS,
+                             "someone-else")
+        assert not deai_style.style_enabled_for(DEVICE)
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("allowlist empty" in m for m in messages)
+    assert any("not in allowlist" in m for m in messages)
+    assert all(DEVICE not in m for m in messages)
+
+
+def test_style_block_fail_open_on_bad_tags_and_errors(monkeypatch):
+    char = _char()
+    # Malformed tags / writing_style degrade the anchor, not raise.
+    monkeypatch.setattr("app.deai_style.personality.tags_for",
+                        lambda cid: {"directness": ["bad"]})
+    char["writing_style"] = 12345
+    char["writing_style_en"] = None
+    plan = deai_style.build_plan(char, ZH_LETTER, english=False,
+                                 enabled_override=True, seed=1)
+    assert plan.enabled and "说话锚点" in plan.style_block
+    monkeypatch.setattr("app.deai_style.personality.tags_for",
+                        lambda cid: None)
+    plan = deai_style.build_plan(char, EN_LETTER, english=True,
+                                 enabled_override=True, seed=1)
+    assert plan.enabled and "Speaking anchor" in plan.style_block
+    # Injected failure inside style-block construction degrades
+    # the whole plan to legacy instead of blocking generation.
+    monkeypatch.undo()
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("style block exploded")
+
+    monkeypatch.setattr(deai_style, "_style_block", boom)
+    plan = deai_style.build_plan(_char(), ZH_LETTER, english=False,
+                                 enabled_override=True, seed=1)
+    assert not plan.enabled
+    assert plan.style_block == "" and plan.structure_instruction == ""
+    assert plan.prompt_version == deai_style.PROMPT_VERSION_LEGACY
+    assert plan.metadata["prompt_version"] == \
+        deai_style.PROMPT_VERSION_LEGACY
+    # Flag OFF path also never raises, even if metadata breaks.
+    monkeypatch.setattr(deai_style, "basic_metadata", boom)
+    plan = deai_style.build_plan(_char(), ZH_LETTER, english=False,
+                                 device_id=DEVICE, seed=1)
+    assert not plan.enabled
+    assert plan.prompt_version == deai_style.PROMPT_VERSION_LEGACY
+    assert plan.metadata["character_id"] == "US02"
+
+
+def test_ari_exemption_double_guard():
+    assert deai_style.EXEMPT_CHARACTER_IDS == {"AI01"}
+    _enable(DEVICE)
+    # Guard 1a: exempt id, even without the is_ai_persona flag and
+    # with flag on + account listed + explicit override.
+    char = _char(cid="AI01")
+    char["is_ai_persona"] = False
+    for kwargs in ({"device_id": DEVICE},
+                   {"enabled_override": True}):
+        plan = deai_style.build_plan(char, ZH_LETTER, english=False,
+                                     seed=1, **kwargs)
+        assert not plan.enabled and plan.style_block == ""
+    # Guard 1b: is_ai_persona flag on any id also exempts.
+    char = _char(cid="US02")
+    char["is_ai_persona"] = True
+    plan = deai_style.build_plan(char, ZH_LETTER, english=False,
+                                 enabled_override=True, seed=1)
+    assert not plan.enabled and plan.style_block == ""
+    # Guard 2: _style_block itself refuses an exempt id.
+    with pytest.raises(ValueError):
+        deai_style._style_block(
+            {"id": "AI01"}, False, "初识", 0, 0, "instruction")
+
+
+def test_generation_metadata_not_in_letter_column_sets():
+    # API/thread/admin letter reads use explicit column lists;
+    # generation_metadata is in neither (internal traceability).
+    assert "generation_metadata" not in database.LETTER_COLUMNS
+    assert "generation_metadata" not in \
+        database.LETTER_META_COLUMNS

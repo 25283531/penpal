@@ -107,18 +107,28 @@ def deliver_crisis_reply(device_id: str, letter: dict, char_name: str) -> dict |
     """
     # Crisis template replies carry basic generation metadata too
     # (prompt_version marks the template; style fields stay null —
-    # crisis is exempt from every style rule by design).
-    _char = database.character_for_llm(letter["character_id"],
-                                       device_id) or {
-        "id": letter["character_id"]}
+    # crisis is exempt from every style rule by design). Metadata
+    # is bookkeeping ONLY: constructing it (character lookup
+    # included) must never block or delay the template delivery,
+    # so any failure degrades to no metadata (NULL column) and
+    # the crisis reply still lands.
+    try:
+        _char = database.character_for_llm(letter["character_id"],
+                                           device_id) or {
+            "id": letter["character_id"]}
+        _metadata = deai_style.basic_metadata(
+            _char, prompt_version="crisis-template-v1")
+    except Exception:
+        logger.exception("crisis generation metadata failed; "
+                         "delivering template without it")
+        _metadata = None
     reply = database.claim_and_create_reply(
         device_id, letter["id"], letter["character_id"],
         _crisis_text(
             char_name, language=detect_language(letter["text"]),
             region=database.device_region(device_id)["region_country"]),
         violation_type="危机转介",
-        generation_metadata=deai_style.basic_metadata(
-            _char, prompt_version="crisis-template-v1"),
+        generation_metadata=_metadata,
     )
     # P0-2: explicit isolation marks at the crisis entry point
     # (定稿 §1.1) — original letter + template reply ineligible,
@@ -388,9 +398,17 @@ def process_due_replies(device_id: str, day: str | None = None,
                 if not generation_metadata:
                     # A substituted generator (tests) may not fill
                     # the out-param; basic metadata is still
-                    # recorded for every reply.
-                    generation_metadata = deai_style.basic_metadata(
-                        char)
+                    # recorded for every reply. Bookkeeping only —
+                    # a metadata failure must not lose a generated,
+                    # reviewed reply.
+                    try:
+                        generation_metadata = \
+                            deai_style.basic_metadata(char)
+                    except Exception:
+                        logger.exception(
+                            "basic generation metadata failed; "
+                            "storing reply without it")
+                        generation_metadata = {}
             except ReviewUnavailable as e:
                 # Fail-closed (定稿 §5.1.4): classifier timeout/failure
                 # pauses sending. The letter stays in_transit and is

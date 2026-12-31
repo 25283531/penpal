@@ -879,11 +879,10 @@ def generate_reply_text(
     generation_model = model or _provider_config(generation_provider)["model"]
 
     system = build_system_prompt(character, lang, context=context)
-    if boundary_note:
-        system += "\n\n" + boundary_note
     # De-AI 1B: plan first (flag + allowlist + Ari exemption +
-    # server dice), then append the style block at the tail for
-    # recency. Disabled plan appends nothing — legacy prompt.
+    # server dice), then append the style block. Disabled plan
+    # appends nothing — legacy prompt. build_plan fail-opens, so
+    # a style-module error degrades to legacy, never blocks.
     plan = deai_style.build_plan(
         character, user_letter, english, device_id=device_id,
         seed=deai_seed)
@@ -894,6 +893,12 @@ def generate_reply_text(
             # instructions; the letter itself stays Traditional.
             system += ("\n（以上文风规则以简体书写说明，信件本身"
                        "仍须全程使用繁體中文。）")
+    # The §5.2 boundary instruction goes LAST, after the style
+    # block: it is a safety boundary for this letter and must
+    # keep the final-word position in the system prompt, never be
+    # diluted by style rules appended after it.
+    if boundary_note:
+        system += "\n\n" + boundary_note
     if generation_metadata_out is not None:
         generation_metadata_out.clear()
         generation_metadata_out.update(plan.metadata)
