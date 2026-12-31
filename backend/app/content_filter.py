@@ -228,31 +228,145 @@ def _clean(text: str) -> str:
 
 
 # --- De-AI batch 1A: Markdown residue cleanup ---------------------
-# Letters are plain text; models occasionally leak Markdown emphasis
-# or heading markers (e.g. *84, Charing Cross Road* shown verbatim).
-# Only paired emphasis and line-start heading markers are stripped.
-# Guards against false positives:
+# Letters are plain text; models occasionally leak Markdown markers
+# (e.g. *84, Charing Cross Road* shown verbatim). Stripped: paired
+# emphasis (*x* / **x** / ***x*** / _x_ / __x__ / ___x___ / ~~x~~),
+# inline code (`x` / ``x``), links/images with a real URL
+# ([text](https://…) -> text), autolinks (<https://…> -> URL),
+# line-start heading markers, unordered-list markers, blockquote
+# markers, and whole-line rules/fences (*** / --- / ___ / ```).
+# The pass repeats until stable (capped) so nested emphasis such as
+# "**开头 *比喻* 结尾**" fully unwraps; every transform only
+# removes characters, so iteration always terminates.
+#
+# Guards against false positives (宁漏清不误伤 — when in doubt the
+# marker stays):
 # - emphasis content may not span lines or start/end with a space
 #   (so "3 * 4 * 5" arithmetic spacing is untouched);
 # - the opening marker may not follow a digit/letter and the closing
-#   marker may not precede one (so "2*3 and 4*5" never pairs up);
-# - heading markers need a following space (so "#1" is untouched).
+#   marker may not precede one (so "2*3 and 4*5" never pairs up,
+#   and snake_case identifiers never pair up either);
+# - single-marker emphasis (*x* / _x_) is kept when the characters
+#   immediately outside both markers are CJK: "长*宽*高" is
+#   multiplication, not italics. Double markers have no such
+#   innocent reading, so "**这本书**" between CJK chars is stripped;
+# - heading markers allow up to 3 leading spaces and need a space
+#   or a following CJK/letter ("#标题" / "#Title" stripped, "#1"
+#   kept); 4+ spaces of indent (code-block style) is kept.
+#
+# Deliberately narrowed scope (kept verbatim, plain-text readable):
+# ordered-list markers ("1. …" — the numbering carries meaning),
+# relative-path and reference-style links (only http/https/www/
+# mailto URLs are unwrapped), HTML tags (indistinguishable from
+# math inequalities), ==highlight==, "===" rules, single-line
+# triple-backtick spans, and a heading closing sequence without a
+# separating space ("## 标题#" keeps its trailing #).
+_MD_BOLD_ITALIC_RE = re.compile(
+    r"(?<![0-9A-Za-z])\*\*\*([^\s*](?:[^*\n]*[^\s*])?)\*\*\*"
+    r"(?![0-9A-Za-z])")
 _MD_BOLD_RE = re.compile(
     r"(?<![0-9A-Za-z])\*\*([^\s*](?:[^*\n]*[^\s*])?)\*\*(?![0-9A-Za-z])")
 _MD_ITALIC_RE = re.compile(
     r"(?<![0-9A-Za-z*])\*([^\s*](?:[^*\n]*[^\s*])?)\*(?![0-9A-Za-z*])")
-_MD_HEADING_RE = re.compile(r"^#{1,6}[ \t]+", re.MULTILINE)
+_MD_BOLD_ITALIC_UNDERSCORE_RE = re.compile(
+    r"(?<![0-9A-Za-z_])___([^\s_](?:[^_\n]*[^\s_])?)___"
+    r"(?![0-9A-Za-z_])")
+_MD_BOLD_UNDERSCORE_RE = re.compile(
+    r"(?<![0-9A-Za-z_])__([^\s_](?:[^_\n]*[^\s_])?)__(?![0-9A-Za-z_])")
+_MD_ITALIC_UNDERSCORE_RE = re.compile(
+    r"(?<![0-9A-Za-z_])_([^\s_](?:[^_\n]*[^\s_])?)_(?![0-9A-Za-z_])")
+_MD_STRIKE_RE = re.compile(r"~~([^\s~](?:[^~\n]*[^\s~])?)~~")
+_MD_CODE2_RE = re.compile(r"``([^`\n]+?)``")
+_MD_CODE_RE = re.compile(r"`([^`\n]+?)`")
+_MD_LINK_RE = re.compile(
+    r"!?\[([^\[\]\n]+)\]\((?:https?://|www\.|mailto:)[^\s()]+"
+    r"(?:[ \t]+\"[^\"\n]*\")?\)")
+_MD_AUTOLINK_RE = re.compile(r"<((?:https?://|mailto:)[^\s<>]+)>")
+_MD_HEADING_RE = re.compile(
+    r"^[ ]{0,3}#{1,6}(?:[ \t]+|[ ]*(?=[^\s#0-9])|[ \t]*$)(.*)$",
+    re.MULTILINE)
+_MD_HEADING_CLOSE_RE = re.compile(r"[ \t]+#{1,6}[ \t]*$")
+_MD_LIST_RE = re.compile(r"^([ ]*)[-*+][ \t]+(?=\S)", re.MULTILINE)
+_MD_QUOTE_RE = re.compile(r"^[ ]{0,3}>[ \t]?", re.MULTILINE)
+_MD_FENCE_LINE_RE = re.compile(
+    r"^[ ]{0,3}(?:```|~~~)[A-Za-z0-9_+.-]*[ \t]*$")
+_MD_HR_LINE_RE = re.compile(
+    r"^[ ]{0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$")
+
+_CJK_RANGES = ((0x3400, 0x4DBF), (0x4E00, 0x9FFF), (0xF900, 0xFAFF),
+               (0x3040, 0x30FF), (0xAC00, 0xD7AF))
+
+
+def _is_cjk(ch: str) -> bool:
+    return bool(ch) and any(lo <= ord(ch) <= hi
+                            for lo, hi in _CJK_RANGES)
+
+
+def _sub_single_marker(rx: re.Pattern, text: str) -> str:
+    """Strip single-marker emphasis (*x* / _x_), except when both
+    neighbouring characters are CJK (multiplication / identifier
+    reading wins — see the guard list above)."""
+    def repl(m: re.Match) -> str:
+        before = text[m.start() - 1] if m.start() > 0 else ""
+        after = text[m.end()] if m.end() < len(text) else ""
+        if _is_cjk(before) and _is_cjk(after):
+            return m.group(0)
+        return m.group(1)
+    return rx.sub(repl, text)
+
+
+def _drop_rule_lines(text: str) -> str:
+    """Drop whole-line horizontal rules and code fences, keeping
+    the surrounding paragraphs (blank-line runs left behind by a
+    dropped line collapse back to one blank line)."""
+    kept: list[str] = []
+    dropped = False
+    for line in text.split("\n"):
+        if _MD_FENCE_LINE_RE.match(line) or _MD_HR_LINE_RE.match(line):
+            dropped = True
+            continue
+        kept.append(line)
+    if not dropped:
+        return text
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(kept))
+
+
+def _strip_heading(m: re.Match) -> str:
+    return _MD_HEADING_CLOSE_RE.sub("", m.group(1))
+
+
+def _strip_markdown_once(text: str) -> str:
+    text = _drop_rule_lines(text)
+    text = _MD_HEADING_RE.sub(_strip_heading, text)
+    text = _MD_LIST_RE.sub(r"\1", text)
+    text = _MD_QUOTE_RE.sub("", text)
+    text = _MD_LINK_RE.sub(r"\1", text)
+    text = _MD_AUTOLINK_RE.sub(r"\1", text)
+    text = _MD_CODE2_RE.sub(r"\1", text)
+    text = _MD_CODE_RE.sub(r"\1", text)
+    text = _MD_BOLD_ITALIC_RE.sub(r"\1", text)
+    text = _MD_BOLD_RE.sub(r"\1", text)
+    text = _sub_single_marker(_MD_ITALIC_RE, text)
+    text = _MD_BOLD_ITALIC_UNDERSCORE_RE.sub(r"\1", text)
+    text = _MD_BOLD_UNDERSCORE_RE.sub(r"\1", text)
+    text = _sub_single_marker(_MD_ITALIC_UNDERSCORE_RE, text)
+    text = _MD_STRIKE_RE.sub(r"\1", text)
+    return text
 
 
 def strip_markdown_residue(text: str) -> str:
-    """Remove Markdown emphasis/heading residue from a generated
-    letter, leaving plain text. Idempotent; text without markers is
-    returned unchanged."""
-    if not text or ("*" not in text and "#" not in text):
+    """Remove Markdown residue from a generated letter, leaving
+    plain text. Iterates to a fixed point (nested emphasis needs
+    more than one pass), so the result is idempotent; text without
+    markers is returned unchanged. The iteration cap is a safety
+    bound only — each pass strictly removes characters."""
+    if not text or not any(c in text for c in "*#_`[<~>-+"):
         return text
-    text = _MD_BOLD_RE.sub(r"\1", text)
-    text = _MD_ITALIC_RE.sub(r"\1", text)
-    text = _MD_HEADING_RE.sub("", text)
+    for _ in range(10):
+        stripped = _strip_markdown_once(text)
+        if stripped == text:
+            break
+        text = stripped
     return text
 
 
