@@ -231,8 +231,10 @@ def _clean(text: str) -> str:
 # Letters are plain text; models occasionally leak Markdown markers
 # (e.g. *84, Charing Cross Road* shown verbatim). Stripped: paired
 # emphasis (*x* / **x** / ***x*** / _x_ / __x__ / ___x___ / ~~x~~),
-# inline code (`x` / ``x``), links/images with a real URL
-# ([text](https://…) -> text), autolinks (<https://…> -> URL),
+# inline code (`x` / ``x`` / single-line ```x```), links/images
+# with a real URL ([text](https://…) -> text; the URL may carry
+# one level of balanced parentheses, e.g. Wikipedia's Foo_(bar)),
+# autolinks (<https://…> -> URL),
 # line-start heading markers, unordered-list markers, blockquote
 # markers, and whole-line rules/fences (*** / --- / ___ / ```).
 # The pass repeats until stable (capped) so nested emphasis such as
@@ -249,7 +251,18 @@ def _clean(text: str) -> str:
 # - single-marker emphasis (*x* / _x_) is kept when the characters
 #   immediately outside both markers are CJK: "长*宽*高" is
 #   multiplication, not italics. Double markers have no such
-#   innocent reading, so "**这本书**" between CJK chars is stripped;
+#   innocent reading, so "**这本书**" between CJK chars is stripped.
+#   A double marker may also wrap a single-marker pair with no
+#   separating spaces ("**这是*重点*内容**" /
+#   "__这是_重点_内容__"): its content may contain single * / _
+#   (never a doubled one, so pairing stays unambiguous) and the
+#   inner pair is stripped together with the outer — inside a
+#   double marker the multiplication reading does not apply. The
+#   single-marker guards still apply to the inner pair itself, so
+#   "__my_file_name__" unwraps to "my_file_name", not worse;
+# - a line-start ">" followed (after optional spaces) by a digit
+#   is an inequality reading ("> 3 小时"), not a blockquote, and
+#   is kept; "> 引用一句" is stripped as a quote marker;
 # - heading markers allow up to 3 leading spaces and need a space
 #   or a following CJK/letter ("#标题" / "#Title" stripped, "#1"
 #   kept); 4+ spaces of indent (code-block style) is kept.
@@ -257,37 +270,41 @@ def _clean(text: str) -> str:
 # Deliberately narrowed scope (kept verbatim, plain-text readable):
 # ordered-list markers ("1. …" — the numbering carries meaning),
 # relative-path and reference-style links (only http/https/www/
-# mailto URLs are unwrapped), HTML tags (indistinguishable from
-# math inequalities), ==highlight==, "===" rules, single-line
-# triple-backtick spans, and a heading closing sequence without a
+# mailto URLs are unwrapped; parentheses nested deeper than one
+# level inside a link URL also keep the link verbatim), HTML tags
+# (indistinguishable from math inequalities), ==highlight==,
+# "===" rules, and a heading closing sequence without a
 # separating space ("## 标题#" keeps its trailing #).
 _MD_BOLD_ITALIC_RE = re.compile(
     r"(?<![0-9A-Za-z])\*\*\*([^\s*](?:[^*\n]*[^\s*])?)\*\*\*"
     r"(?![0-9A-Za-z])")
 _MD_BOLD_RE = re.compile(
-    r"(?<![0-9A-Za-z])\*\*([^\s*](?:[^*\n]*[^\s*])?)\*\*(?![0-9A-Za-z])")
+    r"(?<![0-9A-Za-z])\*\*([^\s*](?:(?:[^*\n]|\*(?!\*))*[^\s*])?)"
+    r"\*\*(?![0-9A-Za-z])")
 _MD_ITALIC_RE = re.compile(
     r"(?<![0-9A-Za-z*])\*([^\s*](?:[^*\n]*[^\s*])?)\*(?![0-9A-Za-z*])")
 _MD_BOLD_ITALIC_UNDERSCORE_RE = re.compile(
     r"(?<![0-9A-Za-z_])___([^\s_](?:[^_\n]*[^\s_])?)___"
     r"(?![0-9A-Za-z_])")
 _MD_BOLD_UNDERSCORE_RE = re.compile(
-    r"(?<![0-9A-Za-z_])__([^\s_](?:[^_\n]*[^\s_])?)__(?![0-9A-Za-z_])")
+    r"(?<![0-9A-Za-z_])__([^\s_](?:(?:[^_\n]|_(?!_))*[^\s_])?)"
+    r"__(?![0-9A-Za-z_])")
 _MD_ITALIC_UNDERSCORE_RE = re.compile(
     r"(?<![0-9A-Za-z_])_([^\s_](?:[^_\n]*[^\s_])?)_(?![0-9A-Za-z_])")
 _MD_STRIKE_RE = re.compile(r"~~([^\s~](?:[^~\n]*[^\s~])?)~~")
 _MD_CODE2_RE = re.compile(r"``([^`\n]+?)``")
 _MD_CODE_RE = re.compile(r"`([^`\n]+?)`")
 _MD_LINK_RE = re.compile(
-    r"!?\[([^\[\]\n]+)\]\((?:https?://|www\.|mailto:)[^\s()]+"
-    r"(?:[ \t]+\"[^\"\n]*\")?\)")
+    r"!?\[([^\[\]\n]+)\]\((?:https?://|www\.|mailto:)"
+    r"(?:[^\s()]+|\([^\s()]*\))+(?:[ \t]+\"[^\"\n]*\")?\)")
 _MD_AUTOLINK_RE = re.compile(r"<((?:https?://|mailto:)[^\s<>]+)>")
 _MD_HEADING_RE = re.compile(
     r"^[ ]{0,3}#{1,6}(?:[ \t]+|[ ]*(?=[^\s#0-9])|[ \t]*$)(.*)$",
     re.MULTILINE)
 _MD_HEADING_CLOSE_RE = re.compile(r"[ \t]+#{1,6}[ \t]*$")
 _MD_LIST_RE = re.compile(r"^([ ]*)[-*+][ \t]+(?=\S)", re.MULTILINE)
-_MD_QUOTE_RE = re.compile(r"^[ ]{0,3}>[ \t]?", re.MULTILINE)
+_MD_QUOTE_RE = re.compile(
+    r"^[ ]{0,3}>(?![ \t]*[0-9０-９])[ \t]?", re.MULTILINE)
 _MD_FENCE_LINE_RE = re.compile(
     r"^[ ]{0,3}(?:```|~~~)[A-Za-z0-9_+.-]*[ \t]*$")
 _MD_HR_LINE_RE = re.compile(
@@ -313,6 +330,18 @@ def _sub_single_marker(rx: re.Pattern, text: str) -> str:
             return m.group(0)
         return m.group(1)
     return rx.sub(repl, text)
+
+
+def _sub_double_marker(rx: re.Pattern, single_rx: re.Pattern,
+                       text: str) -> str:
+    """Strip double-marker emphasis (**x** / __x__), including a
+    single-marker pair nested inside it with no separating spaces
+    ("**这是*重点*内容**" -> "这是重点内容"). The inner pair is
+    stripped without the CJK-neighbour guard — inside a double
+    marker it is emphasis, not multiplication — but the single
+    marker's own guards still apply, so "__my_file_name__" only
+    loses its outer markers."""
+    return rx.sub(lambda m: single_rx.sub(r"\1", m.group(1)), text)
 
 
 def _drop_rule_lines(text: str) -> str:
@@ -345,10 +374,11 @@ def _strip_markdown_once(text: str) -> str:
     text = _MD_CODE2_RE.sub(r"\1", text)
     text = _MD_CODE_RE.sub(r"\1", text)
     text = _MD_BOLD_ITALIC_RE.sub(r"\1", text)
-    text = _MD_BOLD_RE.sub(r"\1", text)
+    text = _sub_double_marker(_MD_BOLD_RE, _MD_ITALIC_RE, text)
     text = _sub_single_marker(_MD_ITALIC_RE, text)
     text = _MD_BOLD_ITALIC_UNDERSCORE_RE.sub(r"\1", text)
-    text = _MD_BOLD_UNDERSCORE_RE.sub(r"\1", text)
+    text = _sub_double_marker(
+        _MD_BOLD_UNDERSCORE_RE, _MD_ITALIC_UNDERSCORE_RE, text)
     text = _sub_single_marker(_MD_ITALIC_UNDERSCORE_RE, text)
     text = _MD_STRIKE_RE.sub(r"\1", text)
     return text

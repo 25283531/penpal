@@ -135,6 +135,9 @@ def test_snake_case_not_touched():
 def test_inline_code_stripped():
     assert strip_markdown_residue("用 `print` 输出。") == "用 print 输出。"
     assert strip_markdown_residue("``code`` 片段") == "code 片段"
+    # Single-line triple-backtick spans unwrap too (iteration
+    # peels one layer at a time); documented as stripped.
+    assert strip_markdown_residue("```code```") == "code"
 
 
 def test_link_and_image_unwrapped_to_text():
@@ -186,6 +189,57 @@ def test_idempotent_across_residue_kinds():
     for text in samples:
         once = strip_markdown_residue(text)
         assert strip_markdown_residue(once) == once, text
+
+
+# ---- re-review P2 fixes ----
+
+def test_bold_wrapping_italic_without_spaces_unwrapped():
+    # No separating spaces: the outer ** content contains the
+    # inner * pair, and the inner pair's CJK neighbours would
+    # normally keep it as multiplication — inside ** it is
+    # emphasis, so both layers go.
+    once = strip_markdown_residue("**这是*重点*内容**")
+    assert once == "这是重点内容"
+    assert strip_markdown_residue(once) == once
+    assert strip_markdown_residue("__这是_重点_内容__") == "这是重点内容"
+    # Guards the wider content must not break:
+    assert strip_markdown_residue("长*宽*高") == "长*宽*高"
+    assert strip_markdown_residue("**开头 *比喻* 结尾**") == \
+        "开头 比喻 结尾"
+    assert strip_markdown_residue("车库长宽是 2*3 米，另一间 4*5 米。") == \
+        "车库长宽是 2*3 米，另一间 4*5 米。"
+    assert strip_markdown_residue("3 * 4 * 5 = 60") == "3 * 4 * 5 = 60"
+    # Inner single-marker guards still apply inside __…__:
+    # snake_case underscores are not an italic pair.
+    assert strip_markdown_residue("__my_file_name__") == "my_file_name"
+
+
+def test_link_url_with_balanced_parentheses_unwrapped():
+    # One level of balanced parentheses inside the URL
+    # (Wikipedia-style Foo_(bar)) unwraps to the link text.
+    assert strip_markdown_residue(
+        "[维基](https://en.wikipedia.org/wiki/Foo_(bar))") == "维基"
+    assert strip_markdown_residue(
+        "见[维基](https://en.wikipedia.org/wiki/Foo_(bar))，"
+        "后面(括号)。") == "见维基，后面(括号)。"
+    assert strip_markdown_residue(
+        "![图](https://example.com/i_(1).png)") == "图"
+    # Ordinary parentheses / non-URL brackets are not links.
+    assert strip_markdown_residue("普通括号(说明文字)保留") == \
+        "普通括号(说明文字)保留"
+    assert strip_markdown_residue("[注](见下文)") == "[注](见下文)"
+
+
+def test_blockquote_before_digit_kept_as_inequality():
+    # Line-start > before a digit reads as "greater than".
+    assert strip_markdown_residue("> 3 小时") == "> 3 小时"
+    assert strip_markdown_residue(">3小时") == ">3小时"
+    # A real quote marker still goes, digit later in the line
+    # or not.
+    assert strip_markdown_residue("> 引用一句") == "引用一句"
+    assert strip_markdown_residue("> 引用 3 小时") == "引用 3 小时"
+    assert strip_markdown_residue("上文。\n> 3 小时\n> 引用一句") == \
+        "上文。\n> 3 小时\n引用一句"
 
 
 # ---- integration: generate_reply_text cleans every attempt ----
