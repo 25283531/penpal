@@ -96,6 +96,16 @@ def test_flag_off_by_default_and_unlisted_account():
     assert not deai_style.style_enabled_for(None)
 
 
+def test_wildcard_allowlist_enables_everyone_flag_still_gates():
+    # Full rollout: "*" enables any account, flag off still wins.
+    _enable("*")
+    assert deai_style.style_enabled_for(DEVICE)
+    assert deai_style.style_enabled_for(OTHER)
+    assert not deai_style.style_enabled_for(None)
+    database.set_setting(deai_style.SETTING_ENABLED, "0")
+    assert not deai_style.style_enabled_for(DEVICE)
+
+
 def test_allowlist_matches_device_and_bound_email():
     database.create_user("Internal@Example.com", "hash", 30,
                          "deai1b-email-device")
