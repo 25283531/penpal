@@ -18,8 +18,8 @@ without a real generated reply.
 import logging
 from datetime import date, datetime, timezone
 
-from . import (crisis, crisis_intent, database, eligibility,
-               usage_ledger,
+from . import (crisis, crisis_intent, database, deai_style,
+               eligibility, usage_ledger,
                evolution, journal)
 from .content_filter import (
     boundary_instruction, classify_user_letter, validate_reply)
@@ -105,12 +105,30 @@ def deliver_crisis_reply(device_id: str, letter: dict, char_name: str) -> dict |
     mid-delivery rolls back, leaving the letter in_transit for
     retry instead of replied-with-no-reply.
     """
+    # Crisis template replies carry basic generation metadata too
+    # (prompt_version marks the template; style fields stay null —
+    # crisis is exempt from every style rule by design). Metadata
+    # is bookkeeping ONLY: constructing it (character lookup
+    # included) must never block or delay the template delivery,
+    # so any failure degrades to no metadata (NULL column) and
+    # the crisis reply still lands.
+    try:
+        _char = database.character_for_llm(letter["character_id"],
+                                           device_id) or {
+            "id": letter["character_id"]}
+        _metadata = deai_style.basic_metadata(
+            _char, prompt_version="crisis-template-v1")
+    except Exception:
+        logger.exception("crisis generation metadata failed; "
+                         "delivering template without it")
+        _metadata = None
     reply = database.claim_and_create_reply(
         device_id, letter["id"], letter["character_id"],
         _crisis_text(
             char_name, language=detect_language(letter["text"]),
             region=database.device_region(device_id)["region_country"]),
         violation_type="危机转介",
+        generation_metadata=_metadata,
     )
     # P0-2: explicit isolation marks at the crisis entry point
     # (定稿 §1.1) — original letter + template reply ineligible,
@@ -369,11 +387,28 @@ def process_due_replies(device_id: str, day: str | None = None,
                 # request inside generate_reply_text (PR23 P1); this
                 # layer only passes it through and queues the letter
                 # when it runs out mid-generation.
+                generation_metadata: dict = {}
                 text = generate_reply_text(
                     char, letter["text"], context=context,
                     language=language, boundary_note=boundary_note,
                     call_budget=budget,
-                    urgent=bool(letter.get("is_account_first")))
+                    urgent=bool(letter.get("is_account_first")),
+                    device_id=device_id,
+                    generation_metadata_out=generation_metadata)
+                if not generation_metadata:
+                    # A substituted generator (tests) may not fill
+                    # the out-param; basic metadata is still
+                    # recorded for every reply. Bookkeeping only —
+                    # a metadata failure must not lose a generated,
+                    # reviewed reply.
+                    try:
+                        generation_metadata = \
+                            deai_style.basic_metadata(char)
+                    except Exception:
+                        logger.exception(
+                            "basic generation metadata failed; "
+                            "storing reply without it")
+                        generation_metadata = {}
             except ReviewUnavailable as e:
                 # Fail-closed (定稿 §5.1.4): classifier timeout/failure
                 # pauses sending. The letter stays in_transit and is
@@ -505,6 +540,7 @@ def process_due_replies(device_id: str, day: str | None = None,
             # The claim also records character_read_at (see database.py).
             reply = database.claim_and_create_reply(
                 device_id, letter["id"], letter["character_id"], text,
+                generation_metadata=generation_metadata,
             )
             if reply is not None and journal_selection.get("event_id"):
                 # Batch 6: only a public event the reply actually
