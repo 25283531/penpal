@@ -199,4 +199,6 @@ dependencies {
     // run the real tab-navigation function on the JVM, no device needed.
     testImplementation(libs.androidx.navigation.testing)
     testImplementation(libs.robolectric)
+    // Virtual-time ViewModel tests (HomeViewModelTest retry wiring)
+    testImplementation(libs.kotlinx.coroutines.test)
 }
