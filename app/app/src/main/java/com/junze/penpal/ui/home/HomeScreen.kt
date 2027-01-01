@@ -110,11 +110,11 @@ private class RepositoryHomeDataSource(
     override val displayName get() = settings.displayName
     override suspend fun saveVerifyBannerDismissedFor(email: String) =
         settings.saveVerifyBannerDismissedFor(email)
-    override suspend fun dailyLogin() = data.dailyLogin().map { }
-    override suspend fun refreshPoints() = data.refreshPoints().map { }
-    override suspend fun refreshCharacters() = data.refreshCharacters()
-    override suspend fun refreshLetters() = data.refreshLetters()
-    override suspend fun processDue() = data.processDue().map { }
+    override suspend fun dailyLogin() = repository.dailyLogin().map { }
+    override suspend fun refreshPoints() = repository.refreshPoints().map { }
+    override suspend fun refreshCharacters() = repository.refreshCharacters()
+    override suspend fun refreshLetters() = repository.refreshLetters()
+    override suspend fun processDue() = repository.processDue().map { }
 }
 
 class HomeViewModel internal constructor(
