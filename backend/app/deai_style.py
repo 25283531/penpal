@@ -184,6 +184,11 @@ def style_enabled_for(device_id: str | None) -> bool:
             return False
         allowed = parse_internal_ids(
             database.get_setting(SETTING_INTERNAL_IDS, ""))
+        if "*" in allowed:
+            # Full rollout: operator set the allowlist to "*"
+            # (user decision 2027-01-01, skip grey release).
+            # Rollback is still flag off (or removing "*").
+            return True
         if not allowed:
             logger.debug("deai style flag on but allowlist empty; "
                          "nobody enabled")
