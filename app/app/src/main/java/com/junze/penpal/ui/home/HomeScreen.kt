@@ -68,7 +68,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.IOException
 
@@ -137,14 +139,21 @@ class HomeViewModel(
     // back to HOME (so a letter discovered by a failed send — e.g. the
     // 409 unanswered-letter case — appears as soon as they return).
     private var backgroundRetryJob: Job? = null
+    private var refreshJob: Job? = null
+    private var refreshGeneration = 0
 
     fun refresh() {
+        // Cancel BOTH the pending background retry and any in-flight
+        // refresh, so manual refresh can never run concurrently with
+        // (or be overwritten by) an earlier one.
         backgroundRetryJob?.cancel()
-        refreshInternal(backgroundAttempt = 0)
+        refreshJob?.cancel()
+        refreshJob = refreshInternal(backgroundAttempt = 0)
     }
 
-    private fun refreshInternal(backgroundAttempt: Int) {
-        viewModelScope.launch {
+    private fun refreshInternal(backgroundAttempt: Int): Job {
+        val generation = ++refreshGeneration
+        return viewModelScope.launch {
             _isRefreshing.value = true
             _lettersError.value = null
             _lettersErrorSessionExpired.value = false
@@ -154,6 +163,7 @@ class HomeViewModel(
             // displayed balance is GET /points via refreshPoints()
             // below, shared with the 我的 page.
             repository.dailyLogin()
+            if (!currentCoroutineContext().isActive) return@launch
             // App-side fallback for due replies (Bug 1): the backend
             // runs no scheduler, so without this trigger a due reply
             // is never generated. Once per refresh, only for registered
@@ -164,34 +174,50 @@ class HomeViewModel(
             // a reply generated here shows up in this same refresh.
             // Never called from letter-detail screens.
             triggerProcessDue()
+            if (!currentCoroutineContext().isActive) return@launch
             repository.refreshPoints()
+            if (!currentCoroutineContext().isActive) return@launch
+            var transportFailure = false
             repository.refreshCharacters().onFailure {
-                _notice.value = it.userNotice()
+                if (it.isTransportFailure()) transportFailure = true
+                if (generation == refreshGeneration) _notice.value = it.userNotice()
             }
-            var lettersTransportFailure = false
+            if (!currentCoroutineContext().isActive) return@launch
             repository.refreshLetters()
                 .onSuccess {
-                    _lettersError.value = null
-                    _lettersErrorSessionExpired.value = false
+                    if (generation == refreshGeneration) {
+                        _lettersError.value = null
+                        _lettersErrorSessionExpired.value = false
+                    }
                 }
                 .onFailure {
-                    lettersTransportFailure = it is IOException
-                    _lettersError.value = it.userNotice()
-                    _lettersErrorSessionExpired.value = it is SessionExpiredException ||
-                        (it is HttpException && it.code() == 401)
-                    if (_notice.value == null) _notice.value = it.userNotice()
+                    if (it.isTransportFailure()) transportFailure = true
+                    if (generation == refreshGeneration) {
+                        _lettersError.value = it.userNotice()
+                        _lettersErrorSessionExpired.value = it is SessionExpiredException ||
+                            (it is HttpException && it.code() == 401)
+                        if (_notice.value == null) _notice.value = it.userNotice()
+                    }
                 }
+            if (!currentCoroutineContext().isActive ||
+                generation != refreshGeneration) return@launch
             _isRefreshing.value = false
             // Fault tolerance: a transport failure (lossy mobile link)
             // is not a dead end — cached characters/letters stay on
             // screen and we retry quietly in the background twice
             // (5s, then 15s) instead of leaving a one-shot error.
             // Manual refresh cancels the pending retry above.
-            val transportFailure = lettersTransportFailure
-            if (transportFailure && backgroundAttempt < BACKGROUND_RETRY_DELAYS_MS.size) {
+            if (shouldScheduleBackgroundRetry(
+                    transportFailure, backgroundAttempt, generation, refreshGeneration)) {
+                // Dedicated "retrying" copy ONLY here, where a retry is
+                // actually scheduled; the global unreachable wording
+                // stays neutral for surfaces that do not retry.
+                val retrying = Notice(R.string.home_network_retrying)
+                if (_lettersError.value != null) _lettersError.value = retrying
+                _notice.value = retrying
                 backgroundRetryJob = viewModelScope.launch {
                     delay(BACKGROUND_RETRY_DELAYS_MS[backgroundAttempt])
-                    refreshInternal(backgroundAttempt + 1)
+                    refreshJob = refreshInternal(backgroundAttempt + 1)
                 }
             }
         }
@@ -238,6 +264,25 @@ class HomeViewModel(
         val BACKGROUND_RETRY_DELAYS_MS = listOf(5_000L, 15_000L)
     }
 }
+
+/** Transport-class failure worth a quiet background retry: IO errors
+ * and transient gateway statuses (502/503/504, tunnel reconnecting).
+ * Applies to BOTH characters and letters refresh. */
+internal fun Throwable.isTransportFailure(): Boolean =
+    this is IOException ||
+        (this is HttpException && code() in setOf(502, 503, 504))
+
+/** Pure scheduling decision, unit-tested: only the latest generation,
+ * only on transport failure, only below the attempt cap. */
+internal fun shouldScheduleBackgroundRetry(
+    transportFailure: Boolean,
+    backgroundAttempt: Int,
+    generation: Int,
+    currentGeneration: Int,
+    maxAttempts: Int = HomeViewModel.BACKGROUND_RETRY_DELAYS_MS.size
+): Boolean = transportFailure &&
+    backgroundAttempt < maxAttempts &&
+    generation == currentGeneration
 
 /** Read-time line for one timeline row (Asia/Shanghai, never invented). */
 @Composable

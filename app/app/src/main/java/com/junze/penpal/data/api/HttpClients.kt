@@ -79,17 +79,30 @@ class IdempotentRetryInterceptor(
                 val response = chain.proceed(request)
                 if (response.code in TRANSIENT_GATEWAY_CODES && attempt < maxRetries) {
                     response.close()
-                    sleeper(backoffFor(attempt))
+                    sleepBeforeRetry(chain, attempt)
                     attempt++
                     continue
                 }
                 return response
             } catch (e: IOException) {
-                if (attempt >= maxRetries) throw e
-                sleeper(backoffFor(attempt))
+                if (attempt >= maxRetries || chain.call().isCanceled()) throw e
+                sleepBeforeRetry(chain, attempt)
                 attempt++
             }
         }
+    }
+
+    /** Sleep between attempts, honouring cancellation: a call cancelled
+     * before or during the backoff must never fire another attempt. */
+    private fun sleepBeforeRetry(chain: Interceptor.Chain, attempt: Int) {
+        if (chain.call().isCanceled()) throw IOException("Canceled")
+        try {
+            sleeper(backoffFor(attempt))
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw IOException("Canceled", e)
+        }
+        if (chain.call().isCanceled()) throw IOException("Canceled")
     }
 
     private fun backoffFor(attempt: Int): Long =

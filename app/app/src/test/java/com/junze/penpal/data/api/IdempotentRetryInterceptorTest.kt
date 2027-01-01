@@ -16,18 +16,32 @@ import java.util.concurrent.TimeUnit
 
 class IdempotentRetryInterceptorTest {
 
+    private class FakeCall(private val req: Request) : Call {
+        @Volatile var canceled = false
+        override fun request(): Request = req
+        override fun execute(): Response = throw UnsupportedOperationException()
+        override fun enqueue(responseCallback: okhttp3.Callback) =
+            throw UnsupportedOperationException()
+        override fun cancel() { canceled = true }
+        override fun isExecuted(): Boolean = true
+        override fun isCanceled(): Boolean = canceled
+        override fun timeout(): okio.Timeout = okio.Timeout()
+        override fun clone(): Call = FakeCall(req)
+    }
+
     private class FakeChain(
         private val req: Request,
         private val outcomes: ArrayDeque<() -> Response>
     ) : Interceptor.Chain {
         var calls = 0
+        val fakeCall = FakeCall(req)
         override fun request(): Request = req
         override fun proceed(request: Request): Response {
             calls++
             return outcomes.removeFirst()()
         }
         override fun connection(): Connection? = null
-        override fun call(): Call = throw UnsupportedOperationException()
+        override fun call(): Call = fakeCall
         override fun connectTimeoutMillis(): Int = 0
         override fun withConnectTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
         override fun readTimeoutMillis(): Int = 0
@@ -86,6 +100,28 @@ class IdempotentRetryInterceptorTest {
         val interceptor = IdempotentRetryInterceptor(sleeper = {})
         assertEquals(200, interceptor.intercept(chain).code)
         assertEquals(2, chain.calls)
+    }
+
+    @Test fun cancelDuringBackoffStopsRetry() {
+        val req = request("GET")
+        val chain = FakeChain(req, ArrayDeque(listOf(
+            { throw IOException("reset") }, { response(req, 200) }
+        )))
+        val interceptor = IdempotentRetryInterceptor(
+            sleeper = { chain.fakeCall.cancel() })
+        assertThrows(IOException::class.java) { interceptor.intercept(chain) }
+        assertEquals(1, chain.calls)
+    }
+
+    @Test fun cancelDuringGatewayBackoffStopsRetry() {
+        val req = request("GET")
+        val chain = FakeChain(req, ArrayDeque(listOf(
+            { response(req, 503) }, { response(req, 200) }
+        )))
+        val interceptor = IdempotentRetryInterceptor(
+            sleeper = { chain.fakeCall.cancel() })
+        assertThrows(IOException::class.java) { interceptor.intercept(chain) }
+        assertEquals(1, chain.calls)
     }
 
     @Test fun timeoutsAreWidened() {
