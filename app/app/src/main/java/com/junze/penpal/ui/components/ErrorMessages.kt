@@ -309,6 +309,7 @@ private fun keyForStatus(status: Int?): ErrorKey = when (status) {
     500 -> ErrorKey.UNKNOWN_ERROR
     502 -> ErrorKey.BAD_GATEWAY
     503 -> ErrorKey.SERVICE_UNAVAILABLE
+    504 -> ErrorKey.SERVICE_UNAVAILABLE
     else -> ErrorKey.UNKNOWN_ERROR
 }
 

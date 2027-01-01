@@ -62,48 +62,98 @@ import com.junze.penpal.ui.components.formatDateTimeShanghai
 import com.junze.penpal.ui.components.userNotice
 import com.junze.penpal.ui.theme.PenpalSpacing
 import retrofit2.HttpException
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.IOException
 
-class HomeViewModel(
+/**
+ * Everything [HomeViewModel] needs from the data layer, behind an
+ * interface so refresh/retry/cancellation wiring is unit-testable
+ * with a fake (HomeViewModelTest) — the concrete repository needs
+ * Room/Retrofit/DataStore and cannot be faked directly.
+ */
+internal interface HomeDataSource {
+    val characters: Flow<List<CharacterDto>>
+    val letters: Flow<List<LetterDto>>
+    val drafts: Flow<Map<String, String>>
+    val accountEmail: Flow<String?>
+    val emailVerified: Flow<Boolean>
+    val verifyBannerDismissedFor: Flow<String?>
+    val displayName: Flow<String?>
+    suspend fun saveVerifyBannerDismissedFor(email: String)
+    suspend fun dailyLogin(): Result<Unit>
+    suspend fun refreshPoints(): Result<Unit>
+    suspend fun refreshCharacters(): Result<Unit>
+    suspend fun refreshLetters(): Result<Unit>
+    suspend fun processDue(): Result<Unit>
+}
+
+private class RepositoryHomeDataSource(
     private val repository: PenpalRepository,
     private val settings: SettingsStore
+) : HomeDataSource {
+    override val characters get() = repository.characters
+    override val letters get() = repository.letters
+    override val drafts get() = settings.allDrafts
+    override val accountEmail get() = settings.accountEmail
+    override val emailVerified get() = settings.emailVerified
+    override val verifyBannerDismissedFor get() = settings.verifyBannerDismissedFor
+    override val displayName get() = settings.displayName
+    override suspend fun saveVerifyBannerDismissedFor(email: String) =
+        settings.saveVerifyBannerDismissedFor(email)
+    override suspend fun dailyLogin() = repository.dailyLogin().map { }
+    override suspend fun refreshPoints() = repository.refreshPoints().map { }
+    override suspend fun refreshCharacters() = repository.refreshCharacters()
+    override suspend fun refreshLetters() = repository.refreshLetters()
+    override suspend fun processDue() = repository.processDue().map { }
+}
+
+class HomeViewModel internal constructor(
+    private val data: HomeDataSource
 ) : ViewModel() {
 
-    val characters: StateFlow<List<CharacterDto>> = repository.characters
+    constructor(repository: PenpalRepository, settings: SettingsStore) :
+        this(RepositoryHomeDataSource(repository, settings))
+
+    val characters: StateFlow<List<CharacterDto>> = data.characters
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
-    val letters: StateFlow<List<LetterDto>> = repository.letters
+    val letters: StateFlow<List<LetterDto>> = data.letters
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     /** Unsent drafts (characterId -> text) for 未发出的信. */
-    val drafts: StateFlow<Map<String, String>> = settings.allDrafts
+    val drafts: StateFlow<Map<String, String>> = data.drafts
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
 
     /** Null = no email account yet; non-null + unverified = show the banner. */
-    val accountEmail: StateFlow<String?> = settings.accountEmail
+    val accountEmail: StateFlow<String?> = data.accountEmail
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
-    val emailVerified: StateFlow<Boolean> = settings.emailVerified
+    val emailVerified: StateFlow<Boolean> = data.emailVerified
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
 
     /** Email whose unverified banner was dismissed (P2, persisted). */
     val verifyBannerDismissedFor: StateFlow<String?> =
-        settings.verifyBannerDismissedFor
+        data.verifyBannerDismissedFor
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     fun dismissVerifyBanner(email: String) {
         viewModelScope.launch {
-            settings.saveVerifyBannerDismissedFor(email)
+            data.saveVerifyBannerDismissedFor(email)
         }
     }
 
     /** Virtual-world name written on received envelopes as addressee. */
-    val displayName: StateFlow<String?> = settings.displayName
+    val displayName: StateFlow<String?> = data.displayName
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     private val _isRefreshing = MutableStateFlow(false)
@@ -133,9 +183,29 @@ class HomeViewModel(
     // No init refresh: MainScaffold refreshes whenever the user navigates
     // back to HOME (so a letter discovered by a failed send — e.g. the
     // 409 unanswered-letter case — appears as soon as they return).
+    private var backgroundRetryJob: Job? = null
+    private var refreshJob: Job? = null
+    private var refreshGeneration = 0
+
     fun refresh() {
-        viewModelScope.launch {
+        // Cancel BOTH the pending background retry and any in-flight
+        // refresh, so manual refresh can never run concurrently with
+        // (or be overwritten by) an earlier one.
+        backgroundRetryJob?.cancel()
+        refreshJob?.cancel()
+        refreshJob = refreshInternal(backgroundAttempt = 0)
+    }
+
+    private fun refreshInternal(backgroundAttempt: Int): Job {
+        val generation = ++refreshGeneration
+        return viewModelScope.launch {
+            if (generation != refreshGeneration) return@launch
             _isRefreshing.value = true
+            // A new attempt supersedes the previous "retrying" copy:
+            // never leave it on screen while this round runs (and a
+            // success below must not resurrect it). Other one-off
+            // notices (e.g. "Signed in") are left alone.
+            clearRetryingNotice()
             _lettersError.value = null
             _lettersErrorSessionExpired.value = false
             // Device auth happens inside withAuth; the daily-login point
@@ -143,7 +213,8 @@ class HomeViewModel(
             // returned balance is NOT displayed (Bug 2): the only
             // displayed balance is GET /points via refreshPoints()
             // below, shared with the 我的 page.
-            repository.dailyLogin()
+            data.dailyLogin()
+            if (!currentCoroutineContext().isActive) return@launch
             // App-side fallback for due replies (Bug 1): the backend
             // runs no scheduler, so without this trigger a due reply
             // is never generated. Once per refresh, only for registered
@@ -154,22 +225,73 @@ class HomeViewModel(
             // a reply generated here shows up in this same refresh.
             // Never called from letter-detail screens.
             triggerProcessDue()
-            repository.refreshPoints()
-            repository.refreshCharacters().onFailure {
-                _notice.value = it.userNotice()
+            if (!currentCoroutineContext().isActive) return@launch
+            data.refreshPoints()
+            if (!currentCoroutineContext().isActive) return@launch
+            var transportFailure = false
+            var transportErrorNotice: Notice? = null
+            data.refreshCharacters().onFailure {
+                if (it.isTransportFailure()) {
+                    transportFailure = true
+                    transportErrorNotice = it.userNotice()
+                }
+                if (generation == refreshGeneration) _notice.value = it.userNotice()
             }
-            repository.refreshLetters()
+            if (!currentCoroutineContext().isActive) return@launch
+            data.refreshLetters()
                 .onSuccess {
-                    _lettersError.value = null
-                    _lettersErrorSessionExpired.value = false
+                    if (generation == refreshGeneration) {
+                        _lettersError.value = null
+                        _lettersErrorSessionExpired.value = false
+                    }
                 }
                 .onFailure {
-                    _lettersError.value = it.userNotice()
-                    _lettersErrorSessionExpired.value = it is SessionExpiredException ||
-                        (it is HttpException && it.code() == 401)
-                    if (_notice.value == null) _notice.value = it.userNotice()
+                    if (it.isTransportFailure()) {
+                        transportFailure = true
+                        transportErrorNotice = it.userNotice()
+                    }
+                    if (generation == refreshGeneration) {
+                        _lettersError.value = it.userNotice()
+                        _lettersErrorSessionExpired.value = it is SessionExpiredException ||
+                            (it is HttpException && it.code() == 401)
+                        if (_notice.value == null) _notice.value = it.userNotice()
+                    }
                 }
+            if (!currentCoroutineContext().isActive ||
+                generation != refreshGeneration) return@launch
             _isRefreshing.value = false
+            // Fault tolerance: a transport failure (lossy mobile link)
+            // is not a dead end — cached characters/letters stay on
+            // screen and we retry quietly in the background twice
+            // (5s, then 15s) instead of leaving a one-shot error.
+            // Manual refresh cancels the pending retry above.
+            if (shouldScheduleBackgroundRetry(
+                    transportFailure, backgroundAttempt, generation, refreshGeneration)) {
+                // Dedicated "retrying" copy ONLY here, where a retry is
+                // actually scheduled; the global unreachable wording
+                // stays neutral for surfaces that do not retry.
+                val retrying = Notice(R.string.home_network_retrying)
+                if (_lettersError.value != null) _lettersError.value = retrying
+                _notice.value = retrying
+                backgroundRetryJob = viewModelScope.launch {
+                    delay(BACKGROUND_RETRY_DELAYS_MS[backgroundAttempt])
+                    refreshJob = refreshInternal(backgroundAttempt + 1)
+                }
+            } else if (transportFailure) {
+                // Retry budget exhausted: replace any stale
+                // "retrying" copy with the actual error — nothing
+                // is retrying any more.
+                if (_notice.value == Notice(R.string.home_network_retrying)) {
+                    _notice.value = transportErrorNotice
+                }
+                if (_lettersError.value == Notice(R.string.home_network_retrying)) {
+                    _lettersError.value = transportErrorNotice
+                }
+            } else {
+                // Success (or a non-transport outcome already
+                // surfaced above): the retrying copy is stale.
+                clearRetryingNotice()
+            }
         }
     }
 
@@ -186,11 +308,21 @@ class HomeViewModel(
     private var lastProcessDueAtMs = 0L
 
     private suspend fun triggerProcessDue() {
-        if (settings.accountEmail.first() == null) return
+        if (data.accountEmail.first() == null) return
         val now = System.currentTimeMillis()
         if (now - lastProcessDueAtMs < PROCESS_DUE_MIN_INTERVAL_MS) return
         lastProcessDueAtMs = now
-        runCatching { repository.processDue() }
+        runCatching { data.processDue() }
+    }
+
+    /** Drop the dedicated retrying notice if it is showing. */
+    private fun clearRetryingNotice() {
+        if (_notice.value == Notice(R.string.home_network_retrying)) {
+            _notice.value = null
+        }
+        if (_lettersError.value == Notice(R.string.home_network_retrying)) {
+            _lettersError.value = null
+        }
     }
 
     fun clearNotice() {
@@ -209,8 +341,30 @@ class HomeViewModel(
     companion object {
         /** Min gap between App-side process-due triggers (see above). */
         const val PROCESS_DUE_MIN_INTERVAL_MS = 60_000L
+
+        /** Quiet background retries after a transport failure. */
+        val BACKGROUND_RETRY_DELAYS_MS = listOf(5_000L, 15_000L)
     }
 }
+
+/** Transport-class failure worth a quiet background retry: IO errors
+ * and transient gateway statuses (502/503/504, tunnel reconnecting).
+ * Applies to BOTH characters and letters refresh. */
+internal fun Throwable.isTransportFailure(): Boolean =
+    this is IOException ||
+        (this is HttpException && code() in setOf(502, 503, 504))
+
+/** Pure scheduling decision, unit-tested: only the latest generation,
+ * only on transport failure, only below the attempt cap. */
+internal fun shouldScheduleBackgroundRetry(
+    transportFailure: Boolean,
+    backgroundAttempt: Int,
+    generation: Int,
+    currentGeneration: Int,
+    maxAttempts: Int = HomeViewModel.BACKGROUND_RETRY_DELAYS_MS.size
+): Boolean = transportFailure &&
+    backgroundAttempt < maxAttempts &&
+    generation == currentGeneration
 
 /** Read-time line for one timeline row (Asia/Shanghai, never invented). */
 @Composable
