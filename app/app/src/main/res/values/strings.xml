@@ -16,7 +16,7 @@
     <string name="action_refresh_desc">刷新</string>
     <string name="loading">加载中…</string>
     <string name="network_error">网络不可用，显示的是上次保存的内容</string>
-    <string name="server_unreachable">服务器未连接，请稍后再试</string>
+    <string name="server_unreachable">网络不稳定，正在重试；已保存的内容可继续查看</string>
     <string name="unknown_error">出错了，请稍后再试</string>
 
     <string name="home_title">笔友·Slowfriend</string>

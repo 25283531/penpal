@@ -16,7 +16,7 @@
     <string name="action_refresh_desc">Refresh</string>
     <string name="loading">Loading…</string>
     <string name="network_error">No network — showing the last saved content</string>
-    <string name="server_unreachable">Can\'t reach the server. Please try again later.</string>
+    <string name="server_unreachable">Network is unstable — retrying. Saved content is still available.</string>
     <string name="unknown_error">Something went wrong. Please try again later.</string>
 
     <string name="home_title">Slowfriend</string>

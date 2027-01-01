@@ -67,7 +67,10 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.io.IOException
 
 class HomeViewModel(
     private val repository: PenpalRepository,
@@ -133,7 +136,14 @@ class HomeViewModel(
     // No init refresh: MainScaffold refreshes whenever the user navigates
     // back to HOME (so a letter discovered by a failed send — e.g. the
     // 409 unanswered-letter case — appears as soon as they return).
+    private var backgroundRetryJob: Job? = null
+
     fun refresh() {
+        backgroundRetryJob?.cancel()
+        refreshInternal(backgroundAttempt = 0)
+    }
+
+    private fun refreshInternal(backgroundAttempt: Int) {
         viewModelScope.launch {
             _isRefreshing.value = true
             _lettersError.value = null
@@ -158,18 +168,32 @@ class HomeViewModel(
             repository.refreshCharacters().onFailure {
                 _notice.value = it.userNotice()
             }
+            var lettersTransportFailure = false
             repository.refreshLetters()
                 .onSuccess {
                     _lettersError.value = null
                     _lettersErrorSessionExpired.value = false
                 }
                 .onFailure {
+                    lettersTransportFailure = it is IOException
                     _lettersError.value = it.userNotice()
                     _lettersErrorSessionExpired.value = it is SessionExpiredException ||
                         (it is HttpException && it.code() == 401)
                     if (_notice.value == null) _notice.value = it.userNotice()
                 }
             _isRefreshing.value = false
+            // Fault tolerance: a transport failure (lossy mobile link)
+            // is not a dead end — cached characters/letters stay on
+            // screen and we retry quietly in the background twice
+            // (5s, then 15s) instead of leaving a one-shot error.
+            // Manual refresh cancels the pending retry above.
+            val transportFailure = lettersTransportFailure
+            if (transportFailure && backgroundAttempt < BACKGROUND_RETRY_DELAYS_MS.size) {
+                backgroundRetryJob = viewModelScope.launch {
+                    delay(BACKGROUND_RETRY_DELAYS_MS[backgroundAttempt])
+                    refreshInternal(backgroundAttempt + 1)
+                }
+            }
         }
     }
 
@@ -209,6 +233,9 @@ class HomeViewModel(
     companion object {
         /** Min gap between App-side process-due triggers (see above). */
         const val PROCESS_DUE_MIN_INTERVAL_MS = 60_000L
+
+        /** Quiet background retries after a transport failure. */
+        val BACKGROUND_RETRY_DELAYS_MS = listOf(5_000L, 15_000L)
     }
 }
 
