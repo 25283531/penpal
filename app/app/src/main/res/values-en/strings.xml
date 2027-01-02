@@ -104,6 +104,8 @@
     <string name="account_password">Password</string>
     <string name="account_password_hint">Password (at least 8 characters)</string>
     <string name="account_password_confirm">Confirm password</string>
+    <string name="account_password_too_short_hint">Password must be at least 8 characters</string>
+    <string name="account_email_invalid_format">That email doesn\'t look right — please check it</string>
     <string name="account_password_show">Show password</string>
     <string name="account_password_hide">Hide password</string>
     <string name="account_birth_date">Date of birth</string>
@@ -155,7 +157,7 @@
     <string name="account_captcha_load_failed">Couldn\'t load the captcha: the server is unreachable. Please try again later.</string>
     <string name="account_register_success">Registration complete</string>
     <string name="account_register_hint">You\'re already signed in — no need to enter your password again. You can use the app without verifying your email; verification is only needed to change or recover your password.</string>
-    <string name="account_register_check_email">Please check your email and follow the instructions there to verify, then sign in.</string>
+    <string name="account_register_check_email">Please check your email and follow the instructions there to verify, then sign in. If you registered with this email before, sign in directly or use Forgot password.</string>
     <string name="account_verify_later">Verify later</string>
     <string name="account_verify_go_home">Verify later, back to Letters</string>
     <string name="account_go_write">Write a letter first</string>
