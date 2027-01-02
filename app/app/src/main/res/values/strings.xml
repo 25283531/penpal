@@ -104,6 +104,8 @@
     <string name="account_password">密码</string>
     <string name="account_password_hint">密码（至少 8 位）</string>
     <string name="account_password_confirm">确认密码</string>
+    <string name="account_password_too_short_hint">密码至少需要 8 位</string>
+    <string name="account_email_invalid_format">邮箱格式不正确，请检查后重试</string>
     <string name="account_password_show">显示密码</string>
     <string name="account_password_hide">隐藏密码</string>
     <string name="account_birth_date">出生日期</string>
@@ -155,7 +157,7 @@
     <string name="account_captcha_load_failed">验证码加载失败：服务器未连接，请稍后再试</string>
     <string name="account_register_success">注册成功</string>
     <string name="account_register_hint">已经自动登录，不用再输一遍密码。邮箱未验证也可以正常使用，验证只是为了改密码 / 找回密码。</string>
-    <string name="account_register_check_email">请查收验证邮件，按邮件里的指引完成验证后登录。</string>
+    <string name="account_register_check_email">请查收验证邮件，按邮件里的指引完成验证后登录。如果这个邮箱之前注册过，请直接登录或使用忘记密码找回。</string>
     <string name="account_verify_later">稍后再验证</string>
     <string name="account_verify_go_home">稍后再验证，回到信箱</string>
     <string name="account_go_write">先去写信</string>

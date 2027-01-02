@@ -428,7 +428,11 @@ fun AccountScreen(
                         onValueChange = { email = it },
                         label = { Text(text = stringResource(R.string.account_email)) },
                         modifier = Modifier.fillMaxWidth(),
-                        singleLine = true
+                        singleLine = true,
+                        isError = mode == AuthMode.REGISTER && email.isNotBlank() && !isValidEmailFormat(email),
+                        supportingText = if (mode == AuthMode.REGISTER && email.isNotBlank() && !isValidEmailFormat(email)) {
+                            { Text(text = stringResource(R.string.account_email_invalid_format)) }
+                        } else null
                     )
                 }
                 when (mode) {
@@ -483,14 +487,20 @@ fun AccountScreen(
                             PasswordField(
                                 value = password,
                                 onValueChange = { viewModel.password = it },
-                                labelRes = R.string.account_password_hint
+                                labelRes = R.string.account_password_hint,
+                                isError = password.isNotEmpty() && password.length < 8,
+                                supportingTextRes = if (password.isNotEmpty() && password.length < 8)
+                                    R.string.account_password_too_short_hint else null
                             )
                         }
                         item {
                             PasswordField(
                                 value = confirmPassword,
                                 onValueChange = { viewModel.confirmPassword = it },
-                                labelRes = R.string.account_password_confirm
+                                labelRes = R.string.account_password_confirm,
+                                isError = confirmPassword.isNotEmpty() && confirmPassword != password,
+                                supportingTextRes = if (confirmPassword.isNotEmpty() && confirmPassword != password)
+                                    R.string.account_password_mismatch else null
                             )
                         }
                         item {
@@ -642,7 +652,7 @@ fun AccountScreen(
                                 onClick = {
                                     viewModel.register(email, password, birthDateText, captchaText, displayName)
                                 },
-                                enabled = !busy && email.isNotBlank() && password.length >= 8 &&
+                                enabled = !busy && isValidEmailFormat(email) && password.length >= 8 &&
                                     password == confirmPassword && birthCheck is BirthDateCheck.OfAge &&
                                     isValidDisplayName(displayName.trim()) &&
                                     captchaText.isNotBlank() && privacyChecked,
@@ -831,7 +841,9 @@ fun AccountScreen(
 private fun PasswordField(
     value: String,
     onValueChange: (String) -> Unit,
-    labelRes: Int
+    labelRes: Int,
+    isError: Boolean = false,
+    supportingTextRes: Int? = null
 ) {
     var visible by rememberSaveable { mutableStateOf(false) }
     OutlinedTextField(
@@ -840,6 +852,8 @@ private fun PasswordField(
         label = { Text(text = stringResource(labelRes)) },
         modifier = Modifier.fillMaxWidth(),
         singleLine = true,
+        isError = isError,
+        supportingText = supportingTextRes?.let { res -> { Text(text = stringResource(res)) } },
         visualTransformation = if (visible) VisualTransformation.None
         else PasswordVisualTransformation(),
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
@@ -859,3 +873,5 @@ private fun PasswordField(
         }
     )
 }
+
+
